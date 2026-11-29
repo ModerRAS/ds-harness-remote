@@ -5,9 +5,10 @@ import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
 import { isIP } from 'node:net'
 import { z } from 'zod'
-import { deviceRegistrationRequestSchema, deviceRefreshRequestSchema, parseWireJson } from '@dsh-remote/protocol'
+import { MAX_DEVICE_NAME_LENGTH, deviceRegistrationRequestSchema, deviceRefreshRequestSchema, parseWireJson } from '@dsh-remote/protocol'
 import { ApiError, Store, equal, hash, secret } from './store.js'
 import { Gateway, peerKey } from './gateway.js'
+import { AttentionWebhookDispatcher, type AttentionWebhookOptions } from './attention-webhook.js'
 import { buildIceServers, parseIceConfig, type IceConfig } from './ice.js'
 import { Logger, type LogLevel } from './logger.js'
 import {
@@ -22,6 +23,7 @@ import {
   normalizeHeartbeatIntervalMs,
   normalizeHelloTimeoutMs,
   normalizeMaxFramesPerSec,
+  parseAttentionWebhookUrl,
 } from './config.js'
 
 export interface Config {
@@ -43,6 +45,8 @@ export interface Config {
   relayQueueHardBytes?: number
   logLevel?: LogLevel
   ice?: IceConfig
+  attentionWebhookUrl?: string
+  attentionWebhookOptions?: Omit<AttentionWebhookOptions, 'logger'>
 }
 
 /**
@@ -78,6 +82,7 @@ export {
   normalizeHeartbeatDisconnectMs,
   normalizeForceTerminateGraceMs,
   normalizeMaxFramesPerSec,
+  parseAttentionWebhookUrl,
   HELLO_TIMEOUT_MS_RANGE,
   HEARTBEAT_INTERVAL_MS_RANGE,
   HEARTBEAT_DISCONNECT_MS_MAX,
@@ -178,6 +183,7 @@ export function createRemoteServer(config: Config) {
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.pathname !== '/' || url.search || url.hash) throw new Error('DSH_SERVER_PUBLIC_URL must be an HTTP(S) origin.')
   const trustedProxyIps = normalizeTrustedProxyIps(config.trustedProxyIps)
   const ice = config.ice ?? parseIceConfig({})
+  const attentionWebhookUrl = parseAttentionWebhookUrl(config.attentionWebhookUrl)
   const store = new Store(config.dataFile, config.account.trim(), config.password)
   const assets = readAssets()
   const sessions = new Map<string, { accountKey: string; expires: number }>()
@@ -231,6 +237,12 @@ export function createRemoteServer(config: Config) {
     })
   })
   const logger = new Logger('server', config.logLevel ?? 'info')
+  const attentionWebhook = attentionWebhookUrl
+    ? new AttentionWebhookDispatcher(attentionWebhookUrl, {
+        ...config.attentionWebhookOptions,
+        logger: logger.child('attention-webhook'),
+      })
+    : undefined
   // Normalize at this boundary as well: a programmatic caller may pass NaN,
   // Infinity or a negative value straight through the Config object.
   const timing = normalizeGatewayOptions({
@@ -247,9 +259,22 @@ export function createRemoteServer(config: Config) {
     logLevel: config.logLevel,
     logger: logger.child('gateway'),
     turnEnabled: ice.turnUrls.length > 0,
+    onAttentionSignal: attentionWebhook
+      ? (hostId, hostName, digest) => attentionWebhook.notify(hostId, hostName, digest)
+      : undefined,
+    onAttentionClear: attentionWebhook
+      ? hostId => attentionWebhook.cancel(hostId)
+      : undefined,
   })
   function descriptor(accountKey: string, d: ReturnType<Store['get']>) {
-    return { ...d.descriptor, membershipId: store.membershipId(accountKey), online: gateway.peers.has(peerKey(accountKey, d.descriptor.deviceId)), lastSeenAt: d.lastSeenAt }
+    const attentionDigest = gateway.attentionDigest(accountKey, d.descriptor.deviceId)
+    return {
+      ...d.descriptor,
+      membershipId: store.membershipId(accountKey),
+      online: gateway.peers.has(peerKey(accountKey, d.descriptor.deviceId)),
+      lastSeenAt: d.lastSeenAt,
+      ...(attentionDigest !== undefined ? { attentionDigest } : {}),
+    }
   }
   async function route(req: IncomingMessage, res: ServerResponse) {
     const requestUrl = new URL(req.url ?? '/', url)
@@ -305,6 +330,29 @@ export function createRemoteServer(config: Config) {
       const accountKey = accountAuth(req)
       json(res, 200, { items: store.list(accountKey).map(d => descriptor(accountKey, d)), serverUrl: url.origin, transport: 'webrtc' }); return
     }
+    const accountDeviceMatch = /^\/api\/v1\/account\/devices\/([^/]+)$/.exec(path)
+    if (method === 'PATCH' && accountDeviceMatch) {
+      const targetId = accountDeviceMatch[1]!
+      const session = sessions.get(hash(token(req)))
+      let accountKey: string
+      if (!session || session.expires <= Date.now()) {
+        const source = deviceAuth(req)
+        if (source.descriptor.role !== 'client') throw new ApiError('MEMBERSHIP_REQUIRED', 403)
+        accountKey = source.accountKey
+      } else {
+        accountKey = session.accountKey
+      }
+      if (store.get(targetId, accountKey).descriptor.role !== 'host') throw new ApiError('MEMBERSHIP_REQUIRED', 403)
+      const { name } = z.object({ name: z.string().trim().min(1)
+        .refine(value => Buffer.byteLength(value) <= MAX_DEVICE_NAME_LENGTH) }).parse(await body(req))
+      store.rename(targetId, name, accountKey)
+      json(res, 200, { name }); return
+    }
+    if (method === 'DELETE' && accountDeviceMatch) {
+      const accountKey = accountAuth(req)
+      store.revoke(accountDeviceMatch[1]!, accountKey)
+      json(res, 200, { status: 'revoked' }); return
+    }
     if (method === 'POST' && (path === '/api/v1/devices/register' || path === '/api/v1/devices/register-owned-role')) {
       const source = path.endsWith('register-owned-role') ? deviceAuth(req) : undefined
       const accountKey = source ? source.accountKey : accountAuth(req)
@@ -351,11 +399,18 @@ export function createRemoteServer(config: Config) {
       const source = deviceAuth(req), target = store.get(match[1]!, source.accountKey)
       if (source.descriptor.role === target.descriptor.role) throw new ApiError('MEMBERSHIP_REQUIRED', 403)
       const d = descriptor(source.accountKey, target)
-      json(res, 200, match[2] ? { deviceId: d.deviceId, online: d.online, lastSeenAt: d.lastSeenAt } : d); return
+      json(res, 200, match[2]
+        ? {
+            deviceId: d.deviceId,
+            online: d.online,
+            lastSeenAt: d.lastSeenAt,
+            ...(d.attentionDigest !== undefined ? { attentionDigest: d.attentionDigest } : {}),
+          }
+        : d); return
     }
     throw new ApiError('METHOD_NOT_FOUND', 404)
   }
-  return { server, store, gateway, logger, close: async () => { gateway.close(); server.closeAllConnections(); await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())) } }
+  return { server, store, gateway, logger, close: async () => { attentionWebhook?.close(); gateway.close(); server.closeAllConnections(); await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())) } }
 }
 function json(res: ServerResponse, status: number, value: unknown): void {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(value))

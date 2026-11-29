@@ -14,7 +14,7 @@
   - `packages/tui` 为同版本独立发布的 `ds-harness-remote-tui` Host 组合包（装配官方 API 并调 `applyTuiHost`）。
   - `packages/tui-plugin` 为未发布开发与契约校验包。
 - `apps/android`：Expo SDK 57 客户端（官方 Typert、`codex.app.*`、`agent.acp.*`、`plugin.route.call`、9 语言；见 [Android Guide](apps/android/AGENTS.md)）。
-- `apps/vscode`：VS Code 扩展 Client。
+- `apps/harmony`：HarmonyOS 原生 Client（ArkTS + ArkWeb WebRTC）；SDK 构建独立于 pnpm workspace，见 [客户端说明](docs/harmony-client.md)。
 - `apps/browser`：Chrome/Edge MV3 启动器（换独立凭据开同源 Remote Web，无登录/传输/会话 UI）。
 - `packages/{protocol,crypto,webrtc,client-core}` & `fixtures/`：共享协议/加密/传输/客户端库与一致性向量。
 - `apps/server`：最小自部署 Server（单账号环境变量、JSON 凭据与 refresh 恢复、Noise/Control 盲转发、可选 WebRTC/TURN、密文 Relay、Web 登录/状态页、Docker/Compose）。
@@ -27,7 +27,7 @@
 ## Project Structure & Packaging Boundaries
 
 ```text
-apps/        android/  browser/  server/  vscode/
+apps/        android/  browser/  harmony/  server/
 packages/    plugin/  tui/  tui-plugin/  protocol/  crypto/  webrtc/  client-core/
 examples/    mock-host/
 fixtures/    crypto/  pairing/  protocol/
@@ -35,7 +35,7 @@ scripts/     install.sh、bundle/WebRTC/场景/基准校验
 docs/        README.md、protocol.md、compatibility*.md、TODO.md、CHANGELOG.md、design/
 ```
 
-- **同名包过滤**：`packages/tui`（无 `scripts`）与 `packages/tui-plugin`（`test` 跑 `packages/tui-plugin/scripts/verify-bundle.mjs` 校验 16 个 `@deepseek-ai/*` 固定版本与 `inject` 契约）同名 `ds-harness-remote-tui`，`pnpm --filter` 须用 `./packages/tui` 或 `./packages/tui-plugin`。
+- **同名包过滤**：`packages/tui`（无 `scripts`）与 `packages/tui-plugin`（`test` 跑 `packages/tui-plugin/scripts/verify-bundle.mjs` 校验 组合包所需 `@deepseek-ai/*` 固定版本与 `inject` 契约）同名 `ds-harness-remote-tui`，`pnpm --filter` 须用 `./packages/tui` 或 `./packages/tui-plugin`。
 - **根包边界**：
   - 根 `package.json` 与 `dsh-plugin.json` 为 DSH Desktop GitHub 安装边界，须留 `dsh.bundle.patch`、Host/Client `exports`、CLI `bin` 与根 `cordis.patch.yml`。
   - **根 `package.json` 严禁设 `scripts`、`private: true` 或 `repository.directory`**。
@@ -50,7 +50,7 @@ docs/        README.md、protocol.md、compatibility*.md、TODO.md、CHANGELOG.m
 
 ## Development & Verification
 
-环境：Node.js `>=24.9`、`pnpm@9.15.4`（Android 原生另需 JDK 17 与 Android SDK）。
+环境：Node.js `^24.22.3 || >=26.13.1`、`pnpm@9.15.4`（Android 原生另需 JDK 17 与 Android SDK）。
 
 ```bash
 pnpm install --frozen-lockfile
@@ -85,10 +85,11 @@ git diff --exit-code -- packages/plugin/dist/index.js packages/plugin/dist/clien
 - Token、私钥、配对码、二维码、Prompt、源码、隐私路径与工具/终端输出禁写日志。
 
 ### 2. 网络监听、Loopback 控制与本机自升级
-- Plugin 不监听公网，仅两处受限监听例外：
+- Plugin 不监听公网，仅以下受限监听例外：
   - Desktop Client 监听 `127.0.0.1` 随机端口承载 `loopback.ports` 预览（Host 只出站连 `127.0.0.1` 白名单，禁公网/任意目标/CONNECT/通用 TCP 转发）。
   - Host `workspace.upload.lan.v1` 仅在本机非回环 RFC1918 IPv4 临时监听，凭 10s 一次性票据升级并绑定 connection/device key/session/upload。
   - LAN 上传 Client 锁死 RTC 选中 IPv4（禁 DNS/公网/loopback），父连接关/替即销毁监听器与临时文件。
+  - Host DSH Web 只在当前 LAN 连接选中的本机 RFC1918 IPv4 或同机回环地址 `127.0.0.1` 临时监听。Linux Host 也可监听经验证的同链路 IPv6，须复核当前选中的直连 ICE 端点对、无网关路由与邻居，只接受该对端 IPv6 发起的换票、HTTP 和 WebSocket 请求。Noise 分发一次性票据，浏览器换票后凭会话 Cookie 访问。父连接关闭、选中路径改变或同链路复核失败时回收相应监听器。
 - Host 控制路由限 loopback `/ds-harness-remote`（Web SSE 用相对路径保代理前缀）。
 - `client.authorization.status` 纯只读不刷新不联网；loopback 错误须保留 `details.remoteCode` 与 `code`。
 - `settings/update|replace|mutate` 禁远程改 `ds-harness-remote`/`dsh-remote`；启动仅自动禁用自有 `@dsh-remote/plugin`，严禁误禁他人 `dsh-remote`。
@@ -109,29 +110,30 @@ git diff --exit-code -- packages/plugin/dist/index.js packages/plugin/dist/clien
 - DSH-Go 配对（[device-pairing-v1.md](docs/device-pairing-v1.md)）限 Host 本地扫码与单次 AES-GCM 提交，持久化 `pairing-host-only.json`（`inbound-only`），禁建 Client 角色。
 
 ### 4. Harness Carrier、路由白名单、受限写入与异步压缩
-- Harness 仅用官方 `TypertGateway` carrier（`0.1.1-rc.2` ApiProxy 已删；共享旧类型仅供独立 VS Code，禁在 Host/Android 重开或另建协议）。
+- Harness 仅用官方 `TypertGateway` carrier（`0.1.1-rc.2` ApiProxy 已删；共享旧类型仅作历史兼容性留存，禁在 Host/Android 重开或另建协议）。
 - 激活备共享 fallback owner Peer，每条已认证连接独占释放独立 owner Peer。
 - `RemoteSnapshotStream` 延后断线错至重连取消点；`RemoteTypertGateway` 为旧 `ui-theme` 补默认字体。
 - `harness.transport.describe` 向 `session/list` 发 `{ args: { __remoteCapabilityProbe: true } }`：
   - **仅认 `gateway/arguments-invalid`**（零调用、5s 预算，禁换合法空请求扫库；余错或意外成功均 fail-closed）。
 - `session/list` 超 2,048 行时 Host 只留最新根会话并提升 `projections.values.title`，Client 先过滤再截断。
 - Harness v1 审批限 `allow_once | deny`（禁 `allow_session`）；问答限 `userQuestions/answer|attachWait`（断线释 claim）。
-- `packages/plugin/src/plugin-route-bridge.ts` 仅放行 `api/session/uploadFileBinary` 与 `packages/plugin/tests/fixtures/ds-bot-v0.3.6-endpoints.json` 161 端点 + `btw`/`btw-cancel`/`room-continue`：
-  - 保持 30s 预算与不重放 mutation。
-  - 管理/凭据/电脑控制/审批 `choice` 交认证后 DS-Bot handler 校验。
-- 仅五类受限写入例外（禁通用 fs 写或远程桌面 RPC）：
-  1. `workspace.upload(.lan).v1` 写会话验证根（排他 tmp+`fsync`+原子不覆盖；直连 1 GiB / 中继 20 MiB 动态复检 `channel.mode`；LAN 限 `>=1 MiB`，发 `open` 后禁换通道重放）。
+- `packages/plugin/src/plugin-route-bridge.ts`（并与 `HarnessRemoteBridge` `dsBot/call` 共享白名单与脱敏边界）仅放行 `api/session/uploadFileBinary` 与 `packages/plugin/tests/fixtures/ds-bot-v0.4.1-endpoints.json` 177 端点 + 旧版兼容（`btw`/`btw-cancel`/`room-continue`/`bot-new-part`/`bot-open-part`）：
+  - 保持固定 30s 预算与不重放 mutation（`localDsBotCall` 仅在终端不可用错误码时进入 30s 冷却并回落 HTTP）；拒绝 `dsh-update-install`、`phone-*` 与电脑控制专有端点。
+  - 请求校验 `approval-answer.choice` 仅限 `'allow'|'reject'`、拒绝 `image.parent` 并剥离 `set-prefs` 桌面外观键；响应剥离 `folders.data` 与 `state` 敏感/桌面私有字段，其余业务校验交认证后 DS-Bot handler 执行。
+- 仅六类受限写入例外（禁通用 fs 写或远程桌面 RPC）：
+  1. `workspace.upload(.lan).v1` 写会话验证根（排他 tmp+`fsync`+原子不覆盖；直连 1 GiB / 中继普通用户 20 MiB、有效会员 100 MiB，动态复检 `channel.mode`；LAN 限 `>=1 MiB`，发 `open` 后禁换通道重放）。
   2. 官方 `workspace/create` 递归建非根无 NUL 绝对目录。
   3. AGY 私有 `tmp` 图缓（PNG/JPEG/WebP/GIF，≤4×8 MiB / 总 512 MiB / 24h 清理）。
   4. OpenCode v1 `--help` 确认后经私有 `127.0.0.1` 认证 HTTP 调 `PATCH time.archived`（纯 stdio/v2 返 `OPENCODE_ARCHIVE_UNAVAILABLE`）。
   5. Remote Tools `remote_download_file` 写本机独立 `Downloads/dsh-remote-*`（≤50 MiB），操作仅内存去重，`unknown` 禁重发。
+  6. `session.transfer.import.v1` 仅向目标 Harness 新建已验证的会话并归入现有工作区，通过其会话准备与持久化服务执行。
 - `remote.history.compact.v1` 按连接配置且不改源记录（`compact-bot-round.ts` 保 `replies` 并标 `truncated: true`，128 Ki 字符预算）。
 - `/compact` 走 `packages/plugin/src/remote-compaction-operations.ts`：
   - `(deviceId, sessionId, requestId)` 幂等、同会话单活 `AGENT_BUSY`、全局 ≤32 `RATE_LIMITED`、30m 预算。
   - 取消/超时查 `session/events` 确认，`succeeded` 优先，`unconfirmed` 禁 Client 重提。
 
 ### 5. CodeX、ACP 多后端与共享远程终端
-- CodeX（`packages/plugin/src/codex/`，`codex.app.*`）与 ACP（`agent.acp.*`：`cursor`/`antigravity`/`pi`/`opencode`/`claude`/`hermes`，见 [acp-remote.md](docs/acp-remote.md)、[codex-remote.md](docs/codex-remote.md)）保持独立数据面。
+- CodeX（`packages/plugin/src/codex/`，`codex.app.*`）与 ACP（`agent.acp.*`：`cursor`/`antigravity`/`pi`/`opencode`/`claude`/`hermes`/`kimi`，见 [acp-remote.md](docs/acp-remote.md)、[codex-remote.md](docs/codex-remote.md)）保持独立数据面。
 - UI 仅内存投影（`packages/plugin/src/acp/virtual-harness.ts` 禁 Node/FS 依赖），**禁写 DSH `SessionStore`、Workspace 库或 Harness 日志**。
 - CodeX authority 取 `project/list`（回退 `thread/list` 绝对 `cwd`），`project/create` 仅注册已存在目录（`realpath`）。
 - ACP 边界：
@@ -157,7 +159,7 @@ git diff --exit-code -- packages/plugin/dist/index.js packages/plugin/dist/clien
 
 ## Documentation Rules
 
-- 根目录留 `README.md`（默认英文，不另建独立英文副本）、`README.zh.md`、`README.ja.md`、`AGENTS.md` 与根清单。
+- 根目录留 `README.md`（默认英文，不另建独立英文副本）、`README.zh.md`、`README.ja.md`、`CONTRIBUTING.md`、`CONTRIBUTING.zh.md`、`AGENTS.md` 与根清单。
 - 专题集中于 [docs/](docs/README.md)，设计位于 `docs/design/`（旧归档目录已移除）；自部署 Server 实际能力见 [apps/server/README.zh.md](apps/server/README.zh.md)。
 - `docs/TODO.md` 只记待办与已知限制（保留 Metro `@noble/hashes/crypto.js` fallback 待办，未修禁删）。
 - `docs/CHANGELOG.md` 与 Release Notes 只写用户可感知变化与贡献者，不写测试数、构建命令或未验收表。

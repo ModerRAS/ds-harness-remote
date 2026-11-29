@@ -1,3 +1,6 @@
+import { parseCodexSessionId } from './codex/session-id.js'
+import { uploadRemoteBuffer } from './remote-file-upload.js'
+import { workspaceUploadMaxBytes } from './workspace-transfer-limits.js'
 import { uploadLocalMentions } from './local-mention-upload.js'
 import type { ControlResult } from './control-result.js'
 import { AgentAcpClient, CodexRemoteClient } from '@dsh-remote/client-core'
@@ -23,7 +26,7 @@ import type {
   RemoteWorkspaceSelection,
   RemoteWorkspaceView,
 } from './client-runtime-contract.js'
-import { ClientModeError, HOST_AUTHORIZATION_ERRORS, record, shortId } from './client-runtime-contract.js'
+import { ClientModeError, UploadSizeError, HOST_AUTHORIZATION_ERRORS, record, shortId } from './client-runtime-contract.js'
 import {
   readRemoteWorkspaceBaseline,
   remoteWorkspaceTitle,
@@ -52,7 +55,7 @@ import {
 } from './session-history-cache.js'
 import { safeErrorCode } from './safe-error.js'
 import { RemoteSessionTools, type SessionToolOperation } from './remote-session-tools.js'
-import type { OAuthProvider } from './server-api.js'
+import type { AccountVerification, OAuthProvider } from './server-api.js'
 import { ClientServerApi, ServerApiError } from './server-api.js'
 import type { TypertGatewayLike } from './typert-gateway-contract.js'
 import { TypertGatewaySwitch } from './typert-gateway-switch.js'
@@ -64,6 +67,7 @@ export class ClientModeRuntime {
     const lifetime = this.remoteLifetime.signal
     const connectionSignal = signal === undefined ? lifetime : AbortSignal.any([lifetime, signal])
     connectionSignal.throwIfAborted()
+    if (this.identity === undefined) await this.ensureIdentity()
     const remote = await this.connection.connect(targetDeviceId, connectionSignal).catch(error => {
       if (!connectionSignal.aborted && !this.connected && this.gatewaySwitch.status().target?.deviceId === targetDeviceId) {
         this.noteClientAuthFailure(error)
@@ -91,6 +95,8 @@ export class ClientModeRuntime {
 
   private preview?: LoopbackPreview
   private identity?: HostIdentity
+  private identityLoadFlight?: Promise<HostIdentity>
+  private started = false
   private connected?: ConnectedRemote
   private pendingWorkspaceSelection?: RemoteWorkspaceSelection
   private codexVirtual?: CodexVirtualHarness
@@ -100,7 +106,7 @@ export class ClientModeRuntime {
   private cursorVirtual?: AcpVirtualHarness
   private cursorVirtualSelection?: { targetDeviceId: string; workspaceId: string; backend: string }
   private readonly acpOpenedSessions = new Map<string, string>()
-  private acpVirtualBackend: 'cursor' | 'antigravity' | 'pi' | 'opencode' | 'claude' | 'hermes' = 'cursor'
+  private acpVirtualBackend = 'cursor'
   private readonly remoteHistoryCaches = new Map<string, RemoteSessionHistoryCache>()
   private readonly codexHistoryCaches = new Map<string, CodexSessionHistoryCache>()
   private readonly acpHistoryCaches = new Map<string, AcpSessionHistoryCache>()
@@ -197,13 +203,13 @@ export class ClientModeRuntime {
 
   async start(): Promise<void> {
     if (this.closed) throw new Error('client remote-mode runtime is closed')
+    this.started = true
     if (this.host?.hostStatus().pairingHostOnly) { this.gatewaySwitch.install(); return }
-    this.identity = await this.identities.loadOrCreate(this.config.deviceName)
-    this.server.bindIdentity(this.identity)
+    const identity = await this.ensureIdentity()
     this.gatewaySwitch.install()
     this.logger.info('client remote-mode identity ready', {
-      deviceId: shortId(this.identity.deviceId),
-      fingerprint: this.identity.fingerprint,
+      deviceId: shortId(identity.deviceId),
+      fingerprint: identity.fingerprint,
     })
     // A previously authorized Client should make the local Host controllable
     // on startup as well. Do not register an anonymous Client just to probe:
@@ -220,6 +226,10 @@ export class ClientModeRuntime {
         this.logger.warn('automatic Host authorization failed', { code: safeErrorCode(error) })
       }
     }
+  }
+
+  setHostControlEnabled(enabled: boolean): void {
+    this.config.hostControl = { enabled }
   }
 
   async authorizeHostByDefault(): Promise<void> {
@@ -239,7 +249,7 @@ export class ClientModeRuntime {
         if (status.authorized) return
         if (this.host.hasStoredAuthorization !== undefined && await this.host.hasStoredAuthorization()) return
       }
-      const credentials = await this.server.authenticate(this.requireIdentity())
+      const credentials = await this.server.authenticate(await this.ensureIdentity())
       try {
         await this.host.authorizeHostAsOwned(credentials.accessToken, credentials.account)
       } catch (error) {
@@ -326,7 +336,7 @@ export class ClientModeRuntime {
     signal?.throwIfAborted()
     if (this.closed) throw new ClientModeError('CANCELLED', 'The Remote runtime is closed.')
     this.assertHostAuthorizationForDeviceDiscovery()
-    this.requireIdentity()
+    await this.ensureIdentity()
     const devices: RemoteDeviceView[] = []
     for await (const page of this.server.devicePages(signal)) {
       const remoteDevices = page.filter(device => device.deviceId !== this.host?.hostStatus().deviceId)
@@ -379,16 +389,11 @@ export class ClientModeRuntime {
     throw new ClientModeError(status.error, message)
   }
 
-  async authorizeClientWithAccount(email: string, password: string): Promise<unknown> {
-    let authorization
-    try {
-      authorization = await this.server.authorizeWithAccount(this.requireIdentity(), email, password)
-    } catch (error) {
-      if (!(error instanceof ServerApiError) || error.code !== 'DEVICE_REVOKED') throw error
+  async authorizeClientWithAccount(email: string, password: string, verification?: AccountVerification): Promise<unknown> {
+    const authorization = await this.server.authorizeWithAccount(await this.ensureIdentity(), email, password, async () => {
       this.identity = await this.identities.reset(this.config.deviceName)
-      this.server.bindIdentity(this.identity)
-      authorization = await this.server.authorizeWithAccount(this.identity, email, password)
-    }
+      return this.identity
+    }, verification)
     await this.authorizeHostByDefault()
     this.clientAuthRequired = false
     this.logger.info('Client account authorized')
@@ -400,12 +405,18 @@ export class ClientModeRuntime {
   }
 
   async pollClientOAuthQrLogin(qrId: string): Promise<unknown> {
-    const result = await this.server.pollOAuthQrLogin(this.requireIdentity(), qrId, async () => {
-      this.identity = await this.identities.reset(this.config.deviceName)
-      this.server.bindIdentity(this.identity)
-      this.logger.info('Rotated revoked Client identity before QR authorization retry')
-      return this.identity
-    })
+    let result: Awaited<ReturnType<ClientServerApi['pollOAuthQrLogin']>>
+    try {
+      result = await this.server.pollOAuthQrLogin(await this.ensureIdentity(), qrId, async () => {
+        this.identity = await this.identities.reset(this.config.deviceName)
+        this.server.bindIdentity(this.identity)
+        this.logger.info('Rotated revoked Client identity before QR authorization retry')
+        return this.identity
+      })
+    } catch (error) {
+      this.logger.warn('Client QR login failed', { code: safeErrorCode(error) })
+      throw error
+    }
     if (result.status === 'complete') this.logger.info('Client account authorized with QR login')
     if (result.status === 'complete') {
       this.clientAuthRequired = false
@@ -419,7 +430,13 @@ export class ClientModeRuntime {
     this.codexOpenedSessions.clear()
     this.acpOpenedSessions.clear()
     this.clearHistoryCaches()
-    if (this.identity === undefined) { await Promise.all([cleanup, this.server.clearAuthorization()]); return }
+    if (this.identity === undefined) {
+      await Promise.all([cleanup, this.server.clearAuthorization()])
+      if (this.started && !this.closed && !this.host?.hostStatus().pairingHostOnly) {
+        await this.ensureIdentity()
+      }
+      return
+    }
     const results = await Promise.allSettled([cleanup, this.server.revokeCurrentDevice()])
     // A Host-only installation never creates a Client identity on logout.
     if (this.host?.hostStatus().pairingHostOnly) this.identity = undefined
@@ -434,7 +451,7 @@ export class ClientModeRuntime {
       await this.host.clearHostAuthorization()
       return this.status()
     }
-    const credentials = await this.server.authenticate(this.requireIdentity())
+    const credentials = await this.server.authenticate(await this.ensureIdentity())
     try {
       await this.host.authorizeHostAsOwned(credentials.accessToken, credentials.account)
     } catch (error) {
@@ -525,8 +542,12 @@ export class ClientModeRuntime {
       if (remote.features.codex) {
         await read('codex', () => discoverCodexVirtualWorkspaces(new CodexRemoteClient(remote.client), activeSignal))
       }
-      for (const backend of ['cursor', 'antigravity', 'pi', 'opencode', 'claude', 'hermes'] as const) {
-        if (!remote.features[backend]) continue
+      const knownAcpBackends = new Set<string>(['cursor', 'antigravity', 'pi', 'opencode', 'claude', 'hermes', 'kimi'])
+      for (const wt of remote.features.workspaceTypes ?? []) {
+        if (wt.id !== 'codex' && wt.id !== 'harness' && wt.available) knownAcpBackends.add(wt.id)
+      }
+      for (const backend of knownAcpBackends) {
+        if (!hasAcpFeature(remote.features, backend)) continue
         // Use the existing ACP catalog RPC directly: optional UI discovery swallows
         // backend errors, whereas a tool must distinguish unavailable from empty.
         await read(backend, async () => {
@@ -563,6 +584,7 @@ export class ClientModeRuntime {
       this.assertHostAuthorizationForDeviceDiscovery()
       return result
     }
+    if (this.identity === undefined) await this.ensureIdentity()
     const remote = await this.connection.connect(targetDeviceId, activeSignal, { background: true })
     let closing: Promise<void> | undefined
     const close = () => closing ??= remote.client.close()
@@ -693,10 +715,10 @@ export class ClientModeRuntime {
     return this.openCodexWorkspace(targetDeviceId, codexProjectWorkspaceId(project.id), signal)
   }
 
-  async listCursorWorkspaces(targetDeviceId: string, signal?: AbortSignal, backend: 'cursor' | 'antigravity' | 'pi' | 'opencode' | 'claude' | 'hermes' = 'cursor'): Promise<AcpVirtualWorkspaceView[]> {
+  async listCursorWorkspaces(targetDeviceId: string, signal?: AbortSignal, backend = 'cursor'): Promise<AcpVirtualWorkspaceView[]> {
     const remote = await this.ensureConnected(targetDeviceId, signal)
     await this.refreshRemoteFeatures(remote)
-    if (!remote.features[backend]) {
+    if (!hasAcpFeature(remote.features, backend)) {
       throw new ClientModeError('FEATURE_NOT_SUPPORTED', `The selected Host does not provide ${backend} workspaces.`)
     }
     if (this.cursorVirtual !== undefined && this.connected?.target.deviceId === targetDeviceId && this.acpVirtualBackend === backend) {
@@ -711,11 +733,11 @@ export class ClientModeRuntime {
     targetDeviceId: string,
     workspaceId: string,
     signal?: AbortSignal,
-    backend: 'cursor' | 'antigravity' | 'pi' | 'opencode' | 'claude' | 'hermes' = 'cursor',
+    backend = 'cursor',
   ): Promise<Record<string, unknown>> {
     const remote = await this.ensureConnected(targetDeviceId, signal)
     await this.refreshRemoteFeatures(remote)
-    if (!remote.features[backend]) {
+    if (!hasAcpFeature(remote.features, backend)) {
       throw new ClientModeError('FEATURE_NOT_SUPPORTED', `The selected Host does not provide ${backend} workspaces.`)
     }
     this.assertLocalHarnessCarrierAvailable()
@@ -726,7 +748,7 @@ export class ClientModeRuntime {
         name: remote.target.name,
       },
       backend,
-      remote.features.acpModelLoadsSession ? ['agent.acp.antigravity.model-load.v1'] : [],
+      remoteAcpCapabilities(remote.features),
       this.remoteTypertGateway(remote),
       this.acpHistoryCache(remote.target.deviceId, backend),
     )
@@ -771,13 +793,13 @@ export class ClientModeRuntime {
     targetDeviceId: string,
     path: string,
     signal?: AbortSignal,
-    backend: 'cursor' | 'antigravity' | 'pi' | 'opencode' | 'claude' | 'hermes' = 'cursor',
+    backend = 'cursor',
   ): Promise<Record<string, unknown>> {
     const trimmedPath = path.trim()
     if (trimmedPath === '') throw new ClientModeError('INVALID_MESSAGE', `A ${backend} project directory is required.`)
     const remote = await this.ensureConnected(targetDeviceId, signal)
     await this.refreshRemoteFeatures(remote)
-    if (!remote.features[backend]) {
+    if (!hasAcpFeature(remote.features, backend)) {
       throw new ClientModeError('FEATURE_NOT_SUPPORTED', `The selected Host does not provide ${backend} workspaces.`)
     }
     this.assertLocalHarnessCarrierAvailable()
@@ -788,7 +810,7 @@ export class ClientModeRuntime {
         name: remote.target.name,
       },
       backend,
-      remote.features.acpModelLoadsSession ? ['agent.acp.antigravity.model-load.v1'] : [],
+      remoteAcpCapabilities(remote.features),
       this.remoteTypertGateway(remote),
       this.acpHistoryCache(remote.target.deviceId, backend),
     )
@@ -829,6 +851,7 @@ export class ClientModeRuntime {
   async close(): Promise<void> {
     if (this.closed) return
     this.closed = true
+    this.started = false
     this.server.close?.()
     try {
       await this.leaveRemote()
@@ -881,6 +904,58 @@ export class ClientModeRuntime {
     const remote = this.connected
     if (remote === undefined || this.status().mode !== 'remote') {
       throw new ClientModeError('REMOTE_NOT_CONNECTED', 'No Remote Host is selected.', true)
+    }
+    if (route === 'api/session/uploadFileBinary' && this.codexVirtual !== undefined) {
+      const virtual = this.codexVirtual
+      const request = record(body)
+      const payload = record(request.payload)
+      const session = parseCodexSessionId(payload.sessionId)
+      const data = typeof payload.data === 'string' ? payload.data : undefined
+      const mode = remote.client.getStats().mode
+      const limit = workspaceUploadMaxBytes(mode, remote.features.memberRelayUpload)
+      if (session === undefined || data === undefined
+        || (request.endpoint !== 'file' && request.endpoint !== 'image')) {
+        throw new ClientModeError('INVALID_MESSAGE', 'The CodeX upload is invalid.')
+      }
+      const checkSize = (oversized: boolean) => {
+        if (!oversized) return
+        const size = limit === 1024 ** 3 ? '1 GiB' : `${limit / 1024 ** 2} MiB`
+        const tiers = mode === 'Relay' || mode === 'TURN'
+          ? ' Relay and TURN allow 20 MiB per file, or 100 MiB on connections with member upload support.' : ''
+        throw new UploadSizeError(limit, mode === 'Relay' || mode === 'TURN', `The file exceeds the current upload limit of ${size}.${tiers}`)
+      }
+      checkSize(data.length > Math.ceil(limit / 3) * 4)
+      const assertCurrent = () => {
+        this.assertRemoteCurrent(remote, signal)
+        if (this.codexVirtual !== virtual) throw new ClientModeError('REMOTE_NOT_CONNECTED', 'The selected CodeX workspace changed.')
+      }
+      assertCurrent()
+      await virtual.assertDesktopUploadSession(session.sessionId, signal)
+      assertCurrent()
+      const bytes = Buffer.from(data, 'base64')
+      checkSize(bytes.length > limit)
+      if (bytes.toString('base64') !== data) {
+        throw new ClientModeError('INVALID_MESSAGE', 'The CodeX upload is invalid.')
+      }
+      const name = typeof payload.name === 'string' && payload.name.length > 0 ? payload.name : 'attachment'
+      const receiptId = uuidV7()
+      if (request.endpoint === 'image') {
+        const mediaType = payload.mediaType
+        if (typeof mediaType !== 'string' || !['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(mediaType)
+          || bytes.length === 0 || bytes.length > 20 * 1024 * 1024) {
+          throw new ClientModeError('INVALID_MESSAGE', 'The CodeX image is unsupported or exceeds the image limit.')
+        }
+        virtual.registerDesktopUpload(session.sessionId, receiptId, { type: 'image', mediaType, data })
+        return { status: 200, json: { ok: true, value: { receiptId, file: { attachmentId: receiptId, name, bytes: bytes.length } } } }
+      }
+      const uploaded = await uploadRemoteBuffer(remote.client, session.sessionId, name, bytes, signal, assertCurrent, remote.features)
+      assertCurrent()
+      virtual.registerDesktopUpload(session.sessionId, receiptId, {
+        type: 'text', text: `\nAttached workspace file: ${JSON.stringify(uploaded.path)}\n`,
+      })
+      return { status: 200, json: { ok: true, value: {
+        receiptId, file: { attachmentId: receiptId, name: uploaded.name, bytes: uploaded.bytes },
+      } } }
     }
     if (!remote.features.pluginRoute) {
       throw new ClientModeError('FEATURE_NOT_SUPPORTED', 'The connected Host cannot forward plugin routes.')
@@ -1118,6 +1193,52 @@ export class ClientModeRuntime {
     }
   }
 
+  async syncIdentityIfStarted(options?: { reload?: boolean }): Promise<void> {
+    if (!this.started || this.closed || this.host?.hostStatus().pairingHostOnly) return
+    if (options?.reload) {
+      this.server.resetCachedCredentials?.()
+      this.clientAuthRequired = false
+    }
+    await this.ensureIdentity(options)
+  }
+
+  async ensureIdentity(options?: { reload?: boolean }): Promise<HostIdentity> {
+    if (this.host?.hostStatus().pairingHostOnly) {
+      throw new ClientModeError('DEVICE_SCOPE_REQUIRED', 'This Host only accepts incoming Remote connections.')
+    }
+    if (!options?.reload && this.identityLoadFlight === undefined && this.identity !== undefined) return this.identity
+    if (!this.started || this.closed) {
+      throw new ClientModeError('IDENTITY_INVALID', 'The client identity is not ready.')
+    }
+    if (!options?.reload && this.identityLoadFlight !== undefined) return this.identityLoadFlight
+    const previous = this.identityLoadFlight
+    const flight = (async () => {
+      if (previous !== undefined) await previous.catch(() => undefined)
+      if (this.host?.hostStatus().pairingHostOnly) {
+        throw new ClientModeError('DEVICE_SCOPE_REQUIRED', 'This Host only accepts incoming Remote connections.')
+      }
+      if (!this.started || this.closed) {
+        throw new ClientModeError('IDENTITY_INVALID', 'The client identity is not ready.')
+      }
+      const identity = await this.identities.loadOrCreate(this.config.deviceName)
+      if (this.host?.hostStatus().pairingHostOnly) {
+        throw new ClientModeError('DEVICE_SCOPE_REQUIRED', 'This Host only accepts incoming Remote connections.')
+      }
+      if (!this.started || this.closed) {
+        throw new ClientModeError('IDENTITY_INVALID', 'The client identity is not ready.')
+      }
+      this.identity = identity
+      this.server.bindIdentity(identity)
+      return identity
+    })()
+    this.identityLoadFlight = flight
+    try {
+      return await flight
+    } finally {
+      if (this.identityLoadFlight === flight) this.identityLoadFlight = undefined
+    }
+  }
+
   private requireIdentity(): HostIdentity {
     if (this.host?.hostStatus().pairingHostOnly) throw new ClientModeError('DEVICE_SCOPE_REQUIRED', 'This Host only accepts incoming Remote connections.')
     if (this.identity === undefined) throw new ClientModeError('IDENTITY_INVALID', 'The client identity is not ready.')
@@ -1165,6 +1286,24 @@ export class ClientModeRuntime {
       }
     }, error)
   }
+}
+
+function hasAcpFeature(features: RemoteHostFeatures, backend: string): boolean {
+  if (backend === 'cursor') return features.cursor
+  if (backend === 'antigravity') return features.antigravity
+  if (backend === 'pi') return Boolean(features.pi)
+  if (backend === 'opencode') return features.opencode
+  if (backend === 'claude') return Boolean(features.claude)
+  if (backend === 'hermes') return Boolean(features.hermes)
+  if (backend === 'kimi') return Boolean(features.kimi)
+  return features.workspaceTypes?.some(item => item.id === backend && item.available) ?? false
+}
+
+function remoteAcpCapabilities(features: RemoteHostFeatures): string[] {
+  return [
+    ...(features.acpModelLoadsSession ? ['agent.acp.antigravity.model-load.v1'] : []),
+    ...(features.acpOpencodeArchive ? ['agent.acp.opencode.archive.v1'] : []),
+  ]
 }
 
 export { probeRemoteHostFeatures, remoteHostFeatures } from './client-capabilities.js'

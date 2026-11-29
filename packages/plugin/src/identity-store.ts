@@ -8,7 +8,7 @@ import { basename, dirname, join } from 'node:path'
 import { fromBase64Url, generateKeyPair } from '@dsh-remote/crypto'
 import { z } from 'zod'
 import { uuidV7 } from './ids.js'
-import { SERVER_CREDENTIALS_QUEUE_MARKER, ServerCredentialStore, ServerCredentialsBusyError, assertRefreshQueueIdle, withDefaultCredentialMigrationGate } from './server-credentials.js'
+import { SERVER_CREDENTIALS_QUEUE_MARKER, ServerCredentialStore, ServerCredentialsBusyError, ServerCredentialsLockDirectoryError, assertRefreshQueueIdle, withDefaultCredentialMigrationGate } from './server-credentials.js'
 
 const identitySchema = z.object({
   schemaVersion: z.literal(1),
@@ -68,6 +68,16 @@ export type IdentityErrorCode = 'IDENTITY_INVALID' | 'IDENTITY_LOCKED' | 'STORAG
 
 const STORAGE_CONFLICT_MESSAGE = 'Remote storage ownership could not be verified; nothing was moved. Inspect the legacy directory manually.'
 const STORAGE_CONFLICT_ENTRY_PATTERN = /^(?:device\.json|device\.key|trusted-peers\.json|server-credentials\.json|host-pairing\.json|pairing-host-only\.json)(?:\.bak(?:-[0-9]+)?|\.old|\.orig|~|\.swp)$/
+/** Every record this plugin writes directly into a storage root or role directory. */
+const LEGACY_IDENTITY_RECORD_NAMES: ReadonlySet<string> = new Set([
+  'device.json',
+  'device.key',
+  'trusted-peers.json',
+  'server-credentials.json',
+  'server-credentials.json.refresh-lock',
+  'host-pairing.json',
+  'pairing-host-only.json',
+])
 
 export class IdentityInvalidError extends Error {
   constructor(
@@ -223,7 +233,7 @@ export class IdentityStore {
    * file lives outside `removeIdentityRecords`, so resetting cannot delete a
    * lock another process holds — and cannot leave itself unprotected either.
    */
-  async reset(deviceName: string): Promise<HostIdentity> {
+  async reset(deviceName: string, options: { clearPairingPolicy?: boolean } = {}): Promise<HostIdentity> {
     if (this.defaultOptions !== undefined) this.storageDirectory = await prepareDefaultIdentityDirectory(this.defaultOptions)
     await ensureDirectory(this.directory)
     return withIdentityLock(this.directory, async () => {
@@ -231,7 +241,10 @@ export class IdentityStore {
       this.identity = undefined
       this.peers.clear()
       await removeIdentityRecords(this.directory)
-      return this.loadOrCreateLocked(deviceName)
+      await removeStaleTemporaries(this.directory)
+      const identity = await this.loadOrCreateLocked(deviceName)
+      if (options.clearPairingPolicy) await rm(join(this.directory, 'pairing-host-only.json'), { force: true })
+      return identity
     })
   }
 
@@ -365,6 +378,13 @@ async function prepareDefaultIdentityDirectoryLocked({ source, target, lockDirec
     }
     if (old !== undefined) {
       if (current !== undefined) {
+        // A directory named `remote` that holds none of this plugin's records
+        // belongs to another product: it must not keep an owned root from
+        // starting, and it is never moved or modified here.
+        if (await isUnownedStorageRoot(source)) {
+          await assertOwnedRemoteStorage(target)
+          return target
+        }
         throw new IdentityInvalidError('Both Remote storage directories exist; stop all Harness instances and resolve them manually. No credentials were overwritten.', 'STORAGE_CONFLICT')
       }
       await assertOwnedRemoteStorage(source)
@@ -422,14 +442,14 @@ export async function resetDefaultIdentityRoles(
     if (serverUrl === undefined) {
       if (!roles.includes('host')) return
       const identities = createStore({ directory: root, env: options.env, homeDirectory: options.homeDirectory, role: 'host' })
-      await identities.reset(deviceName)
+      await identities.reset(deviceName, { clearPairingPolicy: true })
       await new ServerCredentialStore(root).clear()
       return
     }
     for (const role of roles) {
       const directory = serverStorageDirectory(root, serverUrl, role)
       const identities = createStore({ directory, env: options.env, homeDirectory: options.homeDirectory, role })
-      await identities.reset(deviceName)
+      await identities.reset(deviceName, { clearPairingPolicy: true })
       await new ServerCredentialStore(directory).clear()
     }
   }
@@ -467,21 +487,16 @@ export async function assertOwnedRemoteStorage(root: string): Promise<void> {
       : `${STORAGE_CONFLICT_MESSAGE} Unexpected entry "${safeStorageEntryName(entryName)}" was found.`,
     code,
   )
-  const identityFiles = new Set([
-    'device.json',
-    'device.key',
-    'trusted-peers.json',
-    'server-credentials.json',
-    'server-credentials.json.refresh-lock',
-    'host-pairing.json',
-    'pairing-host-only.json',
-  ])
+  const identityFiles = LEGACY_IDENTITY_RECORD_NAMES
   let identities = 0
   let verifiedScopedIdentities = 0
   const checkIdentity = async (directory: string, scope?: string, role?: RemoteDeviceRole): Promise<void> => {
     const canAutoHeal = role === 'client' || (directory === root && verifiedScopedIdentities > 0)
     const entries = (await readStorageEntries(directory)).filter(entry => !(directory === root && entry.name === 'servers' && entry.isDirectory()))
     for (const entry of entries) {
+      if (entry.name === 'server-credentials.json.refresh-lock' && entry.isDirectory()) {
+        throw new ServerCredentialsLockDirectoryError()
+      }
       if (entry.name.includes('.refresh-lock')
         && entry.name !== 'server-credentials.json.refresh-lock'
         && !isRefreshQueueArtifact(entry.name)) {
@@ -630,6 +645,30 @@ export async function assertOwnedRemoteStorage(root: string): Promise<void> {
     // Do not surface schema errors or file contents that might contain secrets.
     throw rejected(failureCode)
   }
+}
+
+/** Legacy storage carries no owner marker, so a root holding none of this
+ * plugin's records or artifacts belongs to whatever else created it. Reporting
+ * that here keeps a foreign directory from being claimed by migration or from
+ * blocking a root this plugin already owns. It never moves, creates or deletes. */
+async function isUnownedStorageRoot(root: string): Promise<boolean> {
+  let entries: Dirent[]
+  try {
+    entries = await readStorageEntries(root)
+  } catch {
+    // An unreadable root is not evidence of ownership either way; keep the
+    // caller's fail-closed path.
+    return false
+  }
+  return !entries.some(entry =>
+    (entry.name === 'servers' && entry.isDirectory())
+    || LEGACY_IDENTITY_RECORD_NAMES.has(entry.name)
+    || entry.name.includes('.refresh-lock')
+    || isOwnedTempArtifact(entry.name)
+    || isRefreshQueueArtifact(entry.name)
+    || isLockArtifact(entry.name)
+    || isBackupArtifact(entry.name)
+    || isIdentityTempArtifact(entry.name))
 }
 
 async function isRepairableLegacyClientDirectory(directory: string, names: ReadonlySet<string>): Promise<boolean> {
@@ -1031,15 +1070,10 @@ async function ensureDirectory(directory: string): Promise<void> {
 
 /** Drop owned identity records in `directory`, preserving locks and sibling trees. */
 async function removeIdentityRecords(directory: string): Promise<void> {
-  let entries: string[]
-  try {
-    entries = await readdir(directory)
-  } catch {
-    return
-  }
+  const entries = await readdir(directory)
   await Promise.all(entries
     .filter(name => isOwnedIdentityRecord(name))
-    .map(name => unlink(join(directory, name)).catch(() => undefined)))
+    .map(name => rm(join(directory, name), { force: true })))
 }
 
 function isTakeoverLockArtifact(name: string): boolean {

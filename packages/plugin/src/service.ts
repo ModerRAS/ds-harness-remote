@@ -1,8 +1,16 @@
+import { MEMBER_RELAY_UPLOAD_CAPABILITY } from '@dsh-remote/protocol'
+import { DshWebLanPeer } from './dsh-web-lan.js'
+import { DshWebPeer, type DshWebRuntime } from './dsh-web-host.js'
+import { HostAttentionTracker } from './attention-tracker.js'
+import { DetachedApprovalBudget } from './detached-approval-budget.js'
+import { SessionTransferHost, type TransferServices } from './session-transfer.js'
 import { LanUploadHost } from './lan-upload.js'
 import { HostPairing } from './host-pairing.js'
 import type { HostPairingView } from './pairing-contract.js'
+import { WorkspaceGitHost } from './workspace-git.js'
 import { WorkspaceUploadHost } from './workspace-upload.js'
-import { workspaceUploadRootResolver } from './workspace-upload-authority.js'
+import { WorkspaceUploadBudget } from './workspace-upload-budget.js'
+import { resolveSessionWorkspaceRoot, workspaceUploadRootResolver } from './workspace-upload-authority.js'
 import { LoopbackHost } from './loopback-host.js'
 import { TerminalPolicy } from './terminal-policy.js'
 import { createEvent, REMOTE_SESSION_EVENTS_CAPABILITY, type RemoteWorkspaceTypeDescription } from '@dsh-remote/protocol'
@@ -20,6 +28,7 @@ import { RemoteFileViewerBridge, type FileViewerHostServiceLike } from './file-v
 import {
   HostServerApi,
   ServerApiError,
+  type AccountVerification,
   type DeviceAuthorization,
   type OAuthProvider,
   type OAuthProviderInfo,
@@ -28,12 +37,14 @@ import {
 } from './server-api.js'
 import { HostServerConnection } from './server-connection.js'
 import { ServerCredentialStore } from './server-credentials.js'
+import type { MessageFileAttachment } from './message-file-attachment.js'
 import { dispatchCommandForHost, HarnessRemoteBridge, type ScheduleCreateService } from './harness-remote-bridge.js'
 import { readCompactionConfirmation, RemoteCompactionOperations } from './remote-compaction-operations.js'
 import type { PluginRouteDispatcher } from './plugin-route-bridge.js'
 import { PluginRouteBridge } from './plugin-route-bridge.js'
 import type { LocalTypertGateway } from './typert-gateway-contract.js'
 import { loadNodeRtcFactory } from './werift-rtc.js'
+import { acpBackendLabel } from './acp/virtual-catalog.js'
 import type { AuthenticatedPeerChannel } from './types.js'
 import { CodexRemoteDomain } from './codex/domain.js'
 import { AcpGateway, StdioAcpAdapter } from './acp.js'
@@ -41,8 +52,9 @@ import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import type { CodexPeerBridge, PublishCodexFrame } from './codex/peer-bridge.js'
 import { AcpRemoteGateway } from './acp/gateway.js'
+import { AcpWorkspaceStore } from './acp/workspace-store.js'
 import type { AcpPeerBridge, PublishAcpFrame } from './acp/peer-bridge.js'
-import { RpcError } from './safe-error.js'
+import { RpcError, workspaceFileFailure } from './safe-error.js'
 import { CodexWorkspaceBridge, CodexWorkspaceState, type RemoteTerminalSpawner } from './codex-workspace-bridge.js'
 
 export interface HostConnectedClient {
@@ -67,9 +79,12 @@ export interface HostRemoteStatus {
   connectedClients: HostConnectedClient[]
 }
 
+const CODEX_STARTUP_GRACE_MS = 1_500
+
 export class HostPluginRuntime {
   readonly connections: ConnectionController
   private readonly terminalOwners = new Map<string, string>()
+  private readonly uploadBudget = new WorkspaceUploadBudget()
   private readonly loopbackHosts = new Set<LoopbackHost>()
   private terminalEnabled: boolean
   private loopbackPorts: readonly number[]
@@ -79,6 +94,8 @@ export class HostPluginRuntime {
   private harnessVersion?: string
   private pairing?: HostPairing
   private closed = false
+  private readonly detachedApprovalBudget = new DetachedApprovalBudget()
+  private readonly attention: HostAttentionTracker
   private readonly codex: CodexRemoteDomain
   private readonly acp: AcpRemoteGateway
   private readonly codexWorkspaceState = new CodexWorkspaceState(key => TerminalPolicy.releaseOwner(this.terminalOwners, key))
@@ -104,11 +121,41 @@ export class HostPluginRuntime {
     private readonly pluginRoutes?: (peer?: unknown) => PluginRouteDispatcher | undefined,
     /** Host `schedule` service; absent on Hosts whose composition omits reminders. */
     private readonly schedule?: ScheduleCreateService,
+    transferServices?: () => TransferServices,
+    resolveDshWeb?: () => DshWebRuntime | undefined,
+    private readonly codexStartupGraceMs: number = CODEX_STARTUP_GRACE_MS,
+    attachmentHostPath?: (ref: MessageFileAttachment) => string | undefined,
   ) {
     this.terminalEnabled = config.terminal.enabled
     this.loopbackPorts = [...config.loopback.ports]
-    this.codex = new CodexRemoteDomain(config.codex, logger)
-    this.acp = new AcpRemoteGateway(config.acp ?? { enabled: false, backends: [] }, logger, undefined, undefined, () => this.terminalEnabled, this.terminalSpawner)
+    this.attention = new HostAttentionTracker({
+      localGateway,
+      onDigest: digest => this.serverConnection?.publishAttentionDigest(digest),
+      logger,
+    })
+    this.codex = new CodexRemoteDomain(
+      config.codex,
+      logger,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      config.detachedApprovalGraceSec,
+      this.attention,
+      this.detachedApprovalBudget,
+    )
+    this.acp = new AcpRemoteGateway(
+      config.acp ?? { enabled: false, backends: [] },
+      logger,
+      undefined,
+      undefined,
+      () => this.terminalEnabled,
+      this.terminalSpawner,
+      AcpWorkspaceStore.inDirectory(identities?.directory),
+      config.detachedApprovalGraceSec,
+      this.attention,
+      this.detachedApprovalBudget,
+    )
     // Each operation runs on its own owner Peer minted from the Host gateway,
     // so its lifetime is independent of the client connection that submitted it.
     this.compactionOperations = new RemoteCompactionOperations(async (sessionId, signal) => {
@@ -143,6 +190,7 @@ export class HostPluginRuntime {
         }
       },
     })
+    const sessionTransfer = transferServices && new SessionTransferHost(transferServices)
     this.connections = new ConnectionController(this.identities, (context, send) => {
       const peerGateway = this.localGateway?.createPeer?.() ?? this.localGateway
       const uploadDispatcher = this.pluginRoutes?.(peerGateway?.peer)
@@ -168,6 +216,8 @@ export class HostPluginRuntime {
             ),
             this.schedule,
             uploadBridge === undefined ? undefined : body => uploadBridge.call({ route: 'api/session/uploadFileBinary', body }, true),
+            attachmentHostPath,
+            this.attention.createHarnessBridgeObserver(),
           )
         : undefined
       const fileViewer = new RemoteFileViewerBridge(
@@ -186,13 +236,35 @@ export class HostPluginRuntime {
       // service (and its shared fetch handler) may become ready after this
       // plugin is activated.
       const dispatcher = this.pluginRoutes?.(peerGateway?.peer)
-      const pluginRoute = dispatcher === undefined ? undefined : new PluginRouteBridge(dispatcher, this.logger)
+      const localDsBotCall = peerGateway?.supportsCarrier === true
+        ? async (endpoint: string, payload: Record<string, unknown> | null, signal: AbortSignal) => {
+            const rpc = await peerGateway.dispatch('dsBot/call', {
+              args: { endpoint, payload: payload ?? {} },
+            }, signal)
+            return rpc.ok
+              ? { ok: true as const, value: rpc.value }
+              : { ok: false as const, code: rpc.error.code }
+          }
+        : undefined
+      const pluginRoute = dispatcher === undefined ? undefined : new PluginRouteBridge(
+        dispatcher,
+        this.logger,
+        (route, body, result) => this.attention.observeBotResponse(route, body, result),
+        localDsBotCall,
+      )
       const workspaceUpload = new WorkspaceUploadHost(workspaceUploadRootResolver(
           peerGateway,
           () => harnessSessionGeneration(this.harnessVersion) === 'v3',
           threadId => this.codex.resolveThreadWorkspace(context.connectionId, threadId),
           sessionId => this.acp.resolveUploadWorkspace(context.connectionId, sessionId),
-        ), undefined, context.transportMode)
+        ), undefined, context.transportMode, Date.now, this.uploadBudget, context.memberRelayUpload)
+      const workspaceGit = new WorkspaceGitHost(resolveSessionWorkspaceRoot(
+        peerGateway,
+        () => harnessSessionGeneration(this.harnessVersion) === 'v3',
+        threadId => this.codex.resolveThreadWorkspace(context.connectionId, threadId),
+        sessionId => this.acp.resolveUploadWorkspace(context.connectionId, sessionId),
+        () => workspaceFileFailure('WORKSPACE_UNAVAILABLE', 'The session workspace is unavailable.', 'authority-unavailable'),
+      ))
       const lanUpload = context.peerIdentityKey && context.transportMode ? new LanUploadHost(workspaceUpload, {
         connectionId: context.connectionId, peerIdentityKey: context.peerIdentityKey,
         identity: () => this.currentIdentity(), mode: context.transportMode,
@@ -202,7 +274,7 @@ export class HostPluginRuntime {
         this.logger,
         fileViewer,
         harnessRemote,
-        () => this.transportCapabilities(peerGateway),
+        () => this.transportCapabilities(peerGateway, context.memberRelayUpload?.()),
         codex,
         cursor,
         // Handles and their lifetime belong to this connection; only policy is shared.
@@ -215,6 +287,20 @@ export class HostPluginRuntime {
           owner: { deviceId: context.peerDeviceId, connectionId: context.connectionId },
         },
         lanUpload,
+        context.createTransportUpgradeHost?.(send),
+        sessionTransfer?.peer(context.peerDeviceId),
+        this.serverApi && resolveDshWeb ? new DshWebPeer(this.serverApi, {
+          clientDeviceId: context.peerDeviceId,
+          connectionId: context.connectionId,
+        }, resolveDshWeb) : undefined,
+        resolveDshWeb && context.transportMode && context.lanWebAddress
+          ? new DshWebLanPeer(resolveDshWeb, context.transportMode, context.lanWebAddress) : undefined,
+        context.sameLinkIpv6Endpoints,
+        workspaceGit,
+        this.attention.createPeerRoute(
+          context.connectionId,
+          event => send(createEvent('attention.follow.event', event)),
+        ),
       )
     }, this.logger)
     if (config.serverUrl !== undefined) {
@@ -255,24 +341,44 @@ export class HostPluginRuntime {
   async start(): Promise<void> {
     if (this.closed) throw new Error('remote runtime is closed')
     this.identity = await this.identities.loadOrCreate(this.config.deviceName)
+    this.serverApi?.bindIdentity(this.identity)
+    await this.serverApi?.loadStoredPolicy()
     this.logger.info('host identity ready', {
       deviceId: shortId(this.identity.deviceId),
       fingerprint: this.identity.fingerprint,
       server: this.config.serverUrl ?? 'not configured',
     })
-    await this.codex.start()
+    const timedOut = await waitForStartupGrace(this.codex.start(), this.codexStartupGraceMs)
+    if (timedOut) {
+      this.logger.info('Codex initialization continuing in background after startup grace')
+    }
     void this.acp.start().catch(() => {
       this.logger.warn('ACP background initialization failed', { code: 'ACP_START_FAILED' })
     })
+    let attentionHarnessVersion = this.harnessVersion
     if (this.serverApi !== undefined) {
       this.harnessVersion = await this.readHarnessVersion()
+      attentionHarnessVersion = this.harnessVersion
       this.serverApi.setHarnessVersion(this.harnessVersion)
-      this.serverApi.bindIdentity(this.identity)
-      await this.serverApi.loadStoredPolicy()
       this.initializePairing()
       this.serverConnection = this.createServerConnection(this.identity)
-      if (this.config.hostControl?.enabled !== false) this.serverConnection.start()
+      if (this.config.hostControl?.enabled !== false) {
+        this.serverConnection.start()
+      } else if (this.serverApi.pairingHostOnly()) {
+        this.logger.info('pairing host-only policy overrides disabled hostControl; starting server control connection')
+        this.serverConnection.start()
+      } else {
+        this.logger.info('host control disabled; skipping server control connection')
+      }
+    } else if (this.localGateway?.supportsCarrier === true && attentionHarnessVersion === undefined) {
+      attentionHarnessVersion = await readHarnessDistributionVersion()
     }
+    this.attention.start(attentionHarnessVersion)
+    this.attention.startBotFeed()
+  }
+
+  attentionTracker(): HostAttentionTracker {
+    return this.attention
   }
 
   currentIdentity(): HostIdentity {
@@ -282,6 +388,7 @@ export class HostPluginRuntime {
 
   acceptAuthenticatedPeer(channel: AuthenticatedPeerChannel): Promise<void> {
     this.currentIdentity()
+    this.codex.tryRecoverOnDemand()
     return this.connections.accept(channel)
   }
 
@@ -349,6 +456,7 @@ export class HostPluginRuntime {
     if (this.serverConnection === undefined) {
       throw new ServerApiError('SERVER_NOT_CONFIGURED', 'Configure serverUrl before reconnecting.', false)
     }
+    this.codex.tryRecoverOnDemand()
     this.serverConnection.reconnect()
   }
 
@@ -392,14 +500,22 @@ export class HostPluginRuntime {
     this.pairing = undefined
     await this.serverConnection?.stop()
     let revokeFailure: unknown
-    try {
-      await this.serverApi?.revokeCurrentDevice()
-    } catch (error) {
-      revokeFailure = error
+    if (this.identity === undefined) {
+      await this.serverApi?.clearAuthorization()
+    } else {
+      this.serverApi?.bindIdentity(this.identity)
+      try {
+        await this.serverApi?.revokeCurrentDevice()
+      } catch (error) {
+        revokeFailure = error
+      }
     }
-    this.identity = await this.identities.reset(this.config.deviceName)
+    this.identity = await this.identities.reset(this.config.deviceName, { clearPairingPolicy: true })
     this.serverApi?.bindIdentity(this.identity)
-    if (this.serverApi !== undefined) this.serverConnection = this.createServerConnection(this.identity)
+    if (this.serverApi !== undefined) {
+      await this.serverApi.loadStoredPolicy()
+      this.serverConnection = this.createServerConnection(this.identity)
+    }
     this.initializePairing()
     this.logger.info('Host authorization cleared')
     if (revokeFailure !== undefined) throw revokeFailure
@@ -429,7 +545,7 @@ export class HostPluginRuntime {
     return result
   }
 
-  async authorizeHostWithAccount(email: string, password: string): Promise<DeviceAuthorization> {
+  async authorizeHostWithAccount(email: string, password: string, verification?: AccountVerification): Promise<DeviceAuthorization> {
     if (this.serverApi === undefined) {
       throw new ServerApiError('SERVER_NOT_CONFIGURED', 'Configure serverUrl before signing in.', false)
     }
@@ -443,7 +559,7 @@ export class HostPluginRuntime {
       this.initializePairing()
       this.logger.info('Rotated revoked Host identity before account authorization')
       return this.identity
-    })
+    }, verification)
     this.serverConnection?.resume()
     this.logger.info('Host account authorized')
     return result
@@ -494,6 +610,10 @@ export class HostPluginRuntime {
     return this.acp.status()
   }
 
+  acpDiagnostics(): ReturnType<AcpRemoteGateway['diagnostics']> {
+    return this.acp.diagnostics()
+  }
+
   acpCall(input: unknown): Promise<unknown> {
     return this.requireLocalAcpPeer().call(input)
   }
@@ -519,10 +639,11 @@ export class HostPluginRuntime {
     if (this.closed) return
     this.closed = true
     this.pairing?.close()
-    this.serverApi?.close()
+    await this.attention.close()
     await this.serverConnection?.stop()
     this.compactionOperations.closeAll()
     await this.connections.close()
+    this.serverApi?.close()
     await this.localCodexPeer?.closeAll()
     this.localCodexPeer = undefined
     await this.localAcpPeer?.closeAll()
@@ -549,6 +670,7 @@ export class HostPluginRuntime {
       workspaceTypes: this.hostWorkspaceTypes(),
       codex: this.codex.status(),
       acp: this.acp.status(),
+      acpDiagnostics: this.acp.diagnostics(),
     }
   }
 
@@ -566,6 +688,7 @@ export class HostPluginRuntime {
         : () => loadNodeRtcFactory({ routeTargets: this.config.serverUrl === undefined ? [] : [this.config.serverUrl] }),
       () => this.hostCapabilities(),
       this.harnessVersion,
+      () => this.attention.publishCurrentDigestIfActive(),
     )
   }
 
@@ -587,7 +710,7 @@ export class HostPluginRuntime {
     if (this.localGateway?.supportsCarrier && this.terminalEnabled) capabilities.push('harness.terminal.v1')
     if (this.fileViewerHost?.() !== undefined) capabilities.push('fileviewer.read.v1')
     if (this.pluginRoutes?.() !== undefined) capabilities.push('plugin.route.v1')
-    if (this.codex.isAvailable()) capabilities.push('codex.appserver.v1', 'codex.appserver.transfer.v1')
+    if (this.codex.isAvailable()) capabilities.push('codex.appserver.v1', 'codex.appserver.transfer.v1', 'codex.project.manage.v1')
     // Protocol support is stable during background warmup; workspaceTypes reports readiness.
     if (this.acp.enabledBackends().length > 0) {
       capabilities.push('agent.acp.v1', 'agent.acp.transfer.v1', 'agent.acp.workspace-files.v1')
@@ -601,8 +724,9 @@ export class HostPluginRuntime {
     return capabilities
   }
 
-  private async transportCapabilities(gateway?: LocalTypertGateway): Promise<string[]> {
+  private async transportCapabilities(gateway?: LocalTypertGateway, memberRelayUpload = false): Promise<string[]> {
     const capabilities = this.hostCapabilities()
+    if (memberRelayUpload) capabilities.push(MEMBER_RELAY_UPLOAD_CAPABILITY)
     if (gateway?.supportsCarrier !== true) return capabilities
     let result: Awaited<ReturnType<LocalTypertGateway['dispatch']>>
     try {
@@ -671,7 +795,7 @@ export class HostPluginRuntime {
     for (const backend of this.acp.enabledBackends()) {
       types.push({
         id: backend,
-        name: backend === 'claude' ? 'Claude' : backend === 'hermes' ? 'Hermes' : backend === 'pi' ? 'Pi' : backend === 'cursor' ? 'Cursor' : backend === 'antigravity' ? 'Antigravity' : backend === 'opencode' ? 'OpenCode' : backend,
+        name: acpBackendLabel(backend),
         capability: `agent.acp.${backend}.v1`,
         available: readyBackends.includes(backend),
       })
@@ -685,7 +809,7 @@ export class HostPluginRuntime {
         if (existsSync('/usr/local/bin/opencode') || existsSync('/var/lib/dsh/.opencode/bin/opencode')) return true
       } catch {}
     }
-    try { execFileSync(process.platform === 'win32' ? 'where' : 'which', [command], { stdio: 'ignore' }); return true } catch { return false }
+    try { execFileSync(process.platform === 'win32' ? 'where' : 'which', [command], { stdio: 'ignore', windowsHide: true }); return true } catch { return false }
   }
 
   private requireLocalCodexPeer(): CodexPeerBridge {
@@ -727,4 +851,34 @@ function shortId(value: string): string { return value.length <= 12 ? value : `$
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+async function waitForStartupGrace(promise: Promise<void>, graceMs: number): Promise<boolean> {
+  if (graceMs <= 0) {
+    void promise.catch(() => undefined)
+    return true
+  }
+  let settledByTimer = false
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const guarded = promise.then(
+    () => false,
+    error => {
+      if (settledByTimer) return true
+      throw error
+    },
+  )
+  try {
+    return await Promise.race([
+      guarded,
+      new Promise<boolean>(resolve => {
+        timer = setTimeout(() => {
+          settledByTimer = true
+          resolve(true)
+        }, graceMs)
+        timer.unref?.()
+      }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
 }

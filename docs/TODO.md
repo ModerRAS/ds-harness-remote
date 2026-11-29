@@ -7,7 +7,7 @@
 - [ ] 逐项对齐 `packages/protocol`、[线协议](protocol.md)与消费端的字段必需性、未知字段、版本、限额和错误；补齐 Typert / CodeX / ACP tunnel 的 golden vectors。
 - [ ] 明确 handshake step、heartbeat 数值与标识符范围，清理 §22 的 connection ping 歧义；同步共享 fixtures。
 - [ ] 完成 Noise 独立安全审查，定义长期连接 rekey 与最大生命周期，核对断线密钥清理。
-- [ ] 将 Plugin 身份私钥与 refresh token 接入系统 Keychain / Secret Service；VS Code 已使用 SecretStorage。
+- [ ] 将 Plugin 身份私钥与 refresh token 接入系统 Keychain / Secret Service。
 - [ ] 复查构建链依赖安全公告并做兼容升级；使用当次 audit 结果，不沿用旧漏洞数量。Plugin bundle 不包含某个构建依赖不表示该依赖无风险。
 
 协议变更必须同步文档、schema 和实际消费端。共享场景使用 `fixtures/protocol/v1` 与 `fixtures/crypto/v1`；Android 原生 conformance 必须在目标 runtime 执行，不能用 Node 测试替代。
@@ -23,6 +23,7 @@
 - [ ] Windows Host 双实例、异常退出锁恢复、身份迁移与权限错误；锁支持范围仍限[接入指南](plugin-integration.md)。
 - [ ] 完善账号过期、`DEVICE_OWNERSHIP_REQUIRED` 和 legacy owner 的显式恢复体验。
 - [ ] 跨平台验证 native picker 的只读目录兜底、symlink、权限错误与大目录截断。
+- [ ] Attention Inbox 在 0-client 后台态下观察 Harness 瞬时 `$events` 审批与 DS-Bot 事件（需官方网关提供不注册 `interactions: 'answer'` 的被动订阅能力，当前仅 CodeX、ACP 与 Harness `session/control` 问答支持 0-client 后台观察）。
 
 ## 网络与恢复
 
@@ -44,6 +45,7 @@
 - [ ] 自动化任务的修改/删除/历史分页、跨 Client 刷新；新会话防抖与文件选择器的目标平台回归。
 - [ ] 修复 Metro 对 `@noble/hashes/crypto.js` 的 package exports fallback 警告。
 - [ ] iOS 原生真机与跨设备回归；Expo export 或 Android APK 不作为 iOS 验收。
+- [ ] iOS Live Activity 接入完整 Server 的 APNs token 轮换、注销与后台推送，完成签名真机投递验收。见[Attention Inbox 设计](design/attention-inbox.md)。
 
 ## DS-Bot
 
@@ -63,9 +65,8 @@
 ## 工具与自部署
 
 - [ ] CodeX / ACP Files/Terminal 的跨设备回归；Windows/Linux PTY、shell、resize、job control、长输出与两小时 idle 回收，区分 pipe fallback。
-- [ ] Desktop 开发预览的 localhost 导航入口、复杂 HMR、Cookie/CSP 与浏览器兼容性；Android / Remote Web / VS Code 需独立入口方案。
+- [ ] Desktop 开发预览的 localhost 导航入口、复杂 HMR、Cookie/CSP 与浏览器兼容性；Android / Remote Web 需独立入口方案。
 - [ ] 自部署 Server 的真实 coturn、多种 NAT/UDP 限制、Relay fallback、容器重启后凭据持久化与反向代理长连接。
-- [ ] VS Code Extension Host 完整 E2E、失效凭据与自动重连、实时增量/问题回答/历史恢复，以及三平台 SecretStorage/代理。
 - [ ] DSH-Go 按[手机接入要求](device-pairing-v1.md#手机客户端接入)实现 Dart proof vectors、扫码、凭据与 Android E2E。模拟 Node 手机不能代替真机；本地 UI 不证明抵抗 OS 自动化的真人在场。
 - [ ] 继续拆分 Plugin 工作区选择/OAuth 与 Android composer，先明确取消和状态归属。
 

@@ -4,27 +4,32 @@
 
 | Component | Scope |
 | --- | --- |
-| Remote | Source version 0.6.5; Android versionCode / Expo iOS buildNumber 72. This does not establish publication status |
-| Harness development baseline | 0.2.2-rc.1, Node.js >=24.9 |
-| Older Harness | Official Typert / Session V3 paths for 0.2.1-rc.5 and 0.2.0-rc.2 / rc.1 |
-| Peer range | 0.2.1 / 0.2.2 prereleases and stable versions; range acceptance is not runtime validation of every version |
+| Remote | Source version 0.6.8; Android versionCode / Expo iOS buildNumber 76. This does not establish publication status |
+| Harness development baseline | 0.2.3-alpha.3, Node.js `^24.22.3 || >=26.13.1` |
+| Older Harness | Official Typert / Session V3 paths for 0.2.2 RCs, 0.2.1-rc.5 and 0.2.0-rc.2 / rc.1 |
+| Peer range | 0.2.1 / 0.2.2 / 0.2.3 prereleases and stable versions; range acceptance is not runtime validation of every version |
 | TUI | Matching standalone `ds-harness-remote-tui`; core Android Relay flow validated with dsh-TUI 0.20.1 + Harness 0.2.2-rc.1 |
-| DS-Bot | Fixed named routes aligned with 0.3.6; route coverage is not full mobile E2E coverage |
+| DS-Bot | Fixed named routes aligned with 0.4.1 (plus legacy compat); route coverage is not full mobile E2E coverage |
+
+Harness 0.2.3-alpha.3 uses React 19 for Web and Desktop. Remote uses the React and slot registry supplied by Harness. The cross-device Relay validation above used 0.2.2-rc.1.
+
+If the upload status probe returns HTTP 404 or 405 before a remote mode is reported, the upload hook passes the original request to the local uploader. After remote mode is reported, control failures stop the upload until local mode is explicitly confirmed. Remote upload mutations are never replayed locally.
 
 Enable only one Remote Host entry per TUI profile. Use the `ds-harness-remote` CLI for authorization. See the [bundle instructions](../packages/tui/README.md).
 
 ## Harness carrier and attachments
 
-The Host, bundled Remote Client and Android use the official Typert carrier. Hosts without capability discovery or with only the early ApiProxy carrier are rejected. The retired custom `sessions.*`, `session.send`, `permissions.respond` and `sync.from` RPCs are not restored. Legacy branches in the independent VS Code client do not imply current Host support.
+The Host, bundled Remote Client and Android use the official Typert carrier. Hosts without capability discovery or with only the early ApiProxy carrier are rejected. The retired custom `sessions.*`, `session.send`, `permissions.respond` and `sync.from` RPCs are not restored.
 
 - Harness 0.2.2 requires the complete `ImageAttachmentRef`; Android retains byte length and dimensions. The Host bridge sends attachmentId to older Harness. An older client unable to supply the verified reference is explicitly rejected by the new official Gateway.
 - Virtual `session/control` sends both legacy key/value and new changes; virtual `session/page` includes cursor and accepts `session/events`.
+- DSH Desktop 0.2.2-rc.5's `terminal/watch` returns only session terminals owned by the current device. Native Harness runs `workspaceFiles/search` inside the verified session workspace. Office document preview supports both `officeKit/generation|render` (DSH ≥ 0.2.2-rc.2) and legacy `officeToPdf/generation|render`.
 - Local carriers require a live official owner Peer. Missing Peer or event services must fail explicitly; the standalone TUI bundle composes the official Remote APIs.
 - Both negotiated capability and `workspaceTypes.available` must permit a backend. Discovering a command or enabling a setting does not prove login or readiness.
 
 ## CodeX, ACP and platforms
 
-CodeX uses its independent App Server domain. Cursor, AGY, Pi, OpenCode, Claude and Hermes use the ACP gateway. Catalog, models, tools and history depend on the actual CLI; see [backend integration](acp-remote.md). A failed backend never falls back to a different backend.
+CodeX uses its independent App Server domain. Cursor, AGY, Pi, OpenCode, Claude, Hermes and Kimi use the ACP gateway. Catalog, models, tools and history depend on the actual CLI; see [backend integration](acp-remote.md). A failed backend never falls back to a different backend.
 
 OpenCode v1 native archive requires its authenticated private HTTP API. Pure stdio / v2 builds without that API return unavailable; deletion must not substitute for archive. See the [archive design](acp-remote.md#opencode-与原生归档).
 

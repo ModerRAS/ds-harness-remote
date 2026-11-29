@@ -20,13 +20,15 @@ For native Harness workspaces (`backend: "harness"`), the same Agent can use:
 
 | Tool | Purpose |
 | --- | --- |
+| `remote_list_presets` | List available agent presets on the Remote Host (`hostId`, `backend`, optional `workspaceId`). |
 | `remote_list_sessions` | List root sessions in an existing workspace; live catalog pagination. |
-| `remote_read_session` | Read bounded native history, with an older-page cursor and explicit truncation. |
-| `remote_create_session` | Create an empty session in the selected workspace. |
+| `remote_read_session` | Read bounded native history, `agentPreset` (when reported), with an older-page cursor and explicit truncation. |
+| `remote_create_session` | Create an empty session in the selected workspace, optionally composing a `preset` before the first turn. |
+| `remote_select_preset` | Select an agent preset for a blank session before its first turn starts. |
 | `remote_send_message` | Queue a text task or follow-up under existing Host permissions. |
 | `remote_wait_sessions` | Observe up to eight sessions, for up to 60 seconds; zero requests snapshots. |
 | `remote_interrupt_session` | Request interruption of the current execution; does not undo edits or delete queued messages. |
-| `remote_upload_file` | Upload a local file to a Harness workspace root (1 GiB on LAN/direct P2P; otherwise 20 MiB), without overwriting existing files. |
+| `remote_upload_file` | Upload a local file to a Harness workspace root (1 GiB on LAN/direct P2P, 100 MiB on member TURN/Relay connections, 20 MiB otherwise), without overwriting existing files. |
 | `remote_download_file` | Download a workspace-relative file to this plugin machine’s Downloads directory (50 MiB maximum). |
 | `remote_get_operation` | Read an operation receipt without executing the operation again. |
 
@@ -34,7 +36,7 @@ Session tools require explicit `hostId`, `backend` and `workspaceId`; existing-s
 
 For example, ask: “On the Linux Host, create a Harness session in my project, run its tests, and report the result here.” The Agent discovers the target, creates and messages a session, then waits and reads its history. An `idle` status does not prove the task objective succeeded. Pending approval/question detection is limited to retained history; use the native UI to handle those requests. Waiting never approves or interrupts work automatically.
 
-CodeX/ACP currently support workspace discovery only through these tools. This entry does not register an external MCP server. Terminal-only profiles are not a supported Host surface in this release; dsh-TUI integration is planned for a later version.
+CodeX/ACP currently support workspace discovery only through these tools. This entry does not register an external MCP server. For a dsh-TUI Host, install the matching standalone bundle. [dsh-TUI package guide](https://github.com/liguobao/ds-harness-remote/tree/main/packages/tui#readme)
 
 ## Install
 
@@ -44,13 +46,13 @@ In DeepSeek Harness Desktop, open **Extensions / Plugin management**, choose ins
 from **npm**, and enter:
 
 ```text
-ds-harness-remote@0.6.5
+ds-harness-remote@0.6.8
 ```
 
 Restart Desktop after installation. Its official `dsh` launcher can also install the package:
 
 ```sh
-dsh plugin --profile desktop add -w ds-harness-remote@0.6.5
+dsh plugin --profile desktop add -w ds-harness-remote@0.6.8
 ```
 
 Use Desktop's official launcher to manage its reserved `desktop` profile.
@@ -60,8 +62,13 @@ Use Desktop's official launcher to manage its reserved `desktop` profile.
 Add the current package version to the `web` profile, then restart Harness:
 
 ```sh
-dsh plugin --profile web add -w ds-harness-remote@0.6.5
+dsh plugin --profile web add -w ds-harness-remote@0.6.8
 ```
+
+## What’s new in 0.6.8
+
+- The Host loads even when the optional `@deepseek-ai/dsh-client-connection` package is absent. When the running Harness provides a Connection service, the Host can use it to create owner peers.
+- Mobile clients can hand a conversation to another agent, review a workspace Git diff, and select changes for follow-up. The attention inbox brings pending approvals and questions together. [Release notes](https://github.com/liguobao/ds-harness-remote/blob/main/docs/CHANGELOG.md#068)
 
 ## Highlights
 
@@ -76,7 +83,7 @@ dsh plugin --profile web add -w ds-harness-remote@0.6.5
 
 ## Compatibility
 
-The development baseline is DeepSeek Harness `dsh-v0.2.2-rc.1`, retaining the official Typert Remote / Session V3 carrier from `0.2.1-rc.5` and `0.2.0` RC. Earlier Typert carrier support remains capability-based.
+The development baseline is DeepSeek Harness `dsh-v0.2.3-alpha.3`, retaining the official Typert Remote / Session V3 carrier from `0.2.1-rc.5` and `0.2.0` RC. Earlier Typert carrier support remains capability-based.
 
 `0.5.19` removes Harness `0.1.1-rc.2` ApiProxy support from the Host and bundled Remote client. ApiProxy-only Hosts and missing capability discovery are rejected. CodeX/ACP Desktop projection also uses Typert only.
 
@@ -110,4 +117,4 @@ Downloads require a Harness workspace and session. Files are saved privately in 
 
 `remote_upload_file` requires an absolute `localPath` on the plugin machine, the Harness host/workspace/session identifiers, and an `operationId`. Optional `name` sets the remote filename. Upload only files the user authorizes sending to that Host. The existing connection-scoped uploader publishes in the session workspace root, renaming collisions. The tool returns the remote filename, path and byte count; it does not send the file to the Agent as prompt text. For uncertain commit delivery, inspect the receipt and workspace rather than retrying with a new operation key.
 
-Upload size follows the actual encrypted transport: LAN and direct P2P allow up to 1 GiB (1,073,741,824 bytes); TURN, Relay and unknown paths retain 20 MiB. Both the client and updated Host enforce the limit throughout transfer. Falling back to relay stops an oversized upload and removes uncommitted data. Older Hosts may retain 20 MiB. The upload tool deadline is one hour; chunks remain bounded at 64 KiB.
+Upload size follows the actual encrypted transport: LAN and direct P2P allow up to 1 GiB (1,073,741,824 bytes); TURN and Relay allow 100 MiB with an active network membership and 20 MiB otherwise. Unknown paths allow 20 MiB. Both the client and updated Host enforce the limit throughout transfer. Falling back to relay stops an oversized upload and removes uncommitted data. Older Hosts may retain 20 MiB. The upload tool deadline is one hour; binary-capable Hosts accept up to four 256 KiB chunks in flight. Older Hosts use 64 KiB Base64 chunks.

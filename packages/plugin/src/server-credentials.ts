@@ -1,7 +1,8 @@
-import { chmod, link, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, link, lstat, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { basename, dirname, join, sep } from 'node:path'
 import { z } from 'zod'
 import { uuidV7 } from './ids.js'
+import { CREDENTIALS_LOCK_DIRECTORY_MESSAGE, CREDENTIALS_LOCK_UNSUPPORTED_MESSAGE } from './safe-error.js'
 
 const credentialSchema = z.object({
   schemaVersion: z.literal(1),
@@ -63,6 +64,14 @@ export class ServerCredentialStore {
 
   async clear(): Promise<void> {
     await rm(this.path, { force: true })
+  }
+
+  async clearPairingArtifacts(): Promise<void> {
+    const directory = dirname(this.path)
+    await Promise.all([
+      rm(join(directory, 'pairing-host-only.json'), { force: true }),
+      rm(join(directory, 'host-pairing.json'), { force: true }),
+    ])
   }
 }
 
@@ -140,8 +149,13 @@ export class ServerCredentialsBusyError extends Error {
 export class ServerCredentialsLockUnsupportedError extends Error {
   readonly code = 'SERVER_CREDENTIALS_LOCK_UNSUPPORTED'
   constructor() {
-    super('Credential lock cannot create a hard link in DSH_HOME. Use a writable local ext4 or XFS file system.')
+    super(CREDENTIALS_LOCK_UNSUPPORTED_MESSAGE)
   }
+}
+
+export class ServerCredentialsLockDirectoryError extends Error {
+  readonly code = 'SERVER_CREDENTIALS_LOCK_DIRECTORY'
+  constructor() { super(CREDENTIALS_LOCK_DIRECTORY_MESSAGE) }
 }
 
 export const SERVER_CREDENTIALS_QUEUE_MARKER = 'DSH_REFRESH_LOCK_V2\n'
@@ -153,6 +167,11 @@ async function ensureQueueMarker(lock: string, deadline: number): Promise<void> 
       await publishExclusive(lock, SERVER_CREDENTIALS_QUEUE_MARKER)
       return
     } catch (error) {
+      if (error instanceof ServerCredentialsLockUnsupportedError) {
+        // On Windows a hard link to an occupied directory can fail with EPERM.
+        await assertLockIsNotDirectory(lock)
+        throw error
+      }
       if (!(await isLockContention(error, lock))) throw error
       if (await readQueueMarker(lock) === SERVER_CREDENTIALS_QUEUE_MARKER) return
       if (Date.now() >= deadline) throw new ServerCredentialsBusyError()
@@ -190,14 +209,31 @@ async function participants(lock: string): Promise<QueueParticipant[]> {
   return result
 }
 
+const HARD_LINK_UNSUPPORTED_CODES = new Set(['EXDEV', 'EOPNOTSUPP', 'ENOTSUP', 'ENOSYS'])
+const HARD_LINK_PERMISSION_CODES = new Set(['EPERM', 'EACCES'])
+
 async function publishExclusive(path: string, record: string): Promise<void> {
   const temporary = `${path}.${process.pid}.${uuidV7()}.tmp`
   await writeFile(temporary, record, { mode: 0o600, flag: 'wx' })
   try {
     try { await link(temporary, path) } catch (error) {
-      if (error instanceof Error && 'code' in error
-        && ['EXDEV', 'EOPNOTSUPP', 'ENOTSUP', 'ENOSYS', 'EPERM', 'EACCES'].includes(String(error.code))) {
-        throw new ServerCredentialsLockUnsupportedError()
+      if (error instanceof Error && 'code' in error) {
+        const code = String(error.code)
+        if (HARD_LINK_UNSUPPORTED_CODES.has(code)) {
+          throw new ServerCredentialsLockUnsupportedError()
+        }
+        if (HARD_LINK_PERMISSION_CODES.has(code)) {
+          // On Windows, link() onto an already-existing queue marker or directory
+          // can reject with EPERM/EACCES instead of EEXIST. Treat only a missing
+          // target as lack of hard-link support so existing markers enter normal
+          // contention handling instead of permanently halting Host reconnects.
+          const metadata = await lstat(path).catch(reason => {
+            if (reason instanceof Error && 'code' in reason && reason.code === 'ENOENT') return undefined
+            throw reason
+          })
+          if (metadata?.isDirectory()) throw new ServerCredentialsLockDirectoryError()
+          if (metadata === undefined) throw new ServerCredentialsLockUnsupportedError()
+        }
       }
       throw error
     }
@@ -207,7 +243,7 @@ async function publishExclusive(path: string, record: string): Promise<void> {
 async function isLockContention(error: unknown, path: string): Promise<boolean> {
   if (!(error instanceof Error) || !('code' in error)) return false
   if (error.code === 'EEXIST') return true
-  if (process.platform !== 'win32' || error.code !== 'EPERM') return false
+  if (error.code !== 'EPERM' && error.code !== 'EACCES') return false
   return exists(path)
 }
 
@@ -219,10 +255,19 @@ async function readLockRecord(path: string): Promise<string | undefined> {
 }
 
 async function readQueueMarker(lock: string): Promise<string | undefined> {
+  await assertLockIsNotDirectory(lock)
   try { return await readLockRecord(lock) } catch (error) {
-    if (error instanceof Error && 'code' in error && error.code === 'EISDIR') return undefined
+    if (error instanceof Error && 'code' in error && error.code === 'EISDIR') throw new ServerCredentialsLockDirectoryError()
     throw error
   }
+}
+
+async function assertLockIsNotDirectory(lock: string): Promise<void> {
+  const metadata = await lstat(lock).catch(error => {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return undefined
+    throw error
+  })
+  if (metadata?.isDirectory()) throw new ServerCredentialsLockDirectoryError()
 }
 
 async function ownerExited(pid: number): Promise<boolean> {

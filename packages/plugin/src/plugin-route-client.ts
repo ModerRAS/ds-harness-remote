@@ -51,6 +51,7 @@ function isAbortFailure(error: unknown, signal?: AbortSignal): boolean {
 export interface PluginRouteClientOptions {
   /** Publish a remote roster only after the official Session catalog has caught up. */
   beforeResponse?(status: Record<string, unknown>, body: Record<string, unknown>, json: unknown, signal: AbortSignal): Promise<void>
+  isLanWeb?(signal: AbortSignal): Promise<boolean>
 }
 
 /** Route authority is read before each plugin request, including the first page load. */
@@ -117,6 +118,7 @@ export function createPluginRouteFetch(original: Fetch, baseUrl: string, options
     const lifetime = signal ?? AbortSignal.timeout(45_000)
     try {
       lifetime.throwIfAborted()
+      if (options.isLanWeb && await options.isLanWeb(lifetime)) return original(input, init)
       // The 10s probe deadline is ours, not the caller's: while the outer
       // lifetime is still live, a probe timeout means the local control
       // channel is wedged, which needs a distinct reload-the-plugin signal.
@@ -237,8 +239,10 @@ export function createPluginRouteCatalogGuard(
     const sessions = await readSessions()
     const containsSessions = () => {
       const snapshot = sessions.list.getSnapshot()
+      if (snapshot.phase !== 'ready') return false
+      if (snapshot.ids.length >= 2048) return true
       const known = new Set(snapshot.ids)
-      return snapshot.phase === 'ready' && [...required].every(id => known.has(id))
+      return [...required].every(id => known.has(id))
     }
     // A first refresh may join a pull that started before the Bot mutation.
     // One further pull lets that in-flight baseline finish without an unbounded retry loop.
@@ -296,7 +300,7 @@ function botSessionIds(endpoint: unknown, value: Record<string, unknown>): Set<s
     }
   }
   switch (endpoint) {
-    case 'state': case 'delete-bot': case 'delete-room': case 'set-main': case 'remove-agent': case 'goal-draft': case 'goal-control': roster(); break
+    case 'state': case 'delete-bot': case 'delete-room': case 'set-main': case 'remove-agent': case 'goal-draft': case 'goal-control': case 'task-note': case 'task-cancel': roster(); break
     case 'create-bot': case 'duplicate-bot': case 'update-bot': bot(value); break
     case 'create-room': room(value); break
     case 'update-room': room(value.room); break

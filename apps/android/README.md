@@ -193,7 +193,7 @@ and deep Doze can still suspend networking; a foreground service and wake lock d
 the app from those policies. If necessary, allow notifications and unrestricted battery use in
 Android app settings. Long screen-off/background behavior still requires device validation.
 
-Harness conversations expose **Files** and **Terminal** from `+` → **Tool access** through the Host's fixed official Typert allowlist, requiring the native APIs in DSH 0.1.6-alpha.2 or later. Files lists workspace directories and previews UTF-8 text in 200-line pages without mutations; its title-bar Back returns from a file to its directory and closes the panel only at the workspace root, and refresh stays in the title bar. PNG/JPEG/GIF/WebP images and PDFs use bounded `workspaceFiles/stat` / `readBytes` reads, with size, offset, version, and content validation. DOC/DOCX/XLS/XLSX/PPT/PPTX use the Host's existing `officeToPdf` service, when available, and the same PDF viewer. The app allows up to 8 MiB per image preview, 16 MiB per PDF preview, and 50 MiB per Office source. Unsupported binary formats are not opened as text; HTML and SVG are never executed.
+Harness conversations expose **Files** and **Terminal** from `+` → **Tool access** through the Host's fixed official Typert allowlist, requiring the native APIs in DSH 0.1.6-alpha.2 or later. Files lists workspace directories and previews UTF-8 text in 200-line pages without mutations; its title-bar Back returns from a file to its directory and closes the panel only at the workspace root, and refresh stays in the title bar. PNG/JPEG/GIF/WebP images and PDFs use bounded `workspaceFiles/stat` / `readBytes` reads, with size, offset, version, and content validation. DOC/DOCX/XLS/XLSX/PPT/PPTX use the Host's existing `officeKit` (or legacy `officeToPdf`) service, when available, and the same PDF viewer. The app allows up to 8 MiB per image preview, 16 MiB per PDF preview, and 50 MiB per Office source. Unsupported binary formats are not opened as text; HTML and SVG are never executed.
 
 PDF.js is pinned and bundled into a local, navigation-blocked WebView with no external resources, PDF scripts, links, forms, or downloads. Documents stay in memory: there is no app-managed plaintext file cache or external viewer handoff. Only one page is rendered at a time with a bounded canvas. Office conversions get a longer client request timeout, but Host limits still apply. Large conversion responses use the existing transfer carrier; mobile limits do not change the Host conversion limits. Encrypted PDFs and text selection in the PDF canvas are not supported. The bounded text overlay is best-effort; TalkBack still needs device validation. External CMaps and WebAssembly decoders are not bundled, so some legacy CJK PDFs or JPEG2000 images may render incompletely. Missing Host fonts are shown as a layout warning. Images are capped at 8192 pixels per side and 16 million pixels total. Closing or navigating away cancels pending reads and discards preview state.
 
@@ -270,3 +270,33 @@ New Bots ask only for a name and optional model; omitted model/avatar settings u
 ### Saving workspace files
 
 The file preview header offers Save to phone. On Android 10 and newer it writes to the system Downloads folder using MediaStore, without directory access permission. Android 8–9 use the system directory picker. Saves are limited to 100 MiB and use a temporary app-cache file, deleted after completion or cancellation; normal preview does not create this download cache. Incomplete MediaStore entries are not published. A short toast confirms successful saves.
+
+## Live task notifications
+
+Android 16 and later can promote an active task notification (running turns,
+pending approvals, and unanswered questions) to a system Live Update; running
+tasks with a start timestamp show a live timer, while waiting states show short
+status text. The notification also supplies Xiaomi Focus and Samsung Now Bar
+presentation data on compatible devices. Tapping the notification opens the
+pending attention inbox or the corresponding conversation. When no active task
+remains, the live surface clears back to the standard ongoing connection
+notification, while pending-input, completion, and failure alerts are posted as
+separate notifications when enabled outside the active conversation.
+
+ColorOS 16 and later (Android 16+, on OPPO, OnePlus, and realme devices)
+surface active tasks in Fluid Cloud / Live Alerts through standard Android 16
+Live Updates; no vendor scene identifier or extra build flag is needed. Enable
+the per-app Live Updates / Fluid Cloud toggle in system settings (for example,
+under *Notifications & status bar* for the app—labeled *Live Alerts* or
+「流体云显示实时活动」 depending on system language and firmware; lock screen
+and banner options are optional). That switch is independent of the standard
+notification permission and may be off by default (such as on sideloaded
+builds). Earlier OS versions without Android 16 Live Updates (including ColorOS
+15 and earlier) remain on the standard ongoing notification path.
+
+For vendor-approved builds, set `DSH_VIVO_ATOMIC_SCENE` (vivo or iQOO) or
+`DSH_HUAWEI_LIVE_EVENT` (Huawei Android APK) to the identifier approved for this
+app's remote task notifications before running Expo prebuild. Each option enables
+local create, update and end notifications for that vendor. Builds without a scene
+identifier use the Android notification path. Display depends on the device software,
+app eligibility and the user's notification settings.

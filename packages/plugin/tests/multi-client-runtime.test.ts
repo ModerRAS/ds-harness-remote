@@ -1,7 +1,10 @@
 import { runScenarios, scenarioName } from '../../../scripts/test-scenarios.mjs'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { createRpcRequest, type LoopbackRead, type LoopbackWsRead, type RemoteMessage, type RpcErrorPayload, type RpcResponsePayload } from '@dsh-remote/protocol'
 import { describe, expect, it, vi } from 'vitest'
 import { WebSocketServer } from 'ws'
@@ -11,23 +14,48 @@ import type { SafeLogger } from '../src/logging.js'
 import { HostPluginRuntime } from '../src/service.js'
 import { probeRemoteHostFeatures } from '../src/client-capabilities.js'
 import { HostServerConnection } from '../src/server-connection.js'
+import { ServerCredentialStore } from '../src/server-credentials.js'
 import { CodexRemoteDomain } from '../src/codex/domain.js'
 import { CodexAppServerError, type CodexAppServerLike } from '../src/codex/app-server.js'
 import type { AuthenticatedPeerChannel } from '../src/types.js'
 import type { LocalTypertGateway, TypertRpcResult } from '../src/typert-gateway-contract.js'
 
 describe('HostPluginRuntime multi-Client routing', () => {
-  it('does not start inbound Host authorization when control is disabled at startup', async () => {
+  it('controls inbound Host server connection startup according to hostControl and pairingHostOnly policy', async () => {
     const start = vi.spyOn(HostServerConnection.prototype, 'start').mockImplementation(() => undefined)
     try {
-      await runScenarios([false, true].map(enabled => ({ name: 'hostControl=' + enabled, run: async () => {
+      await runScenarios([
+        { name: 'hostControl=false without pairing policy skips startup', enabled: false, pairingHostOnly: false },
+        { name: 'hostControl=false with pairingHostOnly self-heals startup', enabled: false, pairingHostOnly: true },
+        { name: 'hostControl=true starts normally', enabled: true, pairingHostOnly: false },
+      ].map(({ name, enabled, pairingHostOnly }) => ({ name, run: async () => {
         start.mockClear()
-        const runtime = new HostPluginRuntime({ ...config(), serverUrl: 'https://server.example', hostControl: { enabled } }, Object.assign(identities(), { directory: '/fixture/host-identity' }), logger())
+        const directory = await mkdtemp(join(tmpdir(), 'dsh-host-startup-'))
+        const log = logger()
+        if (pairingHostOnly) await new ServerCredentialStore(directory).restrictPairingHostOnly()
+        const runtime = new HostPluginRuntime(
+          { ...config(), serverUrl: 'https://server.example', hostControl: { enabled } },
+          Object.assign(identities(), { directory }),
+          log,
+        )
         try {
           await runtime.start()
-          expect(start).toHaveBeenCalledTimes(enabled ? 1 : 0)
-          if (!enabled) expect(runtime.hostStatus()).toMatchObject({ online: false, authorized: false, accountRequired: false })
-        } finally { await runtime.close() }
+          const shouldStart = enabled || pairingHostOnly
+          expect(start).toHaveBeenCalledTimes(shouldStart ? 1 : 0)
+          if (!enabled && !pairingHostOnly) {
+            expect(runtime.hostStatus()).toMatchObject({ online: false, authorized: false, accountRequired: false, pairingHostOnly: false })
+            expect(log.info).toHaveBeenCalledWith('host control disabled; skipping server control connection')
+          } else if (!enabled && pairingHostOnly) {
+            expect(runtime.hostStatus()).toMatchObject({ pairingHostOnly: true })
+            expect(log.info).toHaveBeenCalledWith('pairing host-only policy overrides disabled hostControl; starting server control connection')
+          } else {
+            expect(log.info).not.toHaveBeenCalledWith('host control disabled; skipping server control connection')
+            expect(log.info).not.toHaveBeenCalledWith('pairing host-only policy overrides disabled hostControl; starting server control connection')
+          }
+        } finally {
+          await runtime.close()
+          await rm(directory, { recursive: true, force: true })
+        }
       } })))
     } finally { start.mockRestore() }
   })
@@ -120,14 +148,17 @@ describe('HostPluginRuntime multi-Client routing', () => {
                 scenario === 'ready'
                   ? [
                       'workspace.upload.v1',
-                                  'codex.appserver.v1',
+                      'codex.appserver.v1',
                       'codex.appserver.transfer.v1',
+                      'codex.project.manage.v1',
                       'remote.history.compact.v1',
                       'remote.compaction.async.v1',
                       'workspace.upload.binary.v1',
                       'workspace.upload.lan.v1',
+                      'workspace.git.read.v1',
+                      'attention.inbox.v1',
                     ]
-                  : ['workspace.upload.v1', 'remote.history.compact.v1', 'remote.compaction.async.v1', 'workspace.upload.binary.v1', 'workspace.upload.lan.v1'],
+                  : ['workspace.upload.v1', 'remote.history.compact.v1', 'remote.compaction.async.v1', 'workspace.upload.binary.v1', 'workspace.upload.lan.v1', 'workspace.git.read.v1', 'attention.inbox.v1'],
               )
               expect(result.workspaceTypes).toEqual(
                 scenario === 'ready'
@@ -639,6 +670,141 @@ describe('HostPluginRuntime multi-Client routing', () => {
       await runtime.close()
       for (const upstream of upstreams) { for (const socket of upstream.clients) socket.terminate(); upstream.close() }
       await Promise.all(servers.map(server => new Promise<void>(resolve => server.close(() => resolve()))))
+    }
+  })
+
+  it('resolves runtime.start() after codexStartupGraceMs without unhandled rejection while fast startup still advertises codex.appserver.v1', async () => {
+    await runScenarios(['slow-resolves-after-grace', 'slow-rejects-after-grace', 'fast-startup'].map(mode => ({
+      name: mode,
+      run: async () => {
+        const settings = { ...config(), codex: { enabled: true, binary: '/test/codex' } }
+        const log = logger()
+        const runtime = new HostPluginRuntime(
+          settings,
+          identities(),
+          log,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          50,
+        )
+        let ready = false
+        let releaseAppStart!: () => void
+        const appStartGate = new Promise<void>(resolve => { releaseAppStart = resolve })
+        const app: CodexAppServerLike = {
+          start: vi.fn(async () => {
+            if (mode === 'slow-resolves-after-grace') await appStartGate
+            ready = true
+          }),
+          isReady: () => ready,
+          call: vi.fn(async method => {
+            if (method === 'account/read') return { requiresOpenaiAuth: true, account: { type: 'chatgpt' } }
+            throw new Error(`Unexpected Codex call: ${method}`)
+          }),
+          respond: vi.fn(async () => undefined),
+          respondError: vi.fn(async () => undefined),
+          onInbound: () => () => undefined,
+          onUnavailable: () => () => undefined,
+          close: vi.fn(async () => { ready = false }),
+        }
+        const codexDomain = new CodexRemoteDomain(settings.codex, log, () => app)
+        ;(runtime as unknown as { codex: CodexRemoteDomain }).codex = codexDomain
+        let rejectCodexStart!: (error: Error) => void
+        if (mode === 'slow-rejects-after-grace') {
+          vi.spyOn(codexDomain, 'start').mockImplementation(
+            () => new Promise<void>((_resolve, reject) => { rejectCodexStart = reject }),
+          )
+        }
+
+        const unhandled: unknown[] = []
+        const onUnhandled = (reason: unknown) => { unhandled.push(reason) }
+        process.on('unhandledRejection', onUnhandled)
+        const channel = fakeChannel(`grace-${mode}`, 'client-phone')
+        const describe = async () => {
+          const request = createRpcRequest('harness.transport.describe', {})
+          channel.push(request)
+          for (let i = 0; i < 10; i += 1) {
+            const response = channel.sent().find(message => message.type === 'rpc.response'
+              && (message.payload as RpcResponsePayload).requestId === request.id)
+            if (response !== undefined) {
+              return (response.payload as RpcResponsePayload).result as {
+                capabilities: string[]
+                workspaceTypes: unknown[]
+              }
+            }
+            await Promise.resolve()
+          }
+          throw new Error('harness.transport.describe response not received')
+        }
+
+        vi.useFakeTimers()
+        try {
+          let startSettled = false
+          const startPromise = runtime.start().then(() => { startSettled = true })
+          if (mode === 'fast-startup') {
+            await vi.advanceTimersByTimeAsync(0)
+            await startPromise
+            expect(startSettled).toBe(true)
+            expect(log.info).not.toHaveBeenCalledWith('Codex initialization continuing in background after startup grace')
+            await runtime.acceptAuthenticatedPeer(channel)
+            const initial = await describe()
+            expect(initial.capabilities).toContain('codex.appserver.v1')
+            expect(initial.capabilities).toContain('codex.appserver.transfer.v1')
+          } else {
+            await vi.advanceTimersByTimeAsync(49)
+            expect(startSettled).toBe(false)
+            await vi.advanceTimersByTimeAsync(1)
+            await startPromise
+            expect(startSettled).toBe(true)
+            expect(log.info).toHaveBeenCalledWith('Codex initialization continuing in background after startup grace')
+
+            await runtime.acceptAuthenticatedPeer(channel)
+            const beforeReady = await describe()
+            expect(beforeReady.capabilities).not.toContain('codex.appserver.v1')
+
+            if (mode === 'slow-resolves-after-grace') {
+              releaseAppStart()
+              await vi.advanceTimersByTimeAsync(0)
+              const afterReady = await describe()
+              expect(afterReady.capabilities).toContain('codex.appserver.v1')
+              expect(afterReady.capabilities).toContain('codex.appserver.transfer.v1')
+            } else {
+              rejectCodexStart(new CodexAppServerError('CODEX_START_FAILED', 'background start failed'))
+              await vi.advanceTimersByTimeAsync(0)
+              expect(unhandled).toEqual([])
+            }
+          }
+        } finally {
+          releaseAppStart()
+          await runtime.close()
+          vi.useRealTimers()
+          process.off('unhandledRejection', onUnhandled)
+        }
+      },
+    })))
+  })
+
+  it('triggers codex.tryRecoverOnDemand on reconnectHost only after verifying serverConnection is configured', async () => {
+    const runtime = new HostPluginRuntime({ ...config(), codex: { enabled: true, binary: '/test/codex' } }, identities(), logger())
+    const recoverSpy = vi.spyOn((runtime as unknown as { codex: CodexRemoteDomain }).codex, 'tryRecoverOnDemand')
+    const reconnect = vi.fn()
+    try {
+      expect(() => runtime.reconnectHost()).toThrow('Configure serverUrl before reconnecting.')
+      expect(recoverSpy).not.toHaveBeenCalled()
+
+      ;(runtime as unknown as { serverConnection: { reconnect: () => void; stop: () => Promise<void> } }).serverConnection = {
+        reconnect,
+        stop: async () => undefined,
+      }
+      runtime.reconnectHost()
+      expect(recoverSpy).toHaveBeenCalledTimes(1)
+      expect(reconnect).toHaveBeenCalledTimes(1)
+    } finally {
+      await runtime.close()
     }
   })
 })

@@ -207,7 +207,10 @@ export class Store {
   }
   refresh(deviceId: string, token: string) {
     const record = this.state.tokens[hash(token)]
-    if (!record || record.kind !== 'refresh' || record.deviceId !== deviceId) throw new ApiError('AUTH_INVALID', 401)
+    if (!record || record.kind !== 'refresh' || record.deviceId !== deviceId) {
+      if (this.revokedDevice(deviceId)) throw new ApiError('DEVICE_REVOKED', 403)
+      throw new ApiError('AUTH_INVALID', 401)
+    }
     this.get(deviceId, record.accountKey)
     if (record.expires <= Date.now()) throw new ApiError('TOKEN_EXPIRED', 401)
     if (!record.used) return this.issue(record.accountKey, deviceId, record.expires, { token, record })
@@ -226,6 +229,9 @@ export class Store {
     // Return the original expiry, including an expired access bearer. The
     // recovered, still-valid refresh token can then rotate normally.
     return { ...pair, accessTokenExpiresAt: record.recovery.accessExpires, refreshTokenExpiresAt: next.expires }
+  }
+  private revokedDevice(deviceId: string): boolean {
+    return Object.values(this.state.accounts).some(account => account.devices[deviceId]?.revoked === true)
   }
   invalidate(key: string, deviceId: string): void {
     for (const [id, value] of Object.entries(this.state.tokens)) {

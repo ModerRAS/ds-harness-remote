@@ -1,10 +1,11 @@
+import { AccountTwoFactorRequired } from './account-two-factor-required.js'
 import type { PairingCredentials } from './pairing-contract.js'
 import { platform } from 'node:os'
 import { fromBase64Url, toBase64Url } from '@dsh-remote/crypto'
 import { deviceTokenPairSchema, type DeviceTokenPair as TokenPair } from '@dsh-remote/protocol'
 import type { RtcIceServer } from '@dsh-remote/webrtc'
 import type { HostIdentity } from './identity-store.js'
-import { ServerCredentialsBusyError, ServerCredentialsLockUnsupportedError, type ServerCredentialStore, type ServerCredentials } from './server-credentials.js'
+import { ServerCredentialsBusyError, ServerCredentialsLockDirectoryError, ServerCredentialsLockUnsupportedError, type ServerCredentialStore, type ServerCredentials } from './server-credentials.js'
 import { normalizeServerUrl } from './config.js'
 import { PLUGIN_VERSION } from './version.js'
 
@@ -68,12 +69,20 @@ export interface AuthorizedPeerDevice extends ServerHostDevice {
   identityKey: string
 }
 
+export interface DshWebRequest {
+  clientDeviceId: string
+  connectionId: string
+  requestId: string
+  leaseExpiresAt: number
+}
+
 export class HostServerApi {
   readonly baseUrl: string
   private hostOnly = false
   private identity?: HostIdentity
   private credentials?: ServerCredentials
   private credentialsPromise?: Promise<ServerCredentials>
+  private credentialsEpoch = 0
   private harnessVersion?: string
   private readonly lifetime = new AbortController()
 
@@ -87,7 +96,18 @@ export class HostServerApi {
     this.baseUrl = normalizeServerUrl(serverUrl, httpServerAllowlist)
   }
 
-  bindIdentity(identity: HostIdentity): void { this.identity = identity }
+  bindIdentity(identity: HostIdentity): void {
+    if (this.identity !== undefined && this.identity.deviceId !== identity.deviceId) {
+      this.resetCachedCredentials()
+    }
+    this.identity = identity
+  }
+
+  resetCachedCredentials(): void {
+    this.credentialsEpoch += 1
+    this.credentials = undefined
+    this.credentialsPromise = undefined
+  }
 
   setHarnessVersion(version: string | undefined): void { this.harnessVersion = version }
 
@@ -99,7 +119,18 @@ export class HostServerApi {
   pairingHostOnly(): boolean { return this.hostOnly }
 
   async loadStoredPolicy(): Promise<void> {
-    this.hostOnly = this.role === 'host' && (await this.store.pairingHostOnly() || (await this.store.load(this.baseUrl, this.requireIdentity().deviceId))?.pairingRestricted === true)
+    const identity = this.requireIdentity()
+    const epoch = this.credentialsEpoch
+    const policyHostOnly = this.role === 'host' && await this.store.pairingHostOnly()
+    const stored = await this.store.load(this.baseUrl, identity.deviceId).catch(error => {
+      if (policyHostOnly) return undefined
+      throw error
+    })
+    if (epoch !== this.credentialsEpoch) return
+    this.hostOnly = this.role === 'host' && (policyHostOnly || stored?.pairingRestricted === true)
+    if (stored !== undefined && this.credentials === undefined && stored.refreshTokenExpiresAt > Date.now()) {
+      this.credentials = stored
+    }
   }
 
   async adoptPairing(result: PairingCredentials): Promise<void> {
@@ -137,9 +168,11 @@ export class HostServerApi {
   }
 
   async clearAuthorization(): Promise<void> {
-    this.credentials = undefined
-    this.credentialsPromise = undefined
-    await this.store.clear()
+    this.resetCachedCredentials()
+    await this.withRefreshLock(async () => {
+      await this.store.clear()
+      this.resetCachedCredentials()
+    })
   }
 
   async revokeCurrentDevice(): Promise<void> {
@@ -160,16 +193,29 @@ export class HostServerApi {
     email: string,
     password: string,
     recoverIdentity?: () => Promise<HostIdentity>,
+    verification?: AccountVerification,
   ): Promise<DeviceAuthorization> {
     this.bindIdentity(identity)
     const account = email.trim()
-    if (account.length === 0 || password.length === 0) {
+    if (verification === undefined && (account.length === 0 || password.length === 0)) {
       throw new ServerApiError('INVALID_MESSAGE', 'Email and password are required.', false)
     }
-    const login = validateWebLogin(await this.publicRequest<unknown>('/api/v1/auth/login', {
+    if (verification !== undefined && verification.serverUrl !== this.baseUrl) {
+      throw new ServerApiError('TWO_FACTOR_EXPIRED', 'The Server changed. Sign in again.', false)
+    }
+    const response = await this.publicRequest<unknown>(verification === undefined ? '/api/v1/auth/login' : '/api/v1/auth/2fa/verify', {
       method: 'POST',
-      body: JSON.stringify({ email: account, password }),
-    }))
+      body: JSON.stringify(verification === undefined
+        ? { email: account, password }
+        : { challenge: verification.challenge, code: verification.code }),
+    })
+    if (verification === undefined && isAccountRecord(response) && response.twoFactorRequired === true) {
+      if (typeof response.challenge !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(response.challenge)) {
+        throw new ServerApiError('INVALID_MESSAGE', 'The Server returned an invalid two-factor challenge.', false)
+      }
+      throw new AccountTwoFactorRequired(response.challenge, this.baseUrl)
+    }
+    const login = validateWebLogin(response)
     const authorization = {
       accountToken: login.token,
       account: login.account,
@@ -347,17 +393,29 @@ export class HostServerApi {
     if (this.credentials !== undefined && this.credentials.accessTokenExpiresAt > Date.now() + 30_000) {
       return this.credentials
     }
-    this.credentialsPromise ??= this.loadOrIssue(identity).finally(() => { this.credentialsPromise = undefined })
-    this.credentials = await this.credentialsPromise
-    return this.credentials
+    const epoch = this.credentialsEpoch
+    const promise = this.credentialsPromise ?? (() => {
+      let created!: Promise<ServerCredentials>
+      created = this.loadOrIssue(identity, epoch).finally(() => {
+        if (this.credentialsPromise === created) this.credentialsPromise = undefined
+      })
+      this.credentialsPromise = created
+      return created
+    })()
+    const resolved = await promise
+    this.assertCredentialsEpoch(epoch)
+    this.credentials = resolved
+    return resolved
   }
 
   async refreshCredentials(rejectedAccessToken = this.credentials?.accessToken): Promise<ServerCredentials> {
     const identity = this.requireIdentity()
-    this.credentials = await this.withRefreshLock(async () => {
+    const epoch = this.credentialsEpoch
+    const refreshed = await this.withRefreshLock(async () => {
       // Another process may have rotated the token while we waited for the lock.
       const stored = await this.store.load(this.baseUrl, identity.deviceId)
       if (stored === undefined || stored.refreshTokenExpiresAt <= Date.now()) {
+        this.assertCredentialsEpoch(epoch)
         // A rejected Client read must not implicitly register a signed-out device.
         if (this.role === 'client') throw new ServerApiError('ACCOUNT_AUTH_REQUIRED', 'Client sign-in is required.', false)
         return this.register(identity)
@@ -365,9 +423,17 @@ export class HostServerApi {
       if (stored.accessToken !== rejectedAccessToken && stored.accessTokenExpiresAt > Date.now() + 30_000) {
         return stored
       }
-      return this.rotateCredentials(identity, stored)
+      return this.rotateCredentials(identity, stored, epoch)
     })
-    return this.credentials
+    this.assertCredentialsEpoch(epoch)
+    this.credentials = refreshed
+    return refreshed
+  }
+
+  private assertCredentialsEpoch(epoch: number): void {
+    if (epoch !== this.credentialsEpoch) {
+      throw new ServerApiError('CONNECTION_CLOSED', 'Authorization state changed during authentication.', false)
+    }
   }
 
   private async withRefreshLock<T>(operation: () => Promise<T>): Promise<T> {
@@ -377,7 +443,7 @@ export class HostServerApi {
       if (error instanceof ServerCredentialsBusyError) {
         throw new ServerApiError(error.code, error.message, true)
       }
-      if (error instanceof ServerCredentialsLockUnsupportedError) {
+      if (error instanceof ServerCredentialsLockUnsupportedError || error instanceof ServerCredentialsLockDirectoryError) {
         throw new ServerApiError(error.code, error.message, false)
       }
       throw error
@@ -387,8 +453,10 @@ export class HostServerApi {
   private async rotateCredentials(
     identity: HostIdentity,
     stored: ServerCredentials,
+    epoch: number,
     allowRecoveredRotation = true,
   ): Promise<ServerCredentials> {
+    this.assertCredentialsEpoch(epoch)
     let tokens: TokenPair
     try {
       tokens = await this.publicRequest<TokenPair>('/api/v1/auth/refresh', {
@@ -403,13 +471,14 @@ export class HostServerApi {
           if (latest !== undefined && latest.refreshToken !== stored.refreshToken &&
               latest.refreshTokenExpiresAt > Date.now()) {
             if (latest.accessTokenExpiresAt > Date.now() + 30_000) return latest
-            if (allowRecoveredRotation) return this.rotateCredentials(identity, latest, false)
+            if (allowRecoveredRotation) return this.rotateCredentials(identity, latest, epoch, false)
           }
         }
         throw new ServerApiError(error.code, error.message, error.retryable, error.status, 'credential_refresh', error.reason)
       }
       throw error
     }
+    this.assertCredentialsEpoch(epoch)
     const saved = await this.store.save({
       ...stored,
       ...validateTokens(tokens),
@@ -420,7 +489,7 @@ export class HostServerApi {
     // never put an already-expired accessToken on the wire.
     if (allowRecoveredRotation && saved.accessTokenExpiresAt <= Date.now() + 30_000
       && saved.refreshToken !== stored.refreshToken && saved.refreshTokenExpiresAt > Date.now()) {
-      return this.rotateCredentials(identity, saved, false)
+      return this.rotateCredentials(identity, saved, epoch, false)
     }
     if (saved.accessTokenExpiresAt <= Date.now()) {
       throw new ServerApiError(
@@ -489,14 +558,28 @@ export class HostServerApi {
     return { online: result.online, ...(typeof result.lastSeenAt === 'number' ? { lastSeenAt: result.lastSeenAt } : {}) }
   }
 
-  private async loadOrIssue(identity: HostIdentity): Promise<ServerCredentials> {
+  async dshWebRequest(action: 'allocate' | 'grant' | 'check', input: DshWebRequest & { useServerLease?: true }, signal: AbortSignal, sessionId?: string): Promise<unknown> {
+    const path = this.dshWebPath() + (action === 'allocate' ? '' : `/${action}`)
+    return this.request(path, { method: 'POST', body: JSON.stringify({ ...input, sessionId }), signal })
+  }
+
+  async closeDshWeb(sessionId: string): Promise<void> {
+    await this.request(this.dshWebPath() + '/' + encodeURIComponent(sessionId), { method: 'DELETE', signal: AbortSignal.timeout(3_000) })
+  }
+
+  private dshWebPath(): string {
+    return `/api/v1/hosts/${encodeURIComponent(this.requireIdentity().deviceId)}/dsh-web/sessions`
+  }
+
+  private async loadOrIssue(identity: HostIdentity, epoch: number): Promise<ServerCredentials> {
     return this.withRefreshLock(async () => {
       const stored = await this.store.load(this.baseUrl, identity.deviceId)
       if (stored === undefined || stored.refreshTokenExpiresAt <= Date.now() + 30_000) {
+        this.assertCredentialsEpoch(epoch)
         return this.register(identity)
       }
       if (stored.accessTokenExpiresAt > Date.now() + 30_000) return stored
-      return this.rotateCredentials(identity, stored)
+      return this.rotateCredentials(identity, stored, epoch)
     })
   }
 
@@ -508,6 +591,7 @@ export class HostServerApi {
       authorizationMethod: 'account'
     },
   ): Promise<ServerCredentials> {
+    const epoch = this.credentialsEpoch
     const tokens = await this.publicRequest<TokenPair>('/api/v1/devices/register', {
       method: 'POST',
       body: JSON.stringify({
@@ -515,11 +599,17 @@ export class HostServerApi {
         device: this.deviceDescriptor(identity),
       }),
     }, authorization?.accountToken)
-    this.credentials = await this.saveTokens(identity, validateTokens(tokens), {
+    if (this.credentialsEpoch !== epoch || this.identity?.deviceId !== identity.deviceId) {
+      throw new ServerApiError('CONNECTION_CLOSED', 'Authorization state changed during registration.', false)
+    }
+    const saved = await this.saveTokens(identity, validateTokens(tokens), {
       authorizationMethod: authorization?.authorizationMethod ?? 'account',
       ...(authorization?.account === undefined ? {} : { account: authorization.account }),
     })
-    return this.credentials
+    if (this.credentialsEpoch === epoch && this.identity?.deviceId === identity.deviceId) {
+      this.credentials = saved
+    }
+    return saved
   }
 
   private deviceDescriptor(identity: HostIdentity): Record<string, unknown> {
@@ -657,6 +747,12 @@ export class ServerApiError extends Error {
   ) { super(message) }
 }
 
+export interface AccountVerification {
+  challenge: string
+  code: string
+  serverUrl: string
+}
+
 function validateTokens(value: unknown): TokenPair {
   const parsed = deviceTokenPairSchema.safeParse(value)
   if (!parsed.success) {
@@ -787,8 +883,12 @@ function isIdentityKey(value: string): boolean {
   }
 }
 
+function isAccountRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
 function requireRecord(value: unknown, name: string): Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+  if (!isAccountRecord(value)) {
     throw new ServerApiError('INVALID_MESSAGE', `The Server returned invalid ${name} data.`, false)
   }
   return value as Record<string, unknown>

@@ -3,10 +3,11 @@ import { existsSync, constants, accessSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve, posix, win32 } from 'node:path'
 import { promisify } from 'node:util'
+import { isWindowsExecutablePath, selectWindowsExecutable } from './windows-spawn.js'
 
 const execFileAsync = promisify(execFile)
 
-export type BuiltinAcpBackend = 'codex' | 'cursor' | 'antigravity' | 'pi' | 'claude' | 'opencode' | 'hermes'
+export type BuiltinAcpBackend = 'codex' | 'cursor' | 'antigravity' | 'pi' | 'claude' | 'opencode' | 'hermes' | 'kimi'
 
 export interface BackendInstallSpec {
   id: BuiltinAcpBackend
@@ -47,8 +48,8 @@ export const BUILTIN_ACP_SPECS: Readonly<Record<BuiltinAcpBackend, Readonly<Back
     id: 'claude',
     name: 'Claude',
     kind: 'npm_package',
-    npmPackage: '@anthropic-ai/claude-agent-acp',
-    downloadUrl: 'https://www.npmjs.com/package/@anthropic-ai/claude-agent-acp',
+    npmPackage: '@agentclientprotocol/claude-agent-acp',
+    downloadUrl: 'https://www.npmjs.com/package/@agentclientprotocol/claude-agent-acp',
   }),
   opencode: Object.freeze({
     id: 'opencode',
@@ -62,6 +63,12 @@ export const BUILTIN_ACP_SPECS: Readonly<Record<BuiltinAcpBackend, Readonly<Back
     name: 'Hermes',
     kind: 'desktop_cli',
     downloadUrl: 'https://hermes-agent.nousresearch.com',
+  }),
+  kimi: Object.freeze({
+    id: 'kimi',
+    name: 'Kimi',
+    kind: 'desktop_cli',
+    downloadUrl: 'https://moonshotai.github.io/kimi-code/',
   }),
 })
 
@@ -77,13 +84,13 @@ export interface CandidateScanOptions {
   checkExecutable?: (path: string) => boolean
 }
 
-/** Check that a path exists, is a regular file, and has execute permissions on POSIX. */
+/** Check that a path exists, is a regular file, and is executable (Windows extension or POSIX +x). */
 export function defaultCheckExecutable(candidate: string, platform: NodeJS.Platform = process.platform): boolean {
   try {
     if (!existsSync(candidate)) return false
     const stat = statSync(candidate)
     if (!stat.isFile()) return false
-    if (platform === 'win32') return true
+    if (platform === 'win32') return isWindowsExecutablePath(candidate)
     accessSync(candidate, constants.X_OK)
     return true
   } catch {
@@ -105,6 +112,7 @@ export function discoverSystemNpmPrefix(platform: NodeJS.Platform = process.plat
       stdio: ['ignore', 'pipe', 'ignore'],
       encoding: 'utf8',
       timeout: 3000,
+      windowsHide: true,
       env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
     })
     const trimmed = out.trim()
@@ -157,6 +165,14 @@ export function candidateBinaryPaths(id: string, options: CandidateScanOptions =
           pJoin(home, 'hermes-agent', '.hermes', 'bin', 'hermes.exe'),
         )
         break
+      case 'kimi':
+        candidates.push(
+          pJoin(home, '.kimi-code', 'bin', 'kimi.exe'),
+          pJoin(localAppData, 'kimi-code', 'bin', 'kimi.exe'),
+          pJoin(localAppData, 'Programs', 'kimi-code', 'kimi.exe'),
+          pJoin(home, '.local', 'bin', 'kimi.exe'),
+        )
+        break
       case 'cursor':
         candidates.push(
           pJoin(localAppData, 'Programs', 'cursor', 'resources', 'app', 'bin', 'agent.cmd'),
@@ -165,8 +181,8 @@ export function candidateBinaryPaths(id: string, options: CandidateScanOptions =
           pJoin(programFilesX86, 'Cursor', 'resources', 'app', 'bin', 'agent.cmd'),
           'D:\\Program Files\\Cursor\\resources\\app\\bin\\agent.cmd',
           'D:\\Cursor\\resources\\app\\bin\\agent.cmd',
-          pJoin(home, '.local', 'bin', 'agent.cmd'),
           pJoin(home, '.local', 'bin', 'agent.exe'),
+          pJoin(home, '.local', 'bin', 'agent.cmd'),
         )
         break
       case 'antigravity':
@@ -179,17 +195,17 @@ export function candidateBinaryPaths(id: string, options: CandidateScanOptions =
         break
       case 'codex':
         for (const dir of npmBinDirs) {
-          candidates.push(pJoin(dir, 'codex.cmd'), pJoin(dir, 'codex.exe'))
+          candidates.push(pJoin(dir, 'codex.exe'), pJoin(dir, 'codex.cmd'))
         }
         break
       case 'claude':
         for (const dir of npmBinDirs) {
-          candidates.push(pJoin(dir, 'claude-agent-acp.cmd'), pJoin(dir, 'claude-agent-acp.exe'))
+          candidates.push(pJoin(dir, 'claude-agent-acp.exe'), pJoin(dir, 'claude-agent-acp.cmd'))
         }
         break
       case 'pi':
         for (const dir of npmBinDirs) {
-          candidates.push(pJoin(dir, 'pi-acp.cmd'), pJoin(dir, 'pi-acp.exe'))
+          candidates.push(pJoin(dir, 'pi-acp.exe'), pJoin(dir, 'pi-acp.cmd'))
         }
         break
       case 'opencode':
@@ -198,7 +214,7 @@ export function candidateBinaryPaths(id: string, options: CandidateScanOptions =
           pJoin(localAppData, 'opencode', 'bin', 'opencode.exe'),
         )
         for (const dir of npmBinDirs) {
-          candidates.push(pJoin(dir, 'opencode.cmd'), pJoin(dir, 'opencode.exe'))
+          candidates.push(pJoin(dir, 'opencode.exe'), pJoin(dir, 'opencode.cmd'))
         }
         break
     }
@@ -259,6 +275,14 @@ export function candidateBinaryPaths(id: string, options: CandidateScanOptions =
           '/opt/homebrew/bin/hermes',
         )
         break
+      case 'kimi':
+        candidates.push(
+          pJoin(home, '.kimi-code', 'bin', 'kimi'),
+          pJoin(home, '.local', 'bin', 'kimi'),
+          '/usr/local/bin/kimi',
+          '/opt/homebrew/bin/kimi',
+        )
+        break
     }
   }
 
@@ -267,17 +291,26 @@ export function candidateBinaryPaths(id: string, options: CandidateScanOptions =
 }
 
 /** Check PATH using where (Win) or which (Unix) with timeout and return full path if found. */
-export function lookupSystemPath(command: string, platform: NodeJS.Platform = process.platform): string | undefined {
+export function lookupSystemPath(
+  command: string,
+  platform: NodeJS.Platform = process.platform,
+  checkExecutable: (candidate: string) => boolean = candidate => defaultCheckExecutable(candidate, platform),
+): string | undefined {
   try {
     const probe = platform === 'win32' ? 'where' : 'which'
     const output = execFileSync(probe, [command], {
       stdio: ['ignore', 'pipe', 'ignore'],
       encoding: 'utf8',
       timeout: 5000,
+      windowsHide: true,
     })
-    const firstLine = output.split(/\r?\n/).find(line => line.trim().length > 0)
-    if (firstLine && defaultCheckExecutable(firstLine.trim(), platform)) {
-      return platform === 'win32' ? win32.resolve(firstLine.trim()) : posix.resolve(firstLine.trim())
+    const lines = output.split(/\r?\n/)
+    if (platform === 'win32') {
+      return selectWindowsExecutable(lines, checkExecutable)
+    }
+    const firstLine = lines.find(line => line.trim().length > 0)
+    if (firstLine && checkExecutable(firstLine.trim())) {
+      return posix.resolve(firstLine.trim())
     }
     return undefined
   } catch {
@@ -304,9 +337,10 @@ export function findExistingBinary(id: string, options: CandidateScanOptions = {
     claude: 'claude-agent-acp',
     opencode: 'opencode',
     hermes: 'hermes',
+    kimi: 'kimi',
   }
   const defaultCmd = defaultCommands[id] ?? id
-  const fromPath = lookupSystemPath(defaultCmd, platform)
+  const fromPath = lookupSystemPath(defaultCmd, platform, check)
   if (fromPath && check(fromPath)) {
     return fromPath
   }
@@ -334,7 +368,7 @@ export interface InstallAcpOptions extends CandidateScanOptions {
   execFileImpl?: (
     file: string,
     args: string[],
-    options: { timeout?: number; encoding?: string; stdio?: unknown; env?: NodeJS.ProcessEnv },
+    options: { timeout?: number; encoding?: string; stdio?: unknown; env?: NodeJS.ProcessEnv; windowsHide?: boolean },
   ) => Promise<{ stdout: string; stderr: string }>
 }
 
@@ -400,6 +434,7 @@ export async function installOrConfigureBackend(
     await runner(fileToExec, argsToExec, {
       timeout: timeoutMs,
       encoding: 'utf8',
+      windowsHide: true,
       env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
     })
   } catch {

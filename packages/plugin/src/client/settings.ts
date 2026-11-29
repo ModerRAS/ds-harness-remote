@@ -1,3 +1,5 @@
+import { useAccountVerification } from './account-verification.js'
+import { isNonRetryableControlError } from './control-result.js'
 import { createHostPairingPanel } from './pairing.js'
 import { createServerNotice } from './server-notice.js'
 import QRCode from 'qrcode'
@@ -35,6 +37,19 @@ const sidebarEntryChoices: ReadonlyArray<{ value: SidebarEntryStyle; label: 'sid
   { value: 'standard', label: 'sidebarEntryStandard' },
   { value: 'compact', label: 'sidebarEntryCompact' },
 ]
+
+const BUILTIN_ACP_LABELS: Record<string, string> = {
+  codex: 'CodeX',
+  cursor: 'Cursor',
+  antigravity: 'AGY',
+  claude: 'Claude',
+  pi: 'Pi',
+  opencode: 'OpenCode',
+  hermes: 'Hermes',
+  kimi: 'Kimi',
+}
+
+const BUILTIN_ACP_SCAN_ONLY = new Set(['cursor', 'antigravity', 'hermes', 'kimi'])
 
 export function createRemotePluginOptions(React: ClientReact) {
   const ServerNotice = createServerNotice(React)
@@ -89,9 +104,15 @@ export function createRemotePluginOptions(React: ClientReact) {
     const [sidebarEntryBusy, setSidebarEntryBusy] = React.useState(false)
     const [acpBackends, setAcpBackends] = React.useState<Array<{ id: string; enabled: boolean }>>([])
     const [acpAvailability, setAcpAvailability] = React.useState<Record<string, boolean>>({})
+    const [acpDiagnostics, setAcpDiagnostics] = React.useState<PluginSettingsView['acpDiagnostics']>({})
     const [acpChecking, setAcpChecking] = React.useState<Record<string, boolean>>({})
     const [acpInstalling, setAcpInstalling] = React.useState<Record<string, boolean>>({})
     const [acpCheckResults, setAcpCheckResults] = React.useState<Record<string, boolean | undefined>>({})
+    const [newAcpId, setNewAcpId] = React.useState('')
+    const [newAcpCommand, setNewAcpCommand] = React.useState('')
+    const [newAcpArgs, setNewAcpArgs] = React.useState('acp')
+    const [addingAcp, setAddingAcp] = React.useState(false)
+    const [addAcpFormOpen, setAddAcpFormOpen] = React.useState(false)
     const [reconnectBusy, setReconnectBusy] = React.useState(false)
     const [hostStatus, setHostStatus] = React.useState<RemoteStatus['host'] | undefined>(undefined)
     const [hostName, setHostName] = React.useState('')
@@ -146,6 +167,7 @@ export function createRemotePluginOptions(React: ClientReact) {
       props.sidebarEntry?.publish(view.config.sidebar?.entry ?? 'standard')
       setAcpBackends((view.config.acp?.backends ?? []).map(item => ({ id: item.id, enabled: item.enabled !== false })))
       setAcpAvailability(view.acpAvailability ?? {})
+      setAcpDiagnostics(view.acpDiagnostics ?? {})
       if (updateAssociations) applyAssociations(view)
       setWritable(view.writable)
       setLoaded(true)
@@ -288,7 +310,16 @@ export function createRemotePluginOptions(React: ClientReact) {
             setQrBusy(false)
           }
         }).catch(reason => {
-          if (active && !settled && run === qrFlowRun.current) setError(messageOf(reason, t))
+          if (!active || settled || run !== qrFlowRun.current) return
+          if (isNonRetryableControlError(reason)) {
+            settled = true
+            if (timer !== undefined) clearInterval(timer)
+            setQrFailed(true)
+            setQrSession(undefined)
+            setQrImage(undefined)
+            setQrBusy(false)
+          }
+          setError(messageOf(reason, t))
         }).finally(() => {
           polling = false
         })
@@ -358,8 +389,10 @@ export function createRemotePluginOptions(React: ClientReact) {
       }
     }
 
+    const verification = useAccountVerification(React, signInOpen && loginMethod === 'password' ? serverUrl : undefined)
+
     const signInClient = async (): Promise<void> => {
-      if (savingServer || serverDirty || loginEmail.trim() === '' || loginPassword === '') return
+      if (savingServer || serverDirty || (verification.pending ? !verification.ready : loginEmail.trim() === '' || loginPassword === '')) return
       setBusy(true)
       setError(undefined)
       try {
@@ -368,13 +401,16 @@ export function createRemotePluginOptions(React: ClientReact) {
           serverUrl: serverUrl.trim() || 'https://dsh.r2049.cn',
           email: loginEmail.trim(),
           password: loginPassword,
+          verification: verification.verification,
         })
+        verification.clear()
         applyView(result.settings)
         setSignInOpen(false)
         setLoginPassword('')
         setNotice({ key: 'authorizationComplete' })
       } catch (reason) {
-        setError(messageOf(reason, t))
+        if (verification.handle(reason)) setLoginPassword('')
+        else setError(messageOf(reason, t))
       } finally {
         setBusy(false)
       }
@@ -525,6 +561,28 @@ export function createRemotePluginOptions(React: ClientReact) {
       }
     }
 
+    const addCustomAcp = async (): Promise<void> => {
+      const id = newAcpId.trim().toLowerCase()
+      const command = newAcpCommand.trim()
+      const args = newAcpArgs.trim() ? newAcpArgs.trim().split(/\s+/) : []
+      if (!id || !command || addingAcp) return
+      setAddingAcp(true)
+      setError(undefined)
+      try {
+        const view = await props.control<PluginSettingsView>('settings.acp.add', { id, command, args, enabled: true })
+        applyView(view)
+        setNewAcpId('')
+        setNewAcpCommand('')
+        setNewAcpArgs('acp')
+        setAddAcpFormOpen(false)
+        setNotice({ key: 'acpAddedNotice' })
+      } catch (reason) {
+        setError(messageOf(reason, t))
+      } finally {
+        setAddingAcp(false)
+      }
+    }
+
     const installOrConfigureAcp = async (backend: string): Promise<void> => {
       if (acpInstalling[backend]) return
       setAcpInstalling(current => ({ ...current, [backend]: true }))
@@ -533,7 +591,7 @@ export function createRemotePluginOptions(React: ClientReact) {
         const view = await props.control<PluginSettingsView>('settings.acp.installOrConfigure', { backend })
         applyView(view)
         if (view.acpInstallResult?.action === 'download_required' && view.acpInstallResult.downloadUrl) {
-          const name = backend === 'cursor' ? 'Cursor' : backend === 'antigravity' ? 'Antigravity' : backend === 'hermes' ? 'Hermes' : backend
+          const name = backend === 'cursor' ? 'Cursor' : backend === 'antigravity' ? 'Antigravity' : backend === 'hermes' ? 'Hermes' : backend === 'kimi' ? 'Kimi' : backend
           setNotice({
             key: 'acpDownloadRequired',
             params: { backend: name, url: view.acpInstallResult.downloadUrl },
@@ -677,7 +735,14 @@ export function createRemotePluginOptions(React: ClientReact) {
               className: 'dshRemoteLogToggleBtn',
               'aria-expanded': logsOpen,
               onClick: toggleLogsDrawer,
-            }, logsOpen ? (t('debugLogsToggleClose') + ' ▴') : (t('debugLogsToggleOpen') + ' ▾')),
+            },
+              React.createElement('span', null, logsOpen ? t('debugLogsToggleClose') : t('debugLogsToggleOpen')),
+              React.createElement('svg', {
+                className: 'dshRemoteLogToggleChevron',
+                viewBox: '0 0 16 16', width: 14, height: 14, fill: 'none',
+                stroke: 'currentColor', strokeWidth: 1.75, strokeLinecap: 'round', strokeLinejoin: 'round',
+                'aria-hidden': true,
+              }, React.createElement('path', { d: 'M4 6l4 4 4-4' }))),
             React.createElement('input', {
               type: 'checkbox', role: 'switch', checked: debugLogging,
               disabled: busy || debugBusy || !writable, 'aria-label': t('debugLogging'),
@@ -829,6 +894,13 @@ export function createRemotePluginOptions(React: ClientReact) {
       }, t(resetBusy ? 'resettingAction' : 'resetIdentity')),
     )
 
+    const reconnectButton = React.createElement('button', {
+      type: 'button',
+      className: 'dshRemoteReconnect',
+      disabled: reconnectBusy || hostStatus?.configured === false,
+      onClick: () => void reconnectHost(),
+    }, t(reconnectBusy ? 'reconnectingAction' : 'reconnect'))
+
     const startupErrorBanner = settingsView?.startupError !== undefined
       ? React.createElement('div', { className: 'dshRemoteError', role: 'alert' },
           React.createElement('p', null, startupErrorMessage(settingsView.startupError, t)),
@@ -859,36 +931,132 @@ export function createRemotePluginOptions(React: ClientReact) {
         onClick: () => void setSidebarEntryStyle(choice.value),
       }, t(choice.label)))))
 
+    const acpEnabledCount = settingsView?.config.acp?.enabled === true
+      ? acpBackends.filter(item => item.enabled && acpAvailability[item.id] === true).length
+      : 0
+    const acpSummaryCount = acpBackends.length > 0 ? `${acpEnabledCount}/${acpBackends.length}` : undefined
+    const acpDocEndPunctuation = t('acpHint').includes('，') ? '。' : '.'
+
     const acpSetting = React.createElement('details', { className: 'dshRemoteAuthorizationSetting dshRemoteAcpSetting' },
       React.createElement('summary', null,
         React.createElement('div', { className: 'dshRemoteAcpSummaryText' },
           React.createElement('strong', null, t('agentBackends')),
-          React.createElement('p', null, t('acpHint'), React.createElement('a', {
-            href: 'https://github.com/liguobao/ds-harness-remote/blob/feat/cursor-remote/docs/acp-remote.md',
-            target: '_blank', rel: 'noopener noreferrer',
-            onClick: (event: Event) => event.stopPropagation(),
-          }, t('acpDocumentation'))))),
-      React.createElement('div', { className: 'dshRemoteAcpList' }, acpBackends.map(item => React.createElement('div', { key: item.id, className: 'dshRemoteAuthorizationSetting' },
-        React.createElement('div', null, React.createElement('strong', null, item.id === 'codex' ? 'CodeX' : item.id === 'cursor' ? 'Cursor' : item.id === 'antigravity' ? 'AGY' : item.id === 'claude' ? 'Claude' : item.id === 'pi' ? 'Pi' : item.id === 'opencode' ? 'OpenCode' : item.id === 'hermes' ? 'Hermes' : item.id), null),
-        React.createElement('span', { className: 'dshRemoteAcpCheckCell' },
-          // One entry per backend: while the command is unresolved this slot is
-          // the fix (scan / install), once it resolves it turns back into the
-          // read-only availability check. Keeping both visible at once made the
-          // row read as two competing actions.
-          writable && !busy && acpAvailability[item.id] !== true && ['codex', 'cursor', 'antigravity', 'pi', 'claude', 'opencode', 'hermes'].includes(item.id)
-            ? React.createElement('a', {
-              href: `#install-acp-${item.id}`,
-              className: `dshRemoteAcpInstallLink${acpInstalling[item.id] ? ' isInstalling' : ''}`,
-              onClick: (event: Event) => { event.preventDefault(); void installOrConfigureAcp(item.id) },
-            }, acpInstalling[item.id] ? t('installingAcp') : (['cursor', 'antigravity', 'hermes'].includes(item.id) ? t('configureAcp') : t('installAcp')))
-            : React.createElement('a', { href: `#check-acp-${item.id}`, className: `dshRemoteAcpCheckLink${acpChecking[item.id] ? ' isChecking' : acpCheckResults[item.id] === undefined ? '' : acpCheckResults[item.id] ? ' isPassed' : ' isFailed'}`, onClick: (event: Event) => { event.preventDefault(); void checkAcp(item.id) } },
-              acpChecking[item.id] ? t('checkingAcp') : acpCheckResults[item.id] === undefined ? t('checkAcp') : t(acpCheckResults[item.id] ? 'acpCheckPassed' : 'acpCheckFailed'))),
-        ['codex', 'cursor', 'antigravity', 'pi', 'claude', 'opencode', 'hermes'].includes(item.id) ? null : React.createElement('a', { href: `#remove-acp-${item.id}`, className: 'dshRemoteAcpRemoveLink', onClick: (event: Event) => { event.preventDefault(); void removeAcp(item.id) } }, t('removeAcp')),
-        React.createElement('input', {
-          type: 'checkbox', role: 'switch', checked: settingsView?.config.acp?.enabled === true && item.enabled && acpAvailability[item.id] === true, 'aria-label': item.id, disabled: busy || !writable || acpChecking[item.id] === true || acpAvailability[item.id] !== true,
-          onChange: (event: Event) => void props.control<PluginSettingsView>('settings.acp.set', { backend: item.id, enabled: (event.target as HTMLInputElement).checked }).then(view => { applyView(view); setAcpBackends((view.config.acp?.backends ?? []).map(v => ({ id: v.id, enabled: v.enabled !== false }))) }).catch(reason => setError(messageOf(reason, t)))
-        }))),
-        ))
+          React.createElement('p', null,
+            t('acpHint'),
+            React.createElement('a', {
+              className: 'dshRemoteDocLink',
+              href: 'https://github.com/liguobao/ds-harness-remote/blob/main/docs/acp-remote.md',
+              target: '_blank', rel: 'noopener noreferrer',
+              onClick: (event: Event) => event.stopPropagation(),
+            }, t('acpDocumentation')),
+            acpDocEndPunctuation)),
+        React.createElement('span', { className: 'dshRemoteAcpSummaryMeta' },
+          acpSummaryCount === undefined ? null : React.createElement('span', { className: 'dshRemoteAcpCountText' }, acpSummaryCount),
+          React.createElement('span', { className: 'dshRemoteAcpChevron', 'aria-hidden': true },
+            React.createElement('svg', {
+              viewBox: '0 0 16 16', width: 16, height: 16, fill: 'none',
+              stroke: 'currentColor', strokeWidth: 1.75, strokeLinecap: 'round', strokeLinejoin: 'round',
+            }, React.createElement('path', { d: 'M4 6l4 4 4-4' }))))),
+      acpBackends.length === 0 ? null : React.createElement('div', { className: 'dshRemoteAcpList' }, acpBackends.map(item => {
+        const diag = acpDiagnostics?.[item.id]
+        const isBuiltin = Object.prototype.hasOwnProperty.call(BUILTIN_ACP_LABELS, item.id)
+        const displayName = BUILTIN_ACP_LABELS[item.id] ?? item.id
+        const available = acpAvailability[item.id] === true
+        const checking = acpChecking[item.id] === true
+        const installing = acpInstalling[item.id] === true
+        const checkResult = acpCheckResults[item.id]
+        const showConfigure = writable && !busy && !available && isBuiltin
+        const statusMeta = checking
+          ? { cls: ' isChecking', label: t('checkingAcp') }
+          : checkResult !== undefined
+            ? { cls: checkResult ? ' isPassed' : ' isFailed', label: t(checkResult ? 'acpCheckPassed' : 'acpCheckFailed') }
+            : undefined
+        const diagDetail = diag && (diag.auth.authStatus === 'auth_required' || diag.state === 'unavailable')
+          ? [
+              diag.auth.authStatus === 'auth_required' ? `${t('acpAuthRequired')}: ` : '',
+              diag.auth.guidance ?? diag.errorCode ?? '',
+              diag.auth.loginCommand ? ` · ${t('acpLoginCommand', { command: diag.auth.loginCommand })}` : '',
+            ].join('').replace(/^ · /, '').trim()
+          : ''
+        return React.createElement('div', { key: item.id, className: 'dshRemoteAcpRow' },
+          React.createElement('div', { className: 'dshRemoteAcpRowMain' },
+            React.createElement('div', { className: 'dshRemoteAcpRowInfo' },
+              React.createElement('strong', { className: 'dshRemoteAcpName' }, displayName),
+              statusMeta === undefined ? null : React.createElement('span', { className: `dshRemoteAcpStatus${statusMeta.cls}` }, statusMeta.label)),
+            React.createElement('div', { className: 'dshRemoteAcpRowActions' },
+              isBuiltin ? null : React.createElement('button', {
+                type: 'button',
+                className: 'dshRemoteAcpRemoveBtn',
+                disabled: busy || !writable,
+                onClick: () => void removeAcp(item.id),
+              }, t('removeAcp')),
+              showConfigure
+                ? React.createElement('button', {
+                  type: 'button',
+                  className: `dshRemoteAcpActionBtn isConfigure${installing ? ' isInstalling' : ''}`,
+                  disabled: installing,
+                  onClick: () => void installOrConfigureAcp(item.id),
+                }, installing ? t('installingAcp') : (BUILTIN_ACP_SCAN_ONLY.has(item.id) ? t('configureAcp') : t('installAcp')))
+                : React.createElement('button', {
+                  type: 'button',
+                  className: `dshRemoteAcpActionBtn${checking ? ' isChecking' : ''}`,
+                  disabled: checking,
+                  onClick: () => void checkAcp(item.id),
+                }, checking ? t('checkingAcp') : t('checkAcp'))),
+            React.createElement('input', {
+              type: 'checkbox', role: 'switch', className: 'dshRemoteSwitch',
+              checked: settingsView?.config.acp?.enabled === true && item.enabled && available,
+              'aria-label': item.id,
+              disabled: busy || !writable || checking || !available,
+              onChange: (event: Event) => void props.control<PluginSettingsView>('settings.acp.set', { backend: item.id, enabled: (event.target as HTMLInputElement).checked }).then(view => { applyView(view); setAcpBackends((view.config.acp?.backends ?? []).map(v => ({ id: v.id, enabled: v.enabled !== false }))) }).catch(reason => setError(messageOf(reason, t))),
+            })),
+          diagDetail === '' ? null : React.createElement('p', { className: 'dshRemoteAcpDiag', role: 'status' }, diagDetail))
+      })),
+      !writable ? null : !addAcpFormOpen
+        ? React.createElement('button', {
+          type: 'button',
+          className: 'dshRemoteAcpAddTrigger',
+          disabled: busy,
+          onClick: () => setAddAcpFormOpen(true),
+        }, `+ ${t('addCustomAcp')}`)
+        : React.createElement('div', { className: 'dshRemoteAcpAddForm' },
+          React.createElement('div', { className: 'dshRemoteAcpAddInputs' },
+            React.createElement('input', {
+              type: 'text',
+              placeholder: t('acpIdHint'),
+              'aria-label': t('acpName'),
+              disabled: busy || addingAcp,
+              value: newAcpId,
+              onChange: (event: Event) => setNewAcpId((event.target as HTMLInputElement).value),
+            }),
+            React.createElement('input', {
+              type: 'text',
+              placeholder: t('acpCommand'),
+              'aria-label': t('acpCommand'),
+              disabled: busy || addingAcp,
+              value: newAcpCommand,
+              onChange: (event: Event) => setNewAcpCommand((event.target as HTMLInputElement).value),
+            }),
+            React.createElement('input', {
+              type: 'text',
+              placeholder: t('acpArguments'),
+              'aria-label': t('acpArguments'),
+              disabled: busy || addingAcp,
+              value: newAcpArgs,
+              onChange: (event: Event) => setNewAcpArgs((event.target as HTMLInputElement).value),
+            }),
+            React.createElement('button', {
+              type: 'button',
+              disabled: busy || addingAcp || newAcpId.trim() === '' || newAcpCommand.trim() === '',
+              onClick: () => void addCustomAcp(),
+            }, t('addAcp')),
+            React.createElement('button', {
+              type: 'button',
+              className: 'isGhost',
+              disabled: addingAcp,
+              onClick: () => setAddAcpFormOpen(false),
+            }, t('cancelServiceAddressEdit')))),
+        )
 
     if (props.view === 'summary') return React.createElement('span', null, t('pluginDescription'))
 
@@ -935,22 +1103,22 @@ export function createRemotePluginOptions(React: ClientReact) {
         }, t('retryLoginProviders'))) : null,
       loginMethod === 'device_pairing' && pairingAvailable
         ? React.createElement('div', { role: 'tabpanel', id: 'dsh-remote-settings-device-pairing-panel', 'aria-labelledby': 'dsh-remote-settings-device-pairing-tab' },
-          React.createElement(HostPairingPanel, { key: settingsView?.config.serverUrl ?? '', control: props.control, serverUrl: settingsView?.config.serverUrl ?? '', disabled: busy || !writable || serverDirty, t, onComplete: () => void props.control<PluginSettingsView>('settings.get').then(view => { applyView(view); setSignInOpen(false); props.onSignIn?.() }).catch(() => undefined) }))
+          React.createElement(HostPairingPanel, { key: settingsView?.config.serverUrl ?? '', control: props.control, serverUrl: settingsView?.config.serverUrl ?? '', disabled: busy || !writable || serverDirty, t, onComplete: async () => { const view = await props.control<PluginSettingsView>('settings.get'); applyView(view); setSignInOpen(false); props.onSignIn?.() } }))
         : passwordVisible
         ? React.createElement('div', {
           className: 'dshRemoteClientLogin', role: 'tabpanel', id: 'dsh-remote-settings-password-panel',
           'aria-labelledby': 'dsh-remote-settings-password-tab',
         },
-          React.createElement('input', {
+          verification.fields(t, busy, React.createElement('input', {
             type: 'email', value: loginEmail, disabled: busy, autoComplete: 'username', placeholder: t('account'),
             'aria-label': t('account'), onChange: (event: Event) => setLoginEmail((event.target as HTMLInputElement).value),
           }),
           React.createElement('input', {
             type: 'password', value: loginPassword, disabled: busy, autoComplete: 'current-password', placeholder: t('password'),
             'aria-label': t('password'), onChange: (event: Event) => setLoginPassword((event.target as HTMLInputElement).value),
-          }),
+          })),
           React.createElement('button', {
-            type: 'button', disabled: busy || loginEmail.trim() === '' || loginPassword === '',
+            type: 'button', disabled: busy || (verification.pending ? !verification.ready : loginEmail.trim() === '' || loginPassword === ''),
             onClick: () => void signInClient(),
           }, t(busy ? 'signingIn' : 'startSignIn')),
           React.createElement('p', { className: 'dshRemotePasswordHint' }, t('passwordHint')))
@@ -1141,12 +1309,7 @@ export function createRemotePluginOptions(React: ClientReact) {
                     : hostStatus.lastActiveAt === undefined
                       ? t('neverConnected')
                       : t('lastActive', { time: formatLocalTime(hostStatus.lastActiveAt) }))),
-                React.createElement('button', {
-                  type: 'button',
-                  className: 'dshRemoteReconnect',
-                  disabled: reconnectBusy || hostStatus?.configured === false,
-                  onClick: () => void reconnectHost(),
-                }, t(reconnectBusy ? 'reconnectingAction' : 'reconnect'))),
+                reconnectButton),
               hostStatus?.authorized && !hostStatus.accountRequired ? React.createElement(ServerNotice, {
                 offline: !hostStatus.online && hostStatus.reconnecting,
                 linked: (hostStatus.connectedClients?.length ?? 0) > 0,
@@ -1170,6 +1333,11 @@ export function createRemotePluginOptions(React: ClientReact) {
               inlineSignIn)
             : React.createElement('div', { className: 'dshRemoteSettings' },
               startupErrorBanner,
+              hostStatus?.error !== undefined && !hostStatus.online && !hostStatus.accountRequired
+                && !(hostStatus.reconnecting && hostStatus.error === 'CONNECTION_FAILED')
+                ? React.createElement('div', { className: 'dshRemoteConnectionIssue', role: 'status' },
+                  React.createElement('p', null, connectionErrorMessage(hostStatus.error, t)), reconnectButton)
+                : null,
               React.createElement('div', { className: 'dshRemoteHostIdentity' },
                 React.createElement('div', null,
                   React.createElement('span', null, t('hostName')),

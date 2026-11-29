@@ -18,6 +18,8 @@ import {
 } from './identity-store.js'
 import { safeStartupError } from './safe-error.js'
 import { ClientServerApi, HostServerApi } from './server-api.js'
+import { readAccountVerification } from './client-runtime-contract.js'
+import { AccountTwoFactorRequired } from './account-two-factor-required.js'
 import { ServerCredentialStore, ServerCredentialsInvalidError } from './server-credentials.js'
 import { registerControlRoute, type HostWebServerLike } from './control-route.js'
 import { ControlStatusStream } from './control-stream.js'
@@ -25,7 +27,9 @@ import type { PluginUpdateSnapshot } from './update-check.js'
 import type { PluginSelfUpdateResult } from './plugin-self-update.js'
 import { codexBinaryCandidates } from './codex/domain.js'
 import { cursorBinaryCandidates } from './acp/gateway.js'
-import { defaultCheckExecutable, installOrConfigureBackend, isBuiltinAcpBackend } from './acp/backend-installer.js'
+import { isValidAcpBackendId } from './acp/method-policy.js'
+import { defaultCheckExecutable, installOrConfigureBackend, isBuiltinAcpBackend, lookupSystemPath } from './acp/backend-installer.js'
+import type { AcpAuthDiagnostic } from '@dsh-remote/protocol'
 import type { HostLogSnapshot, HostLogStore, PluginLogFilter } from './host-log-store.js'
 
 export interface PluginSettingsView {
@@ -36,6 +40,12 @@ export interface PluginSettingsView {
   association?: PluginAssociation
   associations: Partial<Record<'host' | 'client', PluginAssociation>>
   acpAvailability?: Record<string, boolean>
+  acpDiagnostics?: Record<string, {
+    state: 'ready' | 'unavailable' | 'disabled'
+    errorCode?: string
+    auth: AcpAuthDiagnostic
+    capabilities: Record<string, unknown>
+  }>
   acpInstallResult?: {
     backend: string
     action: 'configured' | 'installed' | 'download_required'
@@ -156,7 +166,10 @@ export class PluginControlRuntime {
           || input.verificationCode !== undefined && typeof input.verificationCode !== 'string') throw new ClientModeError('INVALID_MESSAGE', 'Invalid pairing request.')
         if (action === 'start') await this.client?.handleControl('mode.set', { mode: 'local' }, signal)
         const view = await this.host.pairingControl(action, input as { sessionId?: string; verificationCode?: string })
-        if (view?.localSaved && this.host.hostStatus().pairingHostOnly) await this.client?.handleControl('mode.set', { mode: 'local' }, signal)
+        if (view?.localSaved) {
+          await this.persistHostControlEnabled(true, { onlyIfChanged: true })
+          if (this.host.hostStatus().pairingHostOnly) await this.client?.handleControl('mode.set', { mode: 'local' }, signal)
+        }
         return ok(view)
       }
       if (endpoint === 'settings.development.set') return ok(await this.setDevelopment(payload))
@@ -180,14 +193,12 @@ export class PluginControlRuntime {
         const value = record(payload)
         if (typeof value.enabled !== 'boolean') throw new ClientModeError('INVALID_MESSAGE', 'Host authorization state is required.')
         const status = await this.client.setHostAuthorization(value.enabled)
-        if (this.settings !== undefined) {
-          const current = resolveConfig(this.settings.get())
-          await this.settings.replace(editableConfig({ ...current, hostControl: { enabled: value.enabled } }))
-        }
+        await this.persistHostControlEnabled(value.enabled)
         return ok(status)
       }
       if (endpoint === 'host.reconnect') {
         if (this.host === undefined) throw new ClientModeError('METHOD_NOT_ALLOWED', 'This plugin is not running as a Host.')
+        await this.persistHostControlEnabled(true, { onlyIfChanged: true })
         this.host.reconnectHost()
         return withUpdate(ok(this.hostOnlyStatus()), this.updates?.snapshot())
       }
@@ -213,25 +224,39 @@ export class PluginControlRuntime {
           : ok(this.hostOnlyStatus())
         return withUpdate(base, this.updates?.snapshot())
       }
-      if (this.client !== undefined) return this.client.handleControl(endpoint, payload, signal)
-
-      if (endpoint === 'devices') return ok([])
       if (endpoint === 'host.account.login') {
+        if (this.client !== undefined) {
+          const result = await this.client.handleControl(endpoint, payload, signal)
+          if (result.ok) await this.persistHostControlEnabled(true, { onlyIfChanged: true })
+          return result
+        }
         if (this.host === undefined) throw new ClientModeError('METHOD_NOT_ALLOWED', 'This plugin is not running as a Host.')
         const value = record(payload)
         if (typeof value.email !== 'string' || typeof value.password !== 'string') {
           throw new ClientModeError('INVALID_MESSAGE', 'Email and password are required.')
         }
-        return ok(await this.host.authorizeHostWithAccount(value.email, value.password))
+        const authorization = await this.host.authorizeHostWithAccount(value.email, value.password, readAccountVerification(value.verification))
+        await this.persistHostControlEnabled(true, { onlyIfChanged: true })
+        return ok(authorization)
       }
       if (endpoint === 'host.registration-code.submit') {
+        if (this.client !== undefined) {
+          const result = await this.client.handleControl(endpoint, payload, signal)
+          if (result.ok) await this.persistHostControlEnabled(true, { onlyIfChanged: true })
+          return result
+        }
         if (this.host === undefined) throw new ClientModeError('METHOD_NOT_ALLOWED', 'This plugin is not running as a Host.')
         const value = record(payload)
         if (typeof value.code !== 'string' || value.code.trim() === '') {
           throw new ClientModeError('INVALID_MESSAGE', 'A Host registration code is required.')
         }
-        return ok(await this.host.authorizeHostWithCode(value.code))
+        const authorization = await this.host.authorizeHostWithCode(value.code)
+        await this.persistHostControlEnabled(true, { onlyIfChanged: true })
+        return ok(authorization)
       }
+      if (this.client !== undefined) return this.client.handleControl(endpoint, payload, signal)
+
+      if (endpoint === 'devices') return ok([])
       if (endpoint === 'mode.set' && record(payload).mode === 'local') {
         return withUpdate(ok(this.hostOnlyStatus()), this.updates?.snapshot())
       }
@@ -257,7 +282,12 @@ export class PluginControlRuntime {
     }
     const current = editableConfig(resolveConfig(this.settings.get()))
     if (value.role === 'client' && this.host?.hostStatus?.()?.pairingHostOnly) throw new ClientModeError('DEVICE_SCOPE_REQUIRED', 'This Host only accepts incoming connections.')
-    const next = resolveConfig({ ...current, role: value.role, serverUrl: value.serverUrl })
+    const next = resolveConfig({
+      ...current,
+      role: value.role,
+      serverUrl: value.serverUrl,
+      ...(value.role === 'host' ? { hostControl: { enabled: true } } : {}),
+    })
 
     if (!this.storageAvailable && this.startupFailure instanceof Error) {
       throw this.startupFailure
@@ -280,12 +310,19 @@ export class PluginControlRuntime {
       authorization = await api.authorizeWithAccount(identity, value.email, value.password, async () => {
         identity = await identities.reset(hostname())
         return identity
-      })
+      }, readAccountVerification(value.verification))
     }
-    if (value.role === 'client' && resolveConfig(this.settings.get()).hostControl?.enabled !== false) {
-      await this.client?.authorizeHostByDefault()
+    if (value.role === 'client') {
+      await this.client?.syncIdentityIfStarted?.({ reload: true })
+      if (resolveConfig(this.settings.get()).hostControl?.enabled !== false) {
+        await this.client?.authorizeHostByDefault()
+      }
     }
     await this.settings.replace(editableConfig(next))
+    if (value.role === 'host') {
+      this.config.hostControl = { enabled: true }
+      this.client?.setHostControlEnabled?.(true)
+    }
     return {
       status: 'authorized',
       role: value.role,
@@ -319,9 +356,11 @@ export class PluginControlRuntime {
     const flight = (async () => {
       await this.logoutFlight
       try {
-        const runtimes = await switchServer(this.config)
+        const targetConfig = this.settings === undefined ? this.config : resolveConfig(this.settings.get())
+        const runtimes = await switchServer(targetConfig)
         this.client = runtimes.client
         this.host = runtimes.host
+        this.config = targetConfig
         this.clearStartupFailure()
       } catch (error) {
         this.setStartupFailure(error)
@@ -346,8 +385,7 @@ export class PluginControlRuntime {
     if (typeof value.serverUrl !== 'string') {
       throw new ClientModeError('INVALID_MESSAGE', 'Server URL is required.')
     }
-    const current = editableConfig(resolveConfig(this.settings.get()))
-    const next = resolveConfig({ ...current, serverUrl: value.serverUrl })
+    const next = resolveConfig({ ...this.settings.get(), serverUrl: value.serverUrl })
     await this.settings.replace(editableConfig(next))
     if (this.switchServer !== undefined) {
       if (next.serverUrl !== this.config.serverUrl || this.startupFailure !== undefined) {
@@ -389,6 +427,11 @@ export class PluginControlRuntime {
       throw new ClientModeError('INVALID_MESSAGE', 'Role must be host, client, or all.')
     }
     const roles: RemoteDeviceRole[] = roleArg === 'client' ? ['client'] : roleArg === 'host' ? ['host'] : ['host', 'client']
+    if (this.switchServer === undefined && !this.storageAvailable) {
+      throw this.startupFailure instanceof Error
+        ? this.startupFailure
+        : new ClientModeError('SETTINGS_UNAVAILABLE', 'Remote storage is unavailable in this profile.')
+    }
     const config = this.settings === undefined ? this.config : resolveConfig(this.settings.get())
     const nextDirectory = await resetDefaultIdentityRoles(
       roles,
@@ -410,8 +453,7 @@ export class PluginControlRuntime {
       }
       return { ...await this.settingsView(), applies: 'live' }
     }
-    this.clearStartupFailure()
-    return { ...await this.settingsView(), applies: 'live' }
+    return { ...await this.settingsView(), applies: this.startupFailure === undefined ? 'live' : 'restart' }
   }
 
   private async setRole(payload: unknown): Promise<PluginSettingsView> {
@@ -560,11 +602,17 @@ export class PluginControlRuntime {
     if (typeof value.id !== 'string' || typeof value.command !== 'string' || !Array.isArray(value.args) || !value.args.every(item => typeof item === 'string')) {
       throw new ClientModeError('INVALID_MESSAGE', 'ACP name, command, and arguments are required.')
     }
+    const id = value.id.trim().toLowerCase()
+    const command = value.command.trim()
+    if (!command) throw new ClientModeError('INVALID_MESSAGE', 'ACP command is required.')
+    if (!isValidAcpBackendId(id)) {
+      throw new ClientModeError('INVALID_MESSAGE', 'ACP backend id must match ^[a-z0-9][a-z0-9_-]{0,31}$ and cannot use reserved names.')
+    }
     const current = resolveConfig(this.settings.get())
-    if (value.id === 'kimi') throw new ClientModeError('INVALID_MESSAGE', 'Kimi is not implemented.')
-    if (current.acp?.backends.some(item => item.id === value.id)) throw new ClientModeError('INVALID_MESSAGE', 'ACP backend already exists.')
-    const backends = [...(current.acp?.backends ?? []), { id: value.id, command: value.command, args: value.args, enabled: false }]
-    const next = resolveConfig({ ...editableConfig(current), acp: { enabled: current.acp?.enabled ?? true, backends } })
+    if (current.acp?.backends.some(item => item.id === id)) throw new ClientModeError('INVALID_MESSAGE', 'ACP backend already exists.')
+    const enabled = value.enabled === true
+    const backends = [...(current.acp?.backends ?? []), { id, command, args: value.args, enabled }]
+    const next = resolveConfig({ ...editableConfig(current), acp: { enabled: enabled || (current.acp?.enabled ?? true), backends } })
     await this.settings.replace(editableConfig(next))
     await this.host?.setAgentBackends?.(resolveConfig(this.settings.get()))
     return { ...await this.settingsView(), applies: 'live' }
@@ -573,7 +621,7 @@ export class PluginControlRuntime {
   private async removeAcp(payload: unknown): Promise<PluginSettingsView> {
     if (this.settings === undefined) throw new ClientModeError('SETTINGS_UNAVAILABLE', 'DSH user settings are unavailable in this profile.')
     const id = record(payload).id
-    if (typeof id !== 'string' || ['codex', 'cursor', 'antigravity', 'pi', 'claude', 'opencode', 'hermes'].includes(id)) throw new ClientModeError('INVALID_MESSAGE', 'Only custom ACP backends can be removed.')
+    if (typeof id !== 'string' || ['codex', 'cursor', 'antigravity', 'pi', 'claude', 'opencode', 'hermes', 'kimi'].includes(id)) throw new ClientModeError('INVALID_MESSAGE', 'Only custom ACP backends can be removed.')
     const current = resolveConfig(this.settings.get())
     const backends = (current.acp?.backends ?? []).filter(item => item.id !== id)
     await this.settings.replace(editableConfig({ ...current, acp: { enabled: current.acp?.enabled ?? true, backends } }))
@@ -607,8 +655,9 @@ export class PluginControlRuntime {
     const defaultArgsMap: Record<string, string[]> = {
       codex: ['app-server'],
       cursor: ['acp'],
-      antigravity: ['--input-format', 'stream-json', '--output-format', 'stream-json'],
+      antigravity: ['acp'],
       hermes: ['acp'],
+      kimi: ['acp'],
       opencode: ['acp'],
       pi: [],
       claude: [],
@@ -683,28 +732,64 @@ export class PluginControlRuntime {
       throw this.startupFailure
     }
     const config = this.settings === undefined ? this.config : resolveConfig(this.settings.get())
-    if (config.serverUrl !== undefined) {
-      const runtimes = await Promise.allSettled([
-        this.client?.clearClientAuthorization(),
-        this.host?.clearHostAuthorization(),
-      ])
-      const stores = await Promise.allSettled((['host', 'client'] as const).map(async role => {
-        const directory = serverStorageDirectory(this.identityDirectory, config.serverUrl!, role)
-        await new ServerCredentialStore(directory).clear()
-      }))
-      // A failed revocation must not skip the other role or leave its local
-      // credential behind. Report failure only after every cleanup settles.
-      const failure = [...runtimes, ...stores].find(result => result.status === 'rejected')
-      if (failure?.status === 'rejected') throw failure.reason
+    const runCleanup = async (operation: Promise<void> | undefined): Promise<PromiseSettledResult<void>> => {
+      if (operation === undefined) return { status: 'fulfilled', value: undefined }
+      try {
+        return { status: 'fulfilled', value: await operation }
+      } catch (reason) {
+        return { status: 'rejected', reason }
+      }
+    }
+    // Clear Host policy first so Client logout sees pairingHostOnly === false.
+    const hostResult = await runCleanup(this.host?.clearHostAuthorization())
+    const clientResult = await runCleanup(this.client?.clearClientAuthorization())
+    const runtimes = [clientResult, hostResult]
+    const directories = config.serverUrl === undefined
+      ? [{ role: 'host' as const, directory: this.identityDirectory }]
+      : (['host', 'client'] as const).map(role => ({
+          role,
+          directory: serverStorageDirectory(this.identityDirectory, config.serverUrl!, role),
+        }))
+    const stores = await Promise.allSettled(directories.map(async ({ role, directory }) => {
+      const store = new ServerCredentialStore(directory)
+      await store.clear()
+      if (role === 'host' && this.host === undefined) await store.clearPairingArtifacts()
+    }))
+    // A failed revocation must not skip the other role or leave its local
+    // credential behind. Report failure only after every cleanup settles.
+    const failure = [...runtimes, ...stores].find(result => result.status === 'rejected')
+    if (failure?.status === 'rejected') throw failure.reason
+    if (this.client !== undefined && !this.host?.hostStatus?.()?.pairingHostOnly) {
+      await this.client.syncIdentityIfStarted?.()
     }
     return this.settingsView()
   }
 
+  private async persistHostControlEnabled(enabled: boolean, options?: { onlyIfChanged?: boolean }): Promise<void> {
+    this.config.hostControl = { enabled }
+    this.client?.setHostControlEnabled?.(enabled)
+    if (this.settings === undefined) return
+    const current = resolveConfig(this.settings.get())
+    if (options?.onlyIfChanged && (current.hostControl?.enabled ?? true) === enabled) return
+    await this.settings.replace(editableConfig({ ...current, hostControl: { enabled } }))
+  }
+
+  private currentEditableConfig(): Config {
+    if (this.settings === undefined) return editableConfig(this.config)
+    try {
+      return editableConfig(resolveConfig(this.settings.get()))
+    } catch {
+      // Keep settings and log views readable even when persisted config caused startup validation to fail.
+      return editableConfig(this.config)
+    }
+  }
+
   private async settingsView(): Promise<PluginSettingsView> {
-    const config = this.settings === undefined ? editableConfig(this.config) : editableConfig(resolveConfig(this.settings.get()))
+    const config = this.currentEditableConfig()
     const associations = await this.associations(config)
     const role = config.role === 'client' ? 'client' : 'host'
     const association = associations[role]
+    const acpDiagnostics = this.host?.acpDiagnostics?.()
     return {
       config,
       deviceName: hostname(),
@@ -712,6 +797,7 @@ export class PluginControlRuntime {
       applies: 'restart',
       associations,
       acpAvailability: Object.fromEntries((config.acp?.backends ?? []).map(item => [item.id, backendCommandAvailable(item.id, item.command ?? '')])),
+      ...(acpDiagnostics === undefined || Object.keys(acpDiagnostics).length === 0 ? {} : { acpDiagnostics }),
       ...(association === undefined ? {} : { association }),
       ...(this.startupFailure === undefined ? {} : {
         startupError: safeStartupError(this.startupFailure),
@@ -789,15 +875,23 @@ function backendCommandAvailable(backend: string, command: string): boolean {
   const trimmed = command.trim()
   if (defaultCheckExecutable(trimmed)) return true
   const candidates = backend === 'codex' ? codexBinaryCandidates(trimmed)
-    : backend === 'cursor' || backend === 'antigravity' || backend === 'opencode' ? cursorBinaryCandidates(trimmed) : [trimmed]
-  return candidates.some(candidate => defaultCheckExecutable(candidate) || commandAvailable(candidate))
+    : backend === 'cursor' || backend === 'antigravity' || backend === 'opencode' || backend === 'kimi' ? cursorBinaryCandidates(trimmed) : [trimmed]
+  return candidates.some(candidate => defaultCheckExecutable(candidate) || (!hasPathSeparator(candidate) && commandAvailable(candidate)))
+}
+
+function hasPathSeparator(command: string): boolean {
+  return command.includes('/') || command.includes('\\')
 }
 
 function commandAvailable(command: string): boolean {
+  if (process.platform === 'win32') {
+    return lookupSystemPath(command, 'win32') !== undefined
+  }
   try {
-    execFileSync(process.platform === 'win32' ? 'where' : 'which', [command], {
+    execFileSync('which', [command], {
       stdio: 'ignore',
       timeout: 5000,
+      windowsHide: true,
     })
     return true
   } catch {
@@ -817,6 +911,7 @@ function editableConfig(config: ResolvedConfig): Config {
     hostControl: config.hostControl ?? { enabled: true },
     loopback: config.loopback,
     forceRelay: config.forceRelay,
+    detachedApprovalGraceSec: config.detachedApprovalGraceSec,
     logLevel: config.logLevel,
     reconnect: config.reconnect.enabled
       ? {
@@ -859,12 +954,19 @@ function fail(error: unknown): ControlResult<unknown> {
   const remoteCode = source !== undefined && 'code' in source && typeof source.code === 'string'
     ? source.code
     : source instanceof ClientModeError ? source.code : undefined
+  const retryable = source !== undefined && 'retryable' in source && typeof source.retryable === 'boolean'
+    ? source.retryable
+    : source instanceof ClientModeError ? source.retryable : false
   return {
     ok: false,
     error: {
       code: 'internal',
       message: source?.message ?? 'The plugin control operation failed.',
-      details: remoteCode === undefined ? {} : { remoteCode },
+      details: {
+        ...(remoteCode === undefined ? {} : { remoteCode }),
+        retryable,
+        ...(source instanceof AccountTwoFactorRequired ? { challenge: source.challenge, serverUrl: source.serverUrl } : {}),
+      },
     },
   }
 }

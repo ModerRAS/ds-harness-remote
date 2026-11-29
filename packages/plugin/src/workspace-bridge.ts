@@ -58,6 +58,7 @@ export class WorkspaceBridge {
     const raw = toolScope(endpoint, args)
     const session = this.scope.parse(raw)
     if (session === undefined) { if (this.scope.owns(raw)) throw this.scopeError('SESSION_INVALID', 'The CodeX session identifier is invalid.'); return undefined }
+    if (endpoint === 'workspaceFiles/search') throw new RpcError('FEATURE_NOT_SUPPORTED', 'Workspace search requires a native Harness session.')
     if (endpoint.startsWith('workspaceFiles/')) return this.fileCall(endpoint, session.sessionId, args, signal)
     if (endpoint.startsWith('terminal/')) {
       if (!this.terminalEnabled()) throw new RpcError('TERMINAL_DISABLED', 'Remote terminal is disabled on this Host.')
@@ -75,7 +76,7 @@ export class WorkspaceBridge {
     const session = this.scope.parse(raw)
     if (session === undefined) { if (this.scope.owns(raw)) throw this.scopeError('SESSION_INVALID', 'The CodeX session identifier is invalid.'); return undefined }
     if (endpoint === 'workspaceFiles/changes') return this.watchChanges(session.sessionId, args, signal)
-    if (endpoint === 'terminal/retain' || endpoint === 'terminal/follow') {
+    if (endpoint === 'terminal/retain' || endpoint === 'terminal/follow' || endpoint === 'terminal/watch') {
       if (!this.terminalEnabled()) throw new RpcError('TERMINAL_DISABLED', 'Remote terminal is disabled on this Host.')
       await this.rootFor(session.sessionId, signal)
       return this.terminal.open(endpoint, session.sessionId, args, signal)
@@ -108,44 +109,55 @@ export class WorkspaceBridge {
         }
         return { ok: true, value: { path, entries: result, truncated: entries.length > 500 } }
       }
-      const info = await stat(target)
+      const info = await lstat(target)
       const absolutePath = target
       const version = `${info.mtimeMs}:${info.size}`
       if (endpoint === 'workspaceFiles/stat') {
         return { ok: true, value: { absolutePath, version, bytes: info.size } }
       }
       if (!info.isFile()) throw this.scopeError('WORKSPACE_INVALID_PATH', 'The requested workspace path is not a file.')
-      if (info.size > MAX_READ_BYTES) throw this.scopeError('WORKSPACE_TOO_LARGE', 'The requested workspace file is too large.')
+      const binary = endpoint === 'workspaceFiles/readBytes'
+      if (!binary && info.size > MAX_READ_BYTES) throw this.scopeError('WORKSPACE_TOO_LARGE', 'The requested workspace file is too large.')
       const offset = readOffset(args)
       const limit = readLimit(args)
+      const start = binary ? offset : 0
+      // Binary callers page through large files. Text previews still read at
+      // most one bounded file, with one extra byte to detect unexpected growth.
+      const capacity = binary ? Math.min(limit, Math.max(0, info.size - start)) : info.size + 1
       const file = await open(target, 'r')
       let bytes: Buffer
       try {
-        // Bound allocation even if the file grows after stat. One extra byte
-        // detects growth instead of silently returning a truncated snapshot.
-        const buffer = Buffer.allocUnsafe(info.size + 1)
+        const current = await file.stat()
+        if (!current.isFile() || current.dev !== info.dev || current.ino !== info.ino
+          || current.size !== info.size || current.mtimeMs !== info.mtimeMs || current.ctimeMs !== info.ctimeMs) {
+          throw this.scopeError('WORKSPACE_CHANGED', 'The workspace file changed while reading it. Retry the request.')
+        }
+        const buffer = Buffer.allocUnsafe(capacity)
         let length = 0
         while (length < buffer.length) {
           signal.throwIfAborted()
-          const read = await file.read(buffer, length, buffer.length - length, length)
+          const read = await file.read(buffer, length, buffer.length - length, start + length)
           if (read.bytesRead === 0) break
           length += read.bytesRead
         }
-        if (length > MAX_READ_BYTES) throw this.scopeError('WORKSPACE_TOO_LARGE', 'The requested workspace file is too large.')
-        if (length !== info.size) throw this.scopeError('WORKSPACE_CHANGED', 'The workspace file changed while reading it. Retry the request.')
+        if (!binary && length > MAX_READ_BYTES) throw this.scopeError('WORKSPACE_TOO_LARGE', 'The requested workspace file is too large.')
+        const after = await file.stat()
+        if (length !== (binary ? capacity : info.size) || after.size !== info.size
+          || after.mtimeMs !== info.mtimeMs || after.ctimeMs !== info.ctimeMs) {
+          throw this.scopeError('WORKSPACE_CHANGED', 'The workspace file changed while reading it. Retry the request.')
+        }
         bytes = buffer.subarray(0, length)
       } finally { await file.close() }
-      if (endpoint === 'workspaceFiles/readBytes') {
-        const slice = bytes.subarray(offset, Math.min(offset + limit, bytes.length))
+      if (binary) {
         return {
           ok: true,
           value: {
             absolutePath,
             version,
-            bytes: bytes.length,
+            bytes: info.size,
             offset,
-            data: slice.toString('base64'),
-            eof: offset + slice.length >= bytes.length,
+            data: bytes.toString('base64'),
+            eof: offset + bytes.length >= info.size,
           },
         }
       }
@@ -164,7 +176,7 @@ export class WorkspaceBridge {
     const queue = new AsyncQueue<unknown>()
     signal.throwIfAborted()
     const watcher = watch(target, { recursive: false })
-    const abort = () => { watcher.return?.(); queue.end() }
+    const abort = () => { void watcher.return?.().catch(() => undefined); queue.end() }
     signal.addEventListener('abort', abort, { once: true })
     void (async () => {
       try { for await (const event of watcher) queue.push({ kind: 'change', type: event.eventType, path: event.filename ?? '' }) }

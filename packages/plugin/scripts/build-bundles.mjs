@@ -1,19 +1,11 @@
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { mkdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, rm, writeFile } from 'node:fs/promises'
 import { build } from 'esbuild'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
-
-// tsc does not remove outputs for deleted sources. Keep retired rc.2 and
-// retired dsh-TUI modules out of npm's dist directory when rebuilding an
-// existing checkout.
-await Promise.all(
-  ['api-proxy-switch', 'harness-api-bridge', 'harness-api-history', 'remote-api-proxy', 'tui-command']
-    .flatMap(name => ['.js', '.js.map', '.d.ts', '.d.ts.map'].map(extension =>
-      rm(join(root, 'dist', `${name}${extension}`), { force: true }),
-    )),
-)
+const distDir = join(root, 'dist')
+const expectedDistEntries = new Set(['index.js', 'index.js.map', 'client.js', 'client.github.js'])
 
 async function buildBundle(options) {
   const result = await build({ ...options, write: false })
@@ -29,7 +21,7 @@ async function buildBundle(options) {
         // esbuild derives source module comments from the process cwd. Keep
         // the committed GitHub bundle stable when CI builds from the repo
         // root while local package builds run from packages/plugin.
-        .replace(/^([ \t]*\/\/ )src\//gm, '$1packages/plugin/src/')
+        .replace(/^([ \t]*(?:\/\/ |"))src\//gm, '$1packages/plugin/src/')
         .replace(/^([ \t]*\/\/ )\.\.\/(protocol|client-core|crypto|webrtc)\//gm, '$1packages/$2/')
       : file.contents
     await mkdir(dirname(file.path), { recursive: true })
@@ -71,6 +63,7 @@ for (const [moduleId, outfile] of [
     bundle: true,
     platform: 'browser',
     format: 'iife',
+    inject: [join(root, 'src/client/page-globals.ts')],
     minifySyntax: true,
     define: {
       DSH_REMOTE_CLIENT_MODULE_ID: JSON.stringify(moduleId),
@@ -78,3 +71,11 @@ for (const [moduleId, outfile] of [
     outfile: join(root, 'dist', outfile),
   })
 }
+
+// Clean up any stale tsc outputs or retired modules left in dist/ from prior builds.
+const distEntries = await readdir(distDir)
+await Promise.all(
+  distEntries
+    .filter(entry => !expectedDistEntries.has(entry))
+    .map(entry => rm(join(distDir, entry), { recursive: true, force: true })),
+)

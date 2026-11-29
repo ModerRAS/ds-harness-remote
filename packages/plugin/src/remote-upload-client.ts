@@ -1,11 +1,40 @@
+import type { Translate } from './client-locale.js'
+import type { StatusFeed } from './status-stream.js'
 import { CONTROL_RPC_PREFIX } from './control-route.js'
 
 type Fetch = typeof globalThis.fetch
 /** Transport safety ceiling; the Host enforces its configured attachment limits. */
 export const REMOTE_UPLOAD_MAX_BYTES = 192 * 1024 * 1024
 
-/** Official upload hook: shared by browser, Desktop and IDE upload runtimes. */
-export function createRemoteUploadFetch(original: Fetch, baseUrl: string): Fetch {
+export interface UploadService {
+  post(request: { path: string; body: BodyInit; headers?: Record<string, string>; signal?: AbortSignal }): Promise<{ status: number; body: string }>
+}
+
+export function installRemoteUploadCarrier(service: UploadService,
+  feed: Pick<StatusFeed<{ mode: string; controlUnavailable?: boolean }>, 'subscribe'>, original: Fetch, baseUrl: string, t?: Translate): () => void {
+  const upload = createRemoteUploadFetch(original, baseUrl, t)
+  let previous: UploadService['post'] | undefined
+  const post: UploadService['post'] = async request => {
+    const response = await upload(request.path, { method: 'POST', body: request.body, headers: request.headers,
+      signal: request.signal, ...(request.body instanceof ReadableStream ? { duplex: 'half' } : {}) })
+    return { status: response.status, body: await response.text() }
+  }
+  const restore = () => {
+    if (previous !== undefined && service.post === post) service.post = previous
+    previous = undefined
+  }
+  const unsubscribe = feed.subscribe(status => {
+    if (status.controlUnavailable) return
+    if (status.mode === 'local') restore()
+    if (status.mode === 'remote' && previous === undefined) {
+      previous = service.post
+      service.post = post
+    }
+  })
+  return () => { unsubscribe(); restore() }
+}
+
+export function createRemoteUploadFetch(original: Fetch, baseUrl: string, t?: Translate): Fetch {
   let sequence = 0
   const control = async (method: string, payload: unknown, signal: AbortSignal) => {
     const rpcId = `remote-upload-${++sequence}`
@@ -14,8 +43,14 @@ export function createRemoteUploadFetch(original: Fetch, baseUrl: string): Fetch
       body: JSON.stringify({ type: 'client-request', rpcId, method, payload }), signal,
     })
     if (!response.ok) throw new Error(`Remote upload control failed (HTTP ${response.status}).`)
-    const envelope = await response.json() as { type?: string; rpcId?: string; result?: { ok?: boolean; value?: unknown; error?: { message?: string } } }
+    const envelope = await response.json() as { type?: string; rpcId?: string; result?: { ok?: boolean; value?: unknown; error?: { message?: string; details?: { uploadLimitBytes?: number; relay?: boolean } } } }
     if (envelope.type !== 'server-response' || envelope.rpcId !== rpcId || envelope.result?.ok !== true) {
+      const details = envelope.result?.error?.details
+      const bytes = details?.uploadLimitBytes
+      if (t && envelope.rpcId === rpcId && typeof bytes === 'number' && Number.isSafeInteger(bytes) && bytes > 0) {
+        const size = bytes === 1024 ** 3 ? '1 GiB' : `${bytes / 1024 ** 2} MiB`
+        throw new Error(t(details?.relay ? 'relayUploadTooLarge' : 'uploadTooLarge', { size }))
+      }
       throw new Error(envelope.result?.error?.message ?? 'Remote upload requires an updated Host plugin.')
     }
     return envelope.result.value
@@ -24,19 +59,19 @@ export function createRemoteUploadFetch(original: Fetch, baseUrl: string): Fetch
     const url = new URL(input instanceof Request ? input.url : String(input), baseUrl)
     const target = new URL('api/session/uploadFileBinary', baseUrl)
     if (url.origin !== target.origin || url.pathname !== target.pathname) return original(input, init)
-    const request = new Request(url, input instanceof Request ? new Request(input, init) : init)
-    if (request.method !== 'POST') return original(input, init)
-    const signal = AbortSignal.any([request.signal, AbortSignal.timeout(60_000)])
+    const source = input instanceof Request ? input : undefined
+    if ((init?.method ?? source?.method ?? 'GET').toUpperCase() !== 'POST') return original(input, init)
+    const signal = AbortSignal.any([init?.signal ?? source?.signal ?? new AbortController().signal, AbortSignal.timeout(60_000)])
     const status = await control('status', {}, signal) as { mode?: string; connected?: boolean; backend?: string; target?: { deviceId: string } }
-    if (status.mode === 'local') return original(input, init)
     if (status.mode !== 'remote' || !status.connected) throw new Error('Remote Host is disconnected. Reconnect before uploading a file.')
-    if (status.backend !== undefined && status.backend !== 'harness') throw new Error('Remote attachment receipts require a Harness session.')
+    if (status.backend !== undefined && status.backend !== 'harness' && status.backend !== 'codex') throw new Error('Remote attachment receipts require a Harness or CodeX session.')
     const sessionId = url.searchParams.get('sessionId')
     const mediaType = url.searchParams.get('mediaType')
     if (!sessionId || (mediaType !== null && !['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(mediaType))) {
       throw new Error('A Session and a supported image media type, when provided, are required.')
     }
     // Read incrementally so even an unbounded stream cannot exhaust the client.
+    const request = source ? new Request(source, init) : new Request(url, init)
     const reader = request.body?.getReader()
     const abortRead = () => { void reader?.cancel(signal.reason).catch(() => {}) }
     signal.addEventListener('abort', abortRead, { once: true })

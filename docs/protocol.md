@@ -1,6 +1,6 @@
 # DSH Remote Protocol v1
 
-当前 carrier 边界：Host 插件、随包 Remote 客户端和 Android 已移除 Harness `0.1.1-rc.2` ApiProxy 兼容。请使用提供官方 Typert Remote carrier 的 Host；仅提供 ApiProxy 或不支持能力发现的旧 Host 会被拒绝，不再降级。CodeX/ACP 保留独立数据面，Desktop 内存投影统一使用 Typert。独立 VS Code Client 与 Remote Web 按各自的实现范围维护。
+当前 carrier 边界：Host 插件、随包 Remote 客户端和 Android 已移除 Harness `0.1.1-rc.2` ApiProxy 兼容。请使用提供官方 Typert Remote carrier 的 Host；仅提供 ApiProxy 或不支持能力发现的旧 Host 会被拒绝，不再降级。CodeX/ACP 保留独立数据面，Desktop 内存投影统一使用 Typert。Remote Web 按其实现范围维护。
 `harness.api.*` 方法/事件/capability 的以下定义仅保留为历史线协议与旧 Client 类型契约；当前 Host 不注册这些方法，调用返回 `METHOD_NOT_FOUND`。
 
 状态：维护中的 v1 线协议；实现支持通过 capability 协商，不以文档示例或软件版本推断
@@ -49,7 +49,7 @@ Admin API 不属于 E2EE Remote Protocol。它是同站点的独立 HTTPS API，
 本文的“必须”“禁止”“应该”“可以”是规范性要求。
 
 - **Host**：运行 DeepSeek Harness 与 `ds-harness-remote`（或同版本 TUI 组合包）的设备。
-- **Client**：通过 Remote transport 控制 Host 的 Desktop Harness、VS Code、Android 或 Remote Web；
+- **Client**：通过 Remote transport 控制 Host 的 Desktop Harness、Android、HarmonyOS 或 Remote Web；
   Browser Launcher 只注册 `role=client` device 以发现 Host，本身不是 Remote Client runtime。
 - **Server**：负责账号授权、presence、signaling 和 opaque Relay 的协调服务。
 - **Device**：具有随机 deviceId 和本地 identity key 的 Host 或 Client。
@@ -752,11 +752,39 @@ Plugin Host 的 Harness 业务路由只接受 capability 对应的官方 Typert 
 `codex.app.*` RPC 和 event namespace；只有认证 Client Plugin 内的临时展示 target 可以把它包装成
 原生 Harness Session carrier，Android Client 则只能在本机内存中投影到已有移动端状态。Host、Server
 与 Android 都不得伪造或持久化第二份 Harness/CodeX Session。
+跨机器会话导入的受限写入见[跨机器会话传输](#跨机器会话传输)。
+
 工作区根目录写入只通过独立 `workspace.upload.v1` 的四个固定 RPC，
 不得将其加入 Harness / CodeX / ACP 的任意方法透传。参见 [Workspace upload](#workspace-upload)。
 旧 `system.info`、`workspace.get`、`sessions.*`、`session.*`、
 `permissions.respond`、`connection.ping` 与 `sync.from` 已退出 Plugin 协议，Host 必须返回
 `METHOD_NOT_FOUND`。Android 旧原型不是兼容目标。
+
+Harness Remote 固定白名单允许官方 CoT 翻译插件的 `cotTranslation/limits` 与
+`cotTranslation/translate` unary 调用；不开放该命名空间的其他方法或 stream。
+Host 必须启用对应官方插件，原生 Gateway 的不可用或翻译失败结果原样返回。
+
+Harness Remote 固定白名单允许官方语音输入插件的 `speech/catalog`、`speech/transcribe`、
+`speech/prepare`、`speech/configure`、`speech/cancelPreparation` unary 调用与 `speech/follow`
+stream 订阅；不开放 `speech/*` 命名空间的其他方法，且严格区分 unary 与 stream（通过
+`harness.remote.call` 调用 `speech/follow` 或通过 `harness.remote.stream.open` 打开非
+`speech/follow` 的 `speech/*` 端点均以 `METHOD_NOT_ALLOWED` 拒绝）。Host 必须启用对应官方插件，
+原生 Gateway 的不可用或执行失败结果原样返回。`speech/prepare` 仅触发后台模型准备（进度通过
+`speech/follow` stream 推送）；`speech/transcribe` 因涵盖冷唤醒与本地推理耗时，Host 侧与
+TypeScript 客户端网关默认使用 3 分钟超时预算（Host 侧其余 unary 调用保持默认 60 秒，且在途
+unary 调用随对端连接关闭一并取消）；超过 2 MiB 的请求（如较长 `speech/transcribe` 音频）由
+客户端自动切换至 `harness.remote.transfer.*` 分片传输（受有界传输上限约束，且客户端分片传输
+总预算额外留出分片上传余量）。
+
+Harness Remote 固定白名单允许 DS Bot 插件的 `dsBot/call` unary 调用与 `dsBot/feed` stream 订阅；
+不开放 `dsBot/*` 命名空间的其他方法，且严格区分 unary 与 stream（通过 `harness.remote.call`
+调用 `dsBot/feed` 或通过 `harness.remote.stream.open` 打开 `dsBot/call` 均以 `METHOD_NOT_ALLOWED`
+拒绝）。Host 必须启用 `ds-bot` 插件，原生 Gateway 的不可用或插件自身边界拒绝结果原样返回；
+`dsBot/call` 透传 `ds-bot` 当前注册的 `channel` 操作（本机专属操作的 `bot/refused` 拦截——当前
+`v0.3.10` 为 `phone-*` 配对管理与 `folder-pick` 本机弹窗，后续版本按 `ds-bot` 自身策略扩展——
+由 `ds-bot` 负责），与 `plugin.route.call` 的固定操作快照白名单相互独立；`dsBot/feed` 的
+512 条有界队列背压亦由 `ds-bot` 负责。经由 `dsBot/call` 返回的成功响应同样会只读旁路喂给
+Host `HostAttentionTracker`，保持多端收件箱与盲信号一致。
 
 ### 16.1 Request
 
@@ -826,16 +854,16 @@ Connection handler。不得通过该入口绕过 Harness Remote allowlist、Remo
 对象或 `null`（数组与原始值拒绝）；额外顶层字段拒绝。Host 在进入任何本机 carrier 前
 按 `endpoint` 执行编译期固定操作白名单，新增上游操作默认拒绝。
 
-2026-11-13 对齐 [DS-Bot v0.3.6](https://github.com/Fei2411/DS-Bot/tree/v0.3.6)：
-完整暴露其 `channel.js` 的命名 endpoint 与 `computer/index.js` 的 `computer-*` endpoint，
-包括模型供应商、密钥、连接器、IM、手机配对、电脑控制、更新、诊断、头像、分组、记忆编辑与 Side Chat。
-精确清单见 `packages/plugin/src/plugin-route-bridge.ts` 的 `BOT_REMOTE_OPERATIONS`；
-独立上游快照见 `packages/plugin/tests/fixtures/ds-bot-v0.3.6-endpoints.json`。
-旧 Host 的 `btw`、`btw-cancel`、`room-continue` 仍放行。
-`approval-answer` 的 choice 不再限制为单次允许/拒绝，交由 DS-Bot 自身校验。
-这些管理操作仅能通过既有认证 Remote 通道调用；不新增 HTTP 路径或通用 endpoint 通配符。
-原有消息/响应大小与 30 秒调用预算保持不变，超大图片或长操作仍受此边界限制。
-这表示 Host 接口透传覆盖，不表示 Android 原生界面已支持所有功能。
+2026-11-28 对齐 [DS-Bot v0.4.1](https://github.com/Fei2411/DS-Bot/tree/v0.4.1)：
+暴露团队与会话相关命名 endpoint（含模型供应商、密钥、连接器、IM、部分电脑/浏览器辅助动作、诊断、头像、分组、记忆编辑与 Side Chat），并保留旧 Host 兼容端点 `btw`、`btw-cancel`、`room-continue`、`bot-new-part`、`bot-open-part`。
+精确清单见 `packages/plugin/src/plugin-route-bridge.ts` 的 `BOT_REMOTE_OPERATIONS`（由 `PluginRouteBridge` 与 `HarnessRemoteBridge` `dsBot/call` 共享）；
+独立上游快照见 `packages/plugin/tests/fixtures/ds-bot-v0.4.1-endpoints.json`（共 177 个端点，加上上述 5 个旧 Host 兼容端点）。
+安全与宿主专有端点（如 `dsh-update-install`、`phone-*`、大部分 `computer-*` 如截屏/键鼠抢占/系统权限/前置允许、本地 `folder-pick`、`browser-wait`/`browser-result`、`connector-import*`）不在远程白名单中，调用直接返回 `INVALID_MESSAGE`。
+- 请求归一化：`approval-answer` 的 `choice` 严格限制为 `'allow' | 'reject'`；`image` 禁止携带非空 `parent`；`set-prefs` 剥离 `css` 及桌面端外观键（`mode`、`uiFont`、`codeFont`、`fontSize`、`lineHeight`、`material`）。
+- 响应脱敏（200 JSON / `dsBot/call` 成功值）：`folders` 剥离 `data`；`state` 剥离 `userQuestions`、`sessionQueues`、`api`、`telemetryPrompt`、`releaseNotes`、`phone.pairing` 以及 `work.approvals[*].alwaysAllow`。
+其余已放行操作仅能通过既有认证 Remote 通道调用，业务校验由 DS-Bot 执行；不新增 HTTP 路径或通用 endpoint 通配符。
+原有消息/响应大小（`MAX_SECURE_MESSAGE_BYTES`）与固定 30 秒调用预算保持不变，超大图片或长操作仍受此边界限制；Client 可在支持的 `dsBot/call` 文件下载上按 `file-download-chunks` 能力分块拉取。
+这表示 Host 命名接口受控转发覆盖，不表示 Android 原生界面已支持所有功能。
 
 `group-rows { roomId, from, to?, anchor? }` 读取群聊账簿中某轮的行，`open` 表示该轮仍在增长；
 它也是轮次结束后仍能显示成员回复正文的唯一读取入口。该 operation 于 0.6.4 加入白名单：
@@ -858,26 +886,22 @@ DS Bot 0.2.1 旁问：`btw { sessionId, text }` 返回卡片 ID，`btw-cancel { 
 前识别精确的 `/btw` 命令；空问题、群聊或旧 Bot 不支持时保留草稿并拒绝，不降级为普通 Prompt。
 `room-continue { roomId }` 由原生 Host 恢复达到接力上限的群聊，Android 依据 `room.paused`
 展示继续入口；不在 Client 实现接力计数或重放。所有 mutation 继续遵循原有不自动重试规则。
-Android 卡片使用固定 0.2.1 schema 和受限表达式解释器，支持本地计算与 SVG 图表；
+Android 卡片使用固定声明式 schema（已扩展支持 DS-Bot v0.4.1 图表与视图节点）和受限表达式解释器，支持本地计算与 SVG 图表；
 HTML 仅展示摘要和主机打开提示，不执行 HTML/脚本，不增加网络访问或通用 RPC。
 
-未知 endpoint 返回 `INVALID_MESSAGE`，浏览器兼容入口显示
-`remote-plugin/operation-not-allowed` 原生错误封装。DS-Bot v0.3.6 的管理接口
-已按上述完整白名单开放，旧版本文档中的“仅单次审批/本地管理”限制不再适用。
+未知或未放行 endpoint 返回 `INVALID_MESSAGE`，浏览器兼容入口显示
+`remote-plugin/operation-not-allowed` 原生错误封装。
 
 ```json
 { "params": { "route": "api/bot", "body": { "endpoint": "state", "payload": null } } }
 ```
 
-Result 为 `{ "status": number, "json": unknown }`，即本机路由的 HTTP 状态码与解析后的 JSON
-响应体。请求与响应序列化后都不得超过 `MAX_SECURE_MESSAGE_BYTES`；单次调用超时 30s。
+Result 为 `{ "status": number, "json": unknown }`，即本机路由的 HTTP 状态码与经上述规则脱敏后的 JSON
+响应体。请求与响应序列化后都不得超过 `MAX_SECURE_MESSAGE_BYTES`（`api/session/uploadFileBinary` 转传路径按传输上限校验）；单次调用超时 30s。
 Host 未注入本机路由服务时不得宣告 `plugin.route.v1`，此时 `plugin.route.call` 返回
 `FEATURE_NOT_SUPPORTED`。
 
-Host 优先通过官方 Connection 的 `createSharedFetchHandler('/api')` 调用已注册的本机
-Fetch 路由；进入此处的 peer 已通过 Remote channel 的账号、信任与加密校验。此路径无需
-HTTP listener 或浏览器 Cookie，适用于 Desktop。仅旧版缺少该 carrier 时使用认证后的
-loopback HTTP；不存在可用 carrier 时返回 503，未注册路由保留官方 404。
+对于 `api/bot`，`PluginRouteBridge` 在注入了 `localDsBotCall` 且未处于 30s 终端不可用冷却期时，优先直调本机 `dsBot/call` RPC；仅当返回终端不可用错误码（`gateway/not-found`、`gateway/invocation-unavailable`、`METHOD_NOT_FOUND`）时切换 30s HTTP 冷却并回落到本地 HTTP / Shared Fetch 路径（非终端失败直接报错，不重放 mutation）。在 Shared Fetch 路径下，Host 优先通过官方 Connection 的 `createSharedFetchHandler('/api')` 调用已注册的本机 Fetch 路由；进入此处的 peer 已通过 Remote channel 的账号、信任与加密校验，无需 HTTP listener 或浏览器 Cookie，适用于 Desktop。仅旧版缺少该 carrier 时使用认证后的 loopback HTTP（401 仅当只读操作且重新换取 Cookie 成功时取消原响应体并重试一次）；不存在可用 carrier 时返回 503，未注册路由保留官方 404。
 
 浏览器兼容入口在 Client bundle 注册时安装，仅拦截同源 `POST api/bot`（含文档代理前缀）。
 每次请求先通过本机控制接口读取当前 authority；控制 HTTP 请求必须使用官方
@@ -938,6 +962,15 @@ seq/cursor/throughSeq/hasMore、轮次生命周期及工具关联/错误状态�
 省略完整工具展示投影。实时流与审批原样传递，允许的 RPC/权限边界不变。
 关闭模式后重新打开会话加载完整历史；CodeX 已有的详情句柄与按需读取继续有效。
 此能力只减少 Host → Client 历史载荷，不保证减少后端读取历史成本。
+
+Session V3 最终 `assistant/message.data.stream` 是逐块回放数据，精简投影省略该字段；正文、
+reasoning、工具关联、`source` 模型信息与 `surfaceOp` 仍以最终 `message` 与事件字段为准。省略前，
+若顶层 `data.usage` 缺失（`undefined` 或 `null`），Host 把 `stream` 中最后一个
+`{ type: "chunk", chunk: { type: "usage", usage } }` 的 `usage` 提升为 `data.usage`，与 Android
+`data.usage ?? stream` 的回退语义一致；已有顶层 `data.usage` 时保持其优先级，没有 usage chunk 时不补字段。
+§19 对 `data.stream` 的必需约束针对完整历史，精简投影只发给按连接显式开启该模式的 Client。
+当前只有 Android 发送 `remote.history.configure`；Desktop Client 不开启精简，始终收到含 `stream`
+的完整 V3 envelope。其他 Client 开启精简前，必须先确认自身不依赖 `data.stream`。
 
 普通工具正文的默认摘要在 512 字符截断；但已识别的 DS Bot 群聊轮次载荷
 （`{"replies":[...],"passed":N}`）属于会话正文而非工具诊断，改为**有界结构化保留**：
@@ -1033,6 +1066,40 @@ carrier 或 Session 代际不一致时，Desktop Client 必须在选择目标、
 
 当前兼容范围见[版本兼容](compatibility.zh.md)。Plugin Client 与 Android 必须在加密通道中探测 capability，不能从 clientVersion 推测或降级到已退役 ApiProxy。
 
+### 跨机器会话传输
+
+经已认证的 Noise 通道调用。源 Host 通过 `harness.transport.describe` 声明
+`session.transfer.export.v1`，目标 Host 声明 `session.transfer.import.v1`。
+两个能力独立。操作范围为单个普通 Harness 会话或源工作区的普通会话。
+
+| 方法 | 请求 | 成功结果 |
+| --- | --- | --- |
+| `session.transfer.export.open` | `{scope: {kind: "session", sessionId} \| {kind: "workspace", workspaceId}}` | `{handle, sessions: [{sessionId, throughSeq}], chunkBytes}` |
+| `session.transfer.export.read` | `{handle, sessionId, offset}` | `{offset, data, totalBytes?, sha256?}` |
+| `session.transfer.export.close` | `{handle}` | `{}` |
+| `session.transfer.import.open` | `{workspaceId, batchId, sourceSessionId, formatVersion: 1}` | `{handle, chunkBytes, maxBytes}` |
+| `session.transfer.import.chunk` | `{handle, offset, data}` | `{receivedBytes}` |
+| `session.transfer.import.commit` | `{handle, requestId, totalBytes, sha256}` | `{sessionId, workspaceAttached}` |
+| `session.transfer.import.status` | `{batchId, requestId}` | `{status: "unknown"}` 或 `{status: "completed", sessionId, workspaceAttached}`。失败的提交返回原 RPC 错误。取得新会话写句柄后若写入失败，SESSION_TRANSFER_WRITE_FAILED 的 details.sessionId 标识可能未完整写入的目标记录。 |
+| `session.transfer.import.abort` | `{handle}` | `{}` |
+
+源 Host 固定清单与包含边界 `throughSeq`，按会话将
+`{formatVersion: 1, version, createdAt, inheritedEventCount, events}`
+编码为 UTF-8 JSON，再 gzip 压缩。源端原会话与工作区只读。
+每次开始读取一条会话时 `offset` 从 0 开始。数据块为标准 Base64，
+字节偏移按压缩数据计算，最后一块返回总压缩字节数及其小写十六进制 SHA-256。
+导入按连续偏移上传。每块最多 256 KiB，每条会话压缩及解压后均最多 8 MiB，
+事件最多 50,000 条，一次工作区导出最多 2,048 条候选会话。
+工作区范围跳过子会话与没有可复制轮次的会话。
+
+目标 Host 校验数据及目标工作区，将导入历史中的工作目录变更事件指向目标工作区。
+源端 worktree 创建及 Forge worktree 状态记录替换为可忽略的记录，保留事件序号和继承边界。
+官方 Harness 服务验证处理后的历史、持久化新会话并附加工作区。源会话 ID 只用于标识传输，目标 Host 生成新 ID。附件文件和跨会话关系
+暂不迁移。提交结果中的 `workspaceAttached: false` 表示历史已持久化，工作区附加失败。
+句柄绑定连接，闲置五分钟或连接关闭后释放。提交结果按设备、批次和请求 ID 在
+Host 进程内保留五分钟。断线后先查询结果，`unknown` 也可能表示结果已过期，
+此时客户端不得自动重提。状态查询可以等待进行中的提交结束。
+
 ## 18. 历史数据结构（已废弃）
 
 §18.1–18.6 是冻结 Android 原型的旧投影，已在代码中清除，不是 Plugin Host 可接受或
@@ -1052,7 +1119,7 @@ Message（含 role/content 数组）、ToolCall（含 callId/input/output）和 
 
 `harness.api.*` RPC、`harness.api.v1` / `harness.api.transfer.v1` capability 和相应事件仅保留于部分旧 Client 类型中。当前 Host 不注册这些路由，不能将它们作为安装或调用示例。旧定义可从版本历史追溯；当前业务使用下述 Typert carrier。
 
-### Harness Typert Remote bridge（当前基线 0.2.2-rc.1）
+### Harness Typert Remote bridge（当前基线 0.2.3-alpha.3）
 
 `harness.remote.v1` 只承载 `dsh-v0.1.2-alpha.1`–`rc.1` 官方 `TypertGateway` 已编码的 carrier
 envelope；`harness.remote.v3` 承载 `dsh-v0.1.5-rc.1` 的相同官方 carrier 与 Session V3
@@ -1062,9 +1129,10 @@ envelope；`harness.remote.v3` 承载 `dsh-v0.1.5-rc.1` 的相同官方 carrier 
 两项 capability 复用相同的 `harness.remote.call`、stream 与 transfer RPC。它们的区别是
 Session 业务语义：V3 使用 `SessionWireHeader.version = 3` 与 `isSeeded`，replacement surface
 operation 使用 `{ op: "replace", startSeq, endSeq }`，实时 Assistant 输出使用
-`assistant-stream` frame，并要求最终 `assistant/message.data.stream`。v0.1.2 的 replacement 使用
+`assistant-stream` frame，并要求最终 `assistant/message.data.stream`（指完整历史；连接显式开启的
+`remote.history.compact.v1` 精简投影可省略，见 §17）。v0.1.2 的 replacement 使用
 `{ op: "replace", start, end }`。Desktop Client 不在 v0.1.2 与 V3 格式之间翻译，只允许相同代际互连；
-Android 与 VS Code 可直接消费各自已声明支持的 Host 格式。
+Android 可直接消费各自已声明支持的 Host 格式。
 
 #### `harness.remote.call`
 
@@ -1219,8 +1287,7 @@ permission id、decision enum 或额外响应状态机。
 288 MiB 总大小、严格有序/恰好一次、canonical base64、每连接输入/输出各两个 transfer 和
 2 分钟 idle 清理。重组后的 JSON 必须仍是
 `{ endpoint, payload }`，并再次经过同一固定 endpoint allowlist；它不能绕过 Gateway 或
-扩展可调用业务面。直接调用若收到 `RESPONSE_TOO_LARGE`，Client 必须以相同请求自动重试一次
-该分块路径；其他错误不得触发隐式重试。
+扩展可调用业务面。Host 执行端点后才检查响应大小。直接调用收到 `RESPONSE_TOO_LARGE` 时，Client 仅可对明确列为可重放的只读端点通过分块路径重试一次。写操作、命令、审批和未知端点必须返回原错误，避免重复执行。其他错误不得触发隐式重试。
 
 输入 open 为 `{transferId,totalBytes,totalChunks}`，chunk 为 `{transferId,index,data}`，commit 为 `{transferId}`；大响应返回 `{kind:"chunked",transferId,totalBytes,totalChunks}`，由 `{transferId,index}` 按序 read，最后 close。chunk 解码后最多 512 KiB；重复 ID、乱序、非规范编码、长度不符或跨连接句柄均拒绝，断线清理该连接全部 transfer。
 
@@ -1236,13 +1303,18 @@ Harness `0.1.6-alpha.2` 原生侧栏通过现有 `harness.remote.*` carrier 传�
 Android 用户可显式下载工作区原文件到手机（Android 10+ 使用 MediaStore Downloads，Android 8–9 使用系统目录选择器）（每文件最多 100 MiB，包含恰好 100 MiB；独立于移动端预览上限：PDF 16 MiB、图片 8 MiB）。复用下述 `stat` / `readBytes` 分块读取及路径、版本、大小和取消校验，不新增 download RPC，不写 Host 文件；Office 下载保存原文件，转换后的 PDF 仅用于预览。
 
 固定只读 allowlist：`workspaceFiles/list|stat|read|readBytes|readAll|readRelated|changes`，以及
-`officeToPdf/generation|render`。Host 官方 Session lookup、组合文件系统、分页与大小限制继续生效。
-注意：上游 `list` / `changes` 限于工作区；为修复 #250 任意文件读取漏洞，原生 `workspaceFiles/read*` 与 `stat`
-严格限制在 Session 工作区根目录（cwd）物理包含范围内，拒绝未授权的工作区外路径与越界符号链接。包含性一律以
-realpath 后的规范根目录计算，避免符号链接父目录或大小写差异造成误拒；边界本身不变。拒绝结果可在
+`officeKit/generation|render`、`officeToPdf/generation|render`。Host 官方 Session lookup、组合文件系统、分页与大小限制继续生效。
+从 Harness 0.2.3-alpha.3 起，上游目录树可以跟随指向工作区外的链接。Remote Host 的 `list` / `changes` 仍以物理工作区为边界，仅转发解析到工作区内的路径。原生 `workspaceFiles/read*`、`stat`
+与非消息附件的 `officeKit/render` / `officeToPdf/render` 严格限制在 Session 工作区根目录（cwd）物理包含范围内，拒绝未授权的工作区外路径与越界符号链接。包含性一律以
+realpath 后的规范根目录计算，避免符号链接父目录或大小写差异造成误拒；边界本身不变。当 Host 尚未迁移或已迁移包名时，桥接层仅在收到 `gateway/invocation-unavailable` 时在 `officeKit/*` 与 `officeToPdf/*` 之间做只读回退。拒绝结果可在
 `rpc.error.details.reason` 中携带稳定的安全分类（`scope-missing`、`authority-unavailable`、`root-invalid`、
 `outside-root`、`symlink`、`not-regular-file`、`not-found`、`too-large`、`io`），不得包含路径、文件名、
 文件正文或原始文件系统错误。旧 `fileviewer.read.v1` 仍使用 provider 授权。
+桌面端点击已提交用户消息中的上传附件时，侧栏以会话 ID、附件摘要 ID 和文件名定位原件。
+Host 仅接受同一加密连接上通过官方 `session/follow` 或 `session/page` 交付给该会话的结构化附件引用，
+再通过 Host 附件服务定位原件并复用只读文件预览。浏览器提交的本机路径和消息正文中的路径均不能授予附件访问权限。
+附件引用索引随连接回收。该预览沿用现有 Typert 请求与文件大小限制。
+
 对 `codex:<threadId>` scope，Host 使用 CodeX thread 当前 `cwd` 作为独立根目录，并额外拒绝根目录之外的路径；
 该映射不改变 Harness Session 的既有工作区权限。CodeX 终端同样按 thread 建立独立 context。
 
@@ -1252,6 +1324,7 @@ realpath 后的规范根目录计算，避免符号链接父目录或大小写�
 Harness 从 `0.2.1-alpha.3` 起将原生输入改为 `terminal/attach` 双向流，RC.1 沿用此契约。
 本仓库不增加通用 uplink RPC：Desktop 在本地将原生 attach 转成既有 follow/write/resize，
 Host 在通过终端策略后将 Harness follow 转成官方 attach；CodeX/ACP 保留各自终端域。
+Desktop 原生 write 帧可附带布尔值 `typed`，转成加密 write RPC 时只转发输入数据。
 每个 attachment 的输入 sequence 从 1 递增，Host ack 后才完成 write/resize；拒绝、取消或
 断线不能确认或重放输入。Host 每 attachment 至多 32 个待确认输入，队列上限 64 项/256 KiB；
 原生客户端侧输出缓冲最多 256 项/4 MiB。状态快照按官方 writable 映射既有 controllerId。
@@ -1304,7 +1377,7 @@ HTTP 请求/响应和 WS 消息在端到端加密通道中传输，Relay 只处�
 
 第一版入口是 Desktop / 浏览器连接本机 Harness 时的 Remote Header「预览服务」，输入授权端口后
 打开原生 Browser tab；相对资源路径与使用当前 origin 的 HMR WebSocket 可正常转发。
-硬编码远端 localhost 地址、外部重定向、HTTPS upstream、远程 Web preview gateway、Android/VS Code
+硬编码远端 localhost 地址、外部重定向、HTTPS upstream、远程 Web preview gateway、Android
 预览 UI 不在本版范围。浏览器必须支持 `.localhost` 的 loopback 解析；预览域名是临时访问凭据，
 退出 Remote 或断线关闭监听器。普通公网网页仍由原生侧栏浏览器直接访问。
 
@@ -1342,16 +1415,20 @@ Host 必须调用 `fileViewerHost` 服务，让被选中的 File Viewer provider
 
 Agent ACP 是现有 Remote Plugin 内部的通用业务面（见 #65），不是第二个 Plugin，也不是
 Codex 专用 API。Host 通过 `acp.enabled` 和 `acp.backends` 独立配置 Cursor / Antigravity / Pi
-以及 OpenCode / Claude / Hermes adapter 的启用、command、args 与 cwd；旧 `cursor.enabled` / `cursor.binary` 仅兼容 Cursor。
+以及 OpenCode / Claude / Hermes / Kimi adapter 的启用、command、args 与 cwd；旧 `cursor.enabled` / `cursor.binary` 仅兼容 Cursor。
 `agent.acp.v1`、`agent.acp.transfer.v1` 与 `agent.acp.<backend>.v1` 表示启用且已实现的协议；
 实际就绪状态见 `workspaceTypes.available`，后台初始化不得阻塞 Harness Remote。
 现有 `harness.api.*` / `harness.remote.*` 和 `codex.app.*` 的线协议、路由与能力不受影响。
 
 业务 RPC 固定为 `agent.acp.call|respond|stream.*|transfer.*`，事件固定为
 `agent.acp.frame|stream.closed|catalog.changed`，所有 Client（包括 Web）使用同一独立 ACP 数据面。
-`agent.acp.call` 不是通用代理；编译期 allowlist 仅含 `initialize`、`session/new`、`session/load`、
-`session/prompt`、`session/cancel`、以及 Host 扩展 `dsh/directoryList`、`dsh/workspaceList`、
-`dsh/sessionList`、`dsh/sessionHistory`、`dsh/sessionArchive`。这些 `dsh/` 名称是 ACP call 内的 Host 扩展，
+`agent.acp.call` 不是通用代理；编译期 allowlist 含 `initialize`、`session/new`、`session/load`、
+`session/fork`、`session/set_mode`、`session/prompt`、`session/cancel`，以及 Host 扩展
+`dsh/directoryList`、`dsh/workspaceList`、`dsh/workspaceCreate`、`dsh/workspaceRename`、
+`dsh/workspaceDelete`、`dsh/workspaceReorder`、`dsh/sessionList`、`dsh/sessionHistory`、
+`dsh/sessionModels`、`dsh/selectModel`、`dsh/sessionModes`、`dsh/sessionCommands`、
+`dsh/selectPermission`、`dsh/sessionPin`、`dsh/sessionUnpin`、`dsh/sessionArchive`、
+`dsh/toolCall`。这些 `dsh/` 名称是 ACP call 内的 Host 扩展，
 不得通过 Harness ApiProxy / Typert 业务端点调用。
 
 `dsh/sessionHistory` 是只读访问：已认证且受信任的同账号连接通过 backend、会话目录 authority
@@ -1408,6 +1485,9 @@ Web / Desktop 可在 Client 内存中把 ACP Workspace / Session 投影到原生
 配置或工作区 ID 的迁移逻辑；该限制不表示 ACP 尚未实现或发布。
 `dsh/sessionHistory` 使用有界 ACP transfer 读取含图片或大文本的响应；图片 Prompt 的
 transfer commit 使用与普通 Prompt 相同的长超时，chunk 顺序、大小与连接归属校验不变。
+切换会话时，Client 可用 `agent.acp.transfer.close` 取消本连接仍在处理的历史读取。
+同一历史读取仍有其他请求等待时继续执行；最后一个等待者取消后跳过排队中的读取，
+原生 Antigravity 已开始的读取则关闭其独立历史进程。关闭 transfer 不取消 Prompt。
 History 显式后端及 Session 前缀必须与已绑定的后端一致；Cursor History 不读取 AGY transcript。
 
 Pi 使用独立 `agent.acp.pi.v1`，工作区 ID 为 `pi:cwd:<encoded-path>`、展示 Session ID 为 `pi:<native-id>`。Pi 首版仅接收文字 Prompt，不因上游支持 image 而放宽 Remote 图片策略。Host 从 `pi-acp` 的标准 `session/list` 获取目录 authority，所有目录仍须 `realpath` 确认为真实目录；历史经独立 wrapper 的 `session/load` 通知恢复。活动 Session 的 wrapper 不与历史读取共享，Client 断线不取消正在运行的 Prompt。Pi 工具由本机 Pi 执行，默认无逐工具审批；Host Pi 扩展发出的 confirm 经上游 `session/request_permission` 使用同一单次审批契约，Remote 不自动安装扩展或虚构工具沙箱。Pi 目录/历史读取失败必须保留错误，不投影为成功的空结果。历史工具输出使用原生 `tool/result` 事件，并保留 bash terminal 输出及失败状态；`pi-acp@0.0.34` 未重放的原始 thinking、工具输入、消息 ID 和时间不能由 Remote 伪造，未知时间为 `0`，消息 ID 仅为稳定投影标识。后端前缀、归属和工具 scope 校验与其他 ACP 后端相同，不扩大 Harness/Codex API。
@@ -1442,12 +1522,16 @@ Android Client 可在相同 capability 探测后直接消费该 `codex.app.*` ca
 - `codex.app.transfer.open|chunk|commit|read|close`。
 
 `codex.app.call` envelope 为 `{ "method": string, "params": unknown }`，但它不是通用 JSON-RPC
-代理。Host 编译期 allowlist 仅包含 `account/read`、`model/list`、`project/list`、`project/create`、`thread/list`、
+代理。Host 编译期 allowlist 仅包含 `account/read`、`model/list`、`project/list`、`project/create`、`project/update`、`project/move`、`project/delete`、`thread/list`、
 `thread/read`、`dsh/sessionHistory`、`dsh/directoryList`、`thread/start`、`thread/resume`、`thread/fork`、
 `thread/name/set`、`thread/archive`、`thread/unarchive`、`thread/unsubscribe`、`turn/start`、
 `turn/steer` 与 `turn/interrupt`，且每个 params 都必须通过严格 schema。`thread/delete`、
 `thread/shellCommand`、`thread/inject_items`、`thread/rollback`、background terminal、
 `command/*`、`process/*`、`config/*`、登录写接口和未显式列出的实验 API 一律返回 `METHOD_NOT_ALLOWED`。
+
+Host 通过 `codex.project.manage.v1` 声明项目管理能力。重命名仅接受 projectId 和 name，排序接受 projectId 和 beforeProjectId（null 表示末尾），移除仅接受 projectId。源项目和排序目标均须在 Host 可见项目列表内。
+
+ACP 的 `dsh/sessionRename` 接收 backend、原生 sessionId 和 title（1–256 字符），返回 sessionId 和 title。Host 按后端持久化 Remote 显示名称，`dsh/sessionList` 在后续连接中返回保存的标题。
 
 CodeX App Server 的 `project/list` 是虚拟 Workspace 的首选来源。只要它返回至少一个带绝对根目录的
 有效项目，Client Plugin 与 Android Client 就只投影这些项目，`thread/list` 里不能归属到任一 project id
@@ -1518,6 +1602,19 @@ active turn owner，并以 Host 生成的 opaque `requestHandle` 暴露。`codex
 审批自动 decline。`acceptForSession`、execpolicy amendment 和额外 permission grant 不得进入
 Remote frame。
 
+Host 在最后一个 Codex stream 关闭或所属 Peer 断开后，自动对空闲 Thread 发送
+`thread/unsubscribe`。连接断开只撤销 mutation lease，不代表上游 Turn 已结束；运行状态独立
+保留，直到收到上游 `turn/completed` 或 terminal Thread status。未决审批同样阻止释放。
+释放前通过 Host 内部的 `thread/goal/get` 确认 Goal，并跟踪 `thread/goal/updated|cleared`；
+`active` Goal 跨 Turn 空闲期仍保留，完成、暂停、阻塞或预算/额度停止后还需等待当前 Turn 收尾。
+查询失败或未知状态保守保留，后续释放请求可重新确认；明确不支持或禁用 Goal 的版本沿用普通释放。
+此读取不增加 Remote 方法白名单，也不重放 Goal 或 Turn mutation。
+Peer 断开还清理该连接曾经读取/加载/创建但尚未打开 stream 的 Thread；其他连接仍有订阅时不释放。
+App Server 子进程使用 `-c thread_unload_delay_secs=0`，仅缩短该进程的原生空闲卸载延迟，不写用户配置。
+`unsubscribed` 是退订确认，不是关闭确认：除 `notLoaded` 外，Host 等待 `thread/closed`，
+同 Thread 的并发 stream open / RPC 在关闭确认后继续。五秒内未确认或退订失败时，后续操作
+失败关闭，直到原生关闭通知或 App Server 重启；不重放 mutation、不删除锁文件、不终止其他 Thread。
+
 `codex.appserver.transfer.v1` 使用独立的 512 KiB chunk、288 MiB 总上限、canonical base64，
 承载大 History 响应和图片 Prompt request；它保持严格有序/恰好一次、每连接输入/输出各两个
 transfer 和 2 分钟 idle 清理。重组后的内容必须再次
@@ -1580,7 +1677,7 @@ ACP 同时要求调用连接的 peer 仍有效、backend 可用、session owner 
 | `workspace.upload.commit` | `{sessionId, uploadId}` | `{name, path, bytes}` |
 | `workspace.upload.abort` | `{sessionId, uploadId}` | `{aborted:true}` |
 
-- `open`：`totalBytes` 是非负整数：Host 验证当前连接为 LAN 或直接 P2P 时最大 1 GiB（1,073,741,824 bytes）；TURN、Relay、未知路径最大 20 MiB。Host 在 open、chunk 和 commit 重新检查实际路径；大文件传输回退至中继时拒绝并清理未提交数据。旧 Host 可保留 20 MiB 限额，Client 不得自动重传。`name` 是单个文件名，UTF-8 编码最多
+- `open`：`totalBytes` 是非负整数：Host 验证当前连接为 LAN 或直接 P2P 时最大 1 GiB（1,073,741,824 bytes）；TURN、Relay 普通用户最大 20 MiB，有效会员最大 100 MiB；未知路径最大 20 MiB。Gateway 可在发给 Host 的 `connect.incoming` 中给出 `memberUploadExpiresAt`（Unix 毫秒）。Host 在该时间之前可向当前客户端声明 `workspace.upload.relay.100m.v1`，缺少该字段或已到期时按普通额度处理。Host 在 open、chunk 和 commit 重新检查实际路径；回退至中继或会员到期后超过当前额度时拒绝并清理未提交数据。旧 Host 可保留 20 MiB 限额，Client 不得自动重传。`name` 是单个文件名，UTF-8 编码最多
   220 bytes；禁止 `/`、`\`、ASCII 控制字符、DEL、`<>:"|?*`、`.`、`..`、尾部点/空格、
   Windows 保留名，以及 Host 临时文件前缀 `.dsh-upload-`。不能传 `cwd`、目标目录或目标路径。
   未协商二进制扩展时，Host 返回 `chunkBytes: 65536`，表示后续每块**解码后**最多 64 KiB。
@@ -1680,7 +1777,15 @@ commit 任意一次发送后失败，都不能回退重放。abort 是清理请�
 #### 生命周期、重试与落盘边界
 
 每连接最多 2 个活动上传。Host 在工作区根目录排他创建随机 `.dsh-upload-*.part`
-临时文件，权限为 `0600`；根目录必须经过 realpath 与目录身份验证。每次分块写入都重新
+临时文件，权限为 `0600`。根目录必须经过 realpath 与目录身份验证。
+Host 进程最多允许 4 个活动上传，活动上传声明大小之和最多为 4 GiB。
+同一会话的活动上传声明大小之和最多为 2 GiB。
+提交、取消或失败后，Host 释放对应的在途字节预算。
+Host 不限制已完成上传的累计字节数或会话数量。
+Host 在 `open` 时原子分配预算，并检查目标磁盘至少保留 32 MiB。
+磁盘检查预留同一磁盘上所有活动上传尚未写入的字节。
+Host 在每次写入前重查可用空间。磁盘之外的进程仍可同时占用空间。
+每次分块写入都重新
 验证根目录未被替换（realpath 与设备号/inode），会话 authority 则按有界频率重验
 （至多 5 s 或累计 4 MiB 后再次解析，仍受每次 15 s 解析上限约束），并在 `open` 与
 发布前的 `commit` 强制执行。目录改变或失去 authority 时拒绝继续；authority 在上传
@@ -1690,6 +1795,7 @@ Host 本地进程仍保有原有文件系统权限，本协议不隔离恶意本
 未提交上传在空闲达到 2 min 后进入清理范围；Host 定时或处理下一次调用时回收。
 取消、失败和连接断开也清理未提交临时文件；不得跟随被替换的根目录或删除被替换的
 临时条目。进程崩溃后的残留不支持恢复上传。每次目录 authority 解析最多等待 15 s。
+Host 当前不扫描或清理进程崩溃后留下的旧上传临时文件。
 
 原子发布成功是提交点。提交点后的 abort、断线或 Client 取消不能撤销文件。
 Host 为每连接最多缓存 64 个提交结果，保留至提交后 2 min 或被淘汰；缓存存在时，
@@ -1720,7 +1826,7 @@ Web 在选择、拖拽或粘贴文件后开始上传，每个输入栏最多保�
 | `FEATURE_NOT_SUPPORTED` | Host 没有安装该上传处理器 |
 | `UPLOAD_INVALID_NAME` | 文件名不满足上述限制 |
 | `UPLOAD_ID_IN_USE` | 当前连接中该 UUID 已用于活动上传或仍有提交缓存 |
-| `UPLOAD_LIMIT` | 当前连接活动上传已达上限 |
+| `UPLOAD_LIMIT` | 连接、Host、会话或磁盘额度不足 |
 | `UPLOAD_WORKSPACE_UNAVAILABLE` | 会话无法解析为可信绝对工作区 |
 | `UPLOAD_WORKSPACE_CHANGED` | 会话目录或根目录/临时文件身份改变 |
 | `UPLOAD_NOT_FOUND` | 活动句柄不存在、已过期或 session 不匹配；无缓存的 commit 也返回此码 |
@@ -1908,9 +2014,13 @@ pong 回显 nonce。Heartbeat 不能携带业务数据。
 | File Viewer range / RPC | 512 KiB |
 | File Viewer directory entries / RPC | 1,000 |
 | RPC text input | 64 KiB |
-| Workspace upload file | LAN / direct P2P：1 GiB；TURN / Relay / 未知：20 MiB；允许零字节 |
+| Workspace upload file | LAN / direct P2P：1 GiB；TURN / Relay：普通 20 MiB、会员 100 MiB；未知：20 MiB；允许零字节 |
 | Workspace upload chunk（解码后） | 64 KiB；以 open 返回的 chunkBytes 为准 |
 | Workspace active uploads / connection | 2；2 min idle 后回收 |
+| Workspace active uploads / Host | 4 |
+| Workspace active upload bytes / Host | 4 GiB |
+| Workspace active upload bytes / session | 2 GiB |
+| Workspace upload disk free space | 32 MiB；另预留活动上传尚未写入的字节 |
 | Workspace upload authority lookup | 每次最多 15 s |
 | Workspace upload commit cache / connection | 最多 64 项；提交后最多 2 min |
 | Web composer files | 5；仅 Web 交互限制 |
@@ -2056,14 +2166,14 @@ allowlist，也不提供文件写入能力。
 ### ACP shared workspace tools and live AGY models
 
 `agent.acp.workspace-files.v1` enables readonly workspace files. `agent.acp.terminal.v1`
-is advertised only while the Host Remote terminal setting is enabled. These shared workspace tools cover the implemented ACP backends, including Cursor, Antigravity, Pi, OpenCode, Claude and Hermes; session scope is supplied by the backend, never a client cwd.
+is advertised only while the Host Remote terminal setting is enabled. These shared workspace tools cover the implemented ACP backends, including Cursor, Antigravity, Pi, OpenCode, Claude, Hermes and Kimi; session scope is supplied by the backend, never a client cwd.
 `agent.acp.antigravity.models.v1` enables the live installed AGY model catalog and
 confirmed per-conversation model/effort selection. Remote versions below `0.5.0`
 continue to ignore `workspaceTypes`; newer clients require these optional capabilities.
 
 - `agent.acp.call` method `dsh/toolCall` takes `{sessionId,backend,endpoint,args}`.
   `sessionId` is the native ID; every scope in `args` must equal its UI ID
-  (the matching backend prefix, such as `cursor:<nativeId>`, `acp:<nativeId>`, `claude:<nativeId>` or `hermes:<nativeId>`). The fixed unary endpoints are
+  (the matching backend prefix, such as `cursor:<nativeId>`, `acp:<nativeId>`, `claude:<nativeId>`, `hermes:<nativeId>` or `kimi:<nativeId>`). The fixed unary endpoints are
   `workspaceFiles/list|stat|read|readBytes|readAll` and
   `terminal/environment|shells|list|create|write|resize|rename|close`.
 - `agent.acp.stream.open` accepts an optional `tool:{backend,endpoint,args}` with
@@ -2099,14 +2209,15 @@ continue to ignore `workspaceTypes`; newer clients require these optional capabi
   earlier replies after a model change. AGY transcripts without model metadata
   must not be assigned a fabricated historical model.
 
-ACP model selection also accepts `backend:"cursor"|"claude"|"pi"|"opencode"|"hermes"` through the same
-`dsh/sessionModels` / `dsh/selectModel` envelope. Pi uses its wrapper's reported
-model/thinking options. Cursor, Claude and OpenCode use the session's `configOptions` (including
+ACP model selection also accepts `backend:"cursor"|"claude"|"pi"|"opencode"|"hermes"|"kimi"` through the same
+`dsh/sessionModels` / `dsh/selectModel` envelope, alongside `dsh/sessionModes` / `dsh/setMode` (using upstream
+`session/set_mode` or `mode` `configOptions`). Pi uses its wrapper's reported
+model/thinking options. Cursor, Claude, OpenCode, Hermes and Kimi use the session's `configOptions` (including
 grouped model choices), or legacy `models.availableModels`; no static catalog
 is advertised. The Host loads saved sessions only with catalog-validated cwd,
 deduplicates live loads, and excludes history replay from live streams.
-Cursor, Claude and OpenCode changes use fixed Host-local `session/set_config_option` keys `model`
-and `effort`, or legacy `session/set_model` when only legacy models are reported.
+Cursor, Claude, OpenCode, Hermes and Kimi changes use upstream `session/set_config_option` keys `model`
+and `effort` / `thinking` (`thought_level` category), or legacy `session/set_model` when only legacy models are reported.
 These upstream methods are not exposed as generic Remote RPC. Selection is
 per session, rejected during prompts/another change, and acknowledged only
 after upstream success; modern config responses/updates must confirm the value.
@@ -2147,10 +2258,9 @@ The full Server and Remote plugin implement phone confirmation followed by one l
 
 ### Remote official attachment uploads
 
-The Remote browser client installs the official `__DSH_FILE_UPLOAD__.fetch` hook
-and also replaces the live `fileUpload.post` carrier when the shell has already
-constructed it. This covers the shared Harness Web/Desktop/IDE upload service.
-In local mode the request retains its original destination. In Remote mode,
+The Remote browser client replaces the live `fileUpload.post` carrier when the
+Host reports Remote mode. Returning to local mode restores the shell's original
+carrier, including its Worker or shell-specific upload transport. In Remote mode,
 `api/session/uploadFileBinary` attachments enter the Client-local control operation `plugin.route.call`
 with body `{ endpoint: "image", payload: { sessionId, mediaType, name?, data } }`
 for images, or `{ endpoint: "file", payload: { sessionId, name?, data } }` for
@@ -2176,10 +2286,7 @@ using its authenticated local Connection carrier. Official Session staging and
 attachment receipts are preserved; no client-local attachment reference is
 substituted. Disconnection, unsupported Host versions and non-Harness backends
 fail closed. Upload mutations are never automatically retried. Older Hosts
-reject the new endpoint and must be upgraded on both ends. The standalone
-VS Code extension accepts one file or image per message: images use inline
-image content, while other files are staged through `fileUploads/upload` and
-submitted by receipt. Both use the existing chunked Remote transport.
+reject the new endpoint and must be upgraded on both ends.
 
 ### Client-local `@file` mentions in Remote prompts
 
@@ -2196,3 +2303,106 @@ or oversized client-local files fail the prompt. Paths absent on the client rema
 text mentions for remote Host resolution.
 At most four files and 192 MiB total are accepted per prompt. Non-absolute and non-native `@` references keep their existing behavior. The remote Host's
 attachment service still controls file acceptance and storage.
+
+### Optional independent connection racing
+
+A Gateway may include a positive `webrtcFallbackTimeoutMs` (at most 2,147,483,647 ms) in `connect.accepted` to override the hello timeout for that connection, and `parallelConnections: true` when it supports independent Client control sockets with the same identity and the selected Host supports multiple logical connections. Absence means Clients must use sequential attempts. This is a Server-to-Client extension; Host frames, SDP and ICE payloads remain unchanged. Each attempt owns its own `connectionId`, authorization and ICE budget. Never send two offers on one logical connection or bypass membership/peer authorization.
+
+Web automatic mode and Desktop Client prepare a direct-only connection (STUN, no TURN) and, after the Gateway confirms concurrency support, a TURN-only connection on a second control socket. The direct priority window is 3 seconds from the start of direct RTC negotiation, not from opening the control socket. A ready direct path wins immediately. A ready TURN waits until that window expires or direct fails. If TURN is not ready when the window expires, direct remains eligible. Each RTC attempt follows the Server WebRTC fallback timeout (the per-connection snapshot overrides the hello default). The selection watchdog initially allows 25 seconds including control authorization and ICE configuration retrieval; each attempt may extend it once, at actual RTC startup, to preserve that configured RTC budget. Repeated startup notifications cannot extend it. At the watchdog deadline use a ready TURN or close the provisional connections and try Relay. A candidate control timeout or transient socket failure only fails that candidate; authorization/protocol failures remain terminal. Relay attachment and the winner's Noise handshake retain their own deadlines.
+
+Only the selected connection starts Noise and subsequent business RPCs. Close losers before handing off business traffic; cancellation, late readiness and closed standby paths must never select a retired connection. Authentication/protocol failures stop startup rather than silently retrying as ICE failures. Losing a selected established path uses existing reconnect behavior, not replay of business mutations. An old Gateway remains on direct → TURN → Relay; deployed Hosts supporting concurrent connection IDs need no new protocol.
+
+### Optional in-band live transport upgrade (`remote.transport.upgrade.v1`)
+
+When the Host advertises `remote.transport.upgrade.v1` in `harness.transport.describe`, a Client that completed its authenticated Noise IK session immediately over Relay may negotiate higher-tier WebRTC DataChannels (`TURN -> P2P -> LAN`) in-band without rotating Noise keys, resetting stream subscriptions, or altering the Relay Server:
+
+- **Direct-first establishment**: Mobile automatic connections negotiate WebRTC before Noise authentication and initial history/catalog reads. LAN-capable routes must not skip direct negotiation through `relayFirst`. Relay carries business data only after direct negotiation fails (or when explicitly selected). After Relay fallback, a capable Host may be upgraded in-band without repeating initial reads. Initial unsequenced WebRTC connections do not enter the sequenced upgrade path.
+- **RPCs & events**: `remote.transport.upgrade.offer` (`{ attemptId, sdp } -> { attemptId, sdp }`), `remote.transport.upgrade.ice` (`{ attemptId, candidate } -> { ok: true }`, with responder trickle ICE emitted as `remote.transport.upgrade.ice` event), `remote.transport.upgrade.activate` (`{ attemptId, transport? } -> { activated, mode, previousLegEndCounter? }`), `remote.transport.upgrade.drain` (`{ attemptId, previousLegEndCounter } -> { ok: true }`), and `remote.transport.upgrade.abort` (`{ attemptId? } -> { ok: true }`).
+- **Authoritative Host path verification**: Tier promotion (`Relay < TURN < P2P < LAN`) strictly trusts the Host's own verified ICE candidate-pair telemetry (`connectionDetails().mode`); client hints never elevate a lower-tier path into `LAN` or `P2P`.
+- **Sequenced framing, watermark draining & bounded reorder**: Upgraded DataChannel frames prepend a 12-byte big-endian sequence header (`'DSHU' || uint64 noiseCounter`) before RTCH chunking. Both endpoints buffer out-of-order frames in `SequencedCiphertextReorderBuffer` (bounded by 256 frames, 4 MiB total bytes, and a 5 s gap timeout) and drain superseded WebRTC legs until `receivingCounter >= previousLegEndCounter` (bounded by a 3 s fallback deadline). Upgrade failure before activation keeps the current carrier intact; DataChannel loss after activation closes the tunnel so normal reconnect recovery runs.
+
+### DSH Web browser handoff
+
+A Host with a mounted DSH Web app and compatible browser authentication advertises
+`dsh.web.v1` in `harness.transport.describe`. On the authenticated Noise connection,
+`dsh.web.open({})` returns `{ url, browserGrant, expiresAt }`. The Host identifies the
+Client from the authenticated peer. The HTTPS URL is the tunnel origin root and
+`expiresAt` is the grant redemption deadline in Unix milliseconds.
+
+Android and iOS submit `browserGrant` as a URL-encoded form field in a top-level
+`POST /__remote/session` in their WebView. The Worker consumes the grant once,
+sets its host-only session cookie, and redirects with 303 to `/`.
+`dsh.web.close({})` closes the active lease for that Noise connection.
+The Host checks authorization at least every 15 seconds while connected and
+before reconnecting the allocated tunnel. The official DSH application cookie
+stays in Host memory and authenticates the local upstream.
+
+### DSH Web LAN handoff
+
+The authenticated `harness.transport.describe` response may include `sameLinkIpv6Endpoints`, a list of up to eight Host IPv6 endpoints formatted as the ICE address followed by a colon and its port. For each endpoint, the Host checks all confirmed nominated peers for a gateway-free kernel route and a matching IPv6 neighbor. A Client may display LAN if its selected direct ICE endpoint matches this list. The hint does not change wire transport selection or authorize a LAN handoff.
+
+A Host advertising `sameLinkIpv6PairProbe: true` also accepts an optional `sameLinkIpv6Pair` object with `hostAddress`, `hostPort`, `peerAddress`, and `peerPort` taken from the Client's current direct ICE pair. When the native Host statistics hide the selected peer-reflexive address, the Host checks its selected local address and both ports, then checks the Client's reported IPv6 address against the local kernel route and neighbor table. A successful probe returns the matching Host endpoint in `sameLinkIpv6Endpoints` for display only.
+
+A Linux Host advertising `dsh.web.lan.ipv6.v1` accepts `dsh.web.lan.direct.open({sameLinkIpv6Pair})` from IPv6-capable Clients. The Host revalidates the selected direct ICE pair, gateway-free route and neighbor before binding its selected IPv6 address. The grant URL uses a bracketed IPv6 literal. Bootstrap, HTTP and WebSocket requests must originate from the verified peer IPv6 address. The lease closes when the parent connection closes or when the selected pair or on-link validation changes.
+
+With `dsh.web.lan.direct.v1`, `harness.transport.describe` also reports the optional boolean `dshWebLanReady`, reflecting the Host-side mode of this authenticated connection at discovery. If a browser sees LAN but the Host reports false, it selects hostc. The capability itself remains stable across in-band transport upgrades. A Host advertising `dsh.web.lan.direct.v1` accepts `dsh.web.lan.direct.open({})` over the authenticated LAN Noise connection. The response contains a UUID `sessionId`, a canonical HTTP root `url` on the selected Host RFC1918 IPv4 or same-machine 127.0.0.1, with an ephemeral port, a 32-byte base64url `browserGrant` and Unix-millisecond `expiresAt`. The grant expires after 30 seconds and can be redeemed once.
+
+The browser opens `/__remote/browser` and signals its opener with `dsh.web.ready`. The opener checks the window and exact origin before posting `{type: "dsh.web.grant", browserGrant}`. The landing page submits the grant to same-origin `POST /__remote/session`. WebViews can use the same form or present the grant as `X-DSH-Web-Grant` to `GET /__remote/session-bootstrap`. Redemption sets an HttpOnly session cookie. The Host checks the cookie before forwarding HTTP or upgrading WebSocket. Anonymous requests receive 401, including the two bootstrap HTML pages, which contain no application data. The upstream DSH credential stays on the Host.
+
+Opening another session on this connection replaces the first. `dsh.web.lan.direct.close({sessionId})`, disconnect, expiry, or loss of LAN closes the listener and streams. Session lifetime is capped at 30 minutes after the grant deadline. HTTP and WS on the LAN are plaintext. Non-LAN connections and Hosts lacking the capability use the existing hostc flow.
+
+### Attention Inbox 与零明文盲信号（`attention.signal.v1` / `attention.inbox.v1`）
+
+当 Host 与 Server 在 `hello` / `hello.ack` 协商 `attention.signal.v1` 时，Host 可通过 Control WebSocket 发送零明文盲汇总帧 `host.attention.signal`；未协商该能力时不得发送，旧 Server 与旧 Client 保持原行为不变。
+
+#### Control 帧：`host.attention.signal`
+
+```json
+{
+  "v": 1,
+  "id": "01K...",
+  "type": "host.attention.signal",
+  "timestamp": 1786000000000,
+  "payload": {
+    "digest": {
+      "revision": 7,
+      "pendingApprovals": 1,
+      "pendingQuestions": 0,
+      "runningSessions": 2,
+      "completedUnread": 1,
+      "urgentKind": "approval_needed",
+      "urgency": "critical",
+      "attentionToken": "0123456789abcdef0123456789abcdef",
+      "updatedAt": 1786000000000
+    }
+  }
+}
+```
+
+- `payload` 只允许唯一字段 `digest`，禁止包含 `connectionId`、`sessionId` 或任何自由文本。
+- **零明文规则（`AttentionDigest`）**：`digest` 必须严格校验（`.strict()`），仅允许下列字段，任何额外字段（如 `title`、`prompt`、`sessionId`、`path`、`command`、`summary`）必须 fail-closed 拒绝：
+  - `revision`：非负安全整数，在单次 Host 进程生命周期内单调递增。
+  - `pendingApprovals`、`pendingQuestions`、`runningSessions`、`completedUnread`：整数 `0..99`（上限 `MAX_ATTENTION_COUNT = 99`）。
+  - `urgentKind`：`'approval_needed' | 'question_needed' | 'turn_completed' | 'turn_failed' | 'clear' | null`。
+  - `urgency`：`'critical' | 'normal' | 'silent'`。
+  - `attentionToken`（可选）：必须匹配 `/^[a-f0-9]{32}$/`（128-bit 随机小写十六进制不透明令牌，严禁塞入 `sessionId` 或可读文本）。
+  - `updatedAt`：非负安全整数（Unix epoch ms）。
+- `AttentionDigest` 是唯一允许出现在 Control WS、`GET /api/v1/devices`、`GET /api/v1/devices/{id}`、`GET /api/v1/devices/{id}/presence`（可选字段 `attentionDigest`，缺省时完全兼容旧实现）、Server 可选盲 Webhook 与 APNs/FCM 唤醒负载（`push.wake.v1`，见 [server.md](server.md)）中的注意力元数据。
+
+#### Noise 加密隧道 RPC（`attention.inbox.v1`）
+
+当 Host 在 `harness.transport.describe` 中宣告 `attention.inbox.v1` 时，仅允许在已认证 Noise 加密隧道内调用下列方法（严禁暴露在 Control WS 或 Server REST）：
+
+- `attention.list`（入参 `{}`）：返回 `{ revision, digest, items }`。`items` 最多 `64` 条（`MAX_ATTENTION_ITEMS`）；每条 `AttentionItem` 包含稳定去重键 `id`（≤256）、`backend`（`'harness' | 'codex' | 'acp' | 'ds-bot'`）、可选 `acpAdapter`（≤64）、`mode`（`'agent' | 'bot'`）、可选 `workspaceId`（≤256）与 `workspaceLabel`（≤160）、`sessionId`（≤256）、`sessionTitle`（≤160，`MAX_ATTENTION_TITLE_CHARS`）、`status`（`'waiting_approval' | 'waiting_question' | 'running' | 'failed_unread' | 'completed_unread'`）、可选 `summary`（≤120，`MAX_ATTENTION_SUMMARY_CHARS`）、可选 `detachedExpiresAt`（审批断线宽限截止 epoch ms）与 `updatedAt`。
+- `attention.follow`（入参 `{ enabled?: boolean }`，默认 `true`；`enabled: false`、`attention.unfollow` `{}` 或连接断开停止推送）：返回初始 `{ revision, digest, items }`（`AttentionListResult`），并在当前认证连接上通过 `attention.follow.event` 事件持续推送 `AttentionFollowEvent`（`{ type: 'snapshot', revision, digest, items }` | `{ type: 'upsert', revision, digest, item }` | `{ type: 'remove', revision, digest, itemId }`）。
+- `attention.resolveToken`（入参 `{ token }`，必须匹配 `/^[a-f0-9]{32}$/`）：在加密隧道内将盲令牌解析为 `AttentionTarget`（`{ kind: 'session', backend, acpAdapter?, mode, workspaceId?, sessionId, itemId? }`；令牌过期、已处理或不存在时安全降级返回 `{ kind: 'inbox' }`）。
+- `attention.ackUnread`（入参 `{ itemIds: string[] }`，最多 64 项）：标记对应未读完成/失败条目已读，返回 `{ ok: true, revision }`。
+- **确定性排序规则**：条目按状态优先级 `waiting_question (0) > waiting_approval (1) > running (2) > failed_unread (3) > completed_unread (4)` 排序，同优先级按 `updatedAt` 降序，再按 `id` 字典序升序。审批与问答动作仍必须通过既有加密隧道 RPC 执行，禁止在盲信号或推送通知层直接提交审批决策。
+
+### Read-only workspace Git review (`workspace.git.read.v1`)
+
+A Host that exposes read-only Git change inspection advertises `workspace.git.read.v1` in `harness.transport.describe`. Both RPCs run only over the authenticated Noise channel, resolve the session workspace root strictly from Host-side session authority (Harness, CodeX, or ACP; never a Client-supplied path), verify bidirectional gitdir ownership for linked worktrees/submodules (rejecting forged `.git` gitfiles, `--separate-git-dir` layouts without a host backlink, and external `.git` symlinks as `WORKSPACE_GIT_UNSAFE_REPO`), neutralize repository `filter.<name>.*`, disable partial-clone lazy fetch / network protocols (`GIT_NO_LAZY_FETCH=1`, `protocol.allow=never`, rejecting promisor/partial-clone configs), and never invoke write Git subcommands, external diff/textconv hooks, `core.fsmonitor`, or optional index locks (`--no-optional-locks`).
+
+- **`workspace.git.status`**: `{ sessionId, scope?: 'all' | 'staged' | 'unstaged' }` (default `'all'`). Returns `{ isGitRepo, branch?, headShortSha?, hasHead, scope, files, totalFiles, truncated, totalAdditions, totalDeletions }`. Non-Git workspaces and bare repositories return `isGitRepo: false` with an empty list. Returned paths are POSIX workspace-relative paths strictly inside the canonical workspace root (parent-repo prefixes are stripped, out-of-workspace rename origins are omitted, `.gitignore` rules are respected, and untracked symlinks are skipped). Responses are capped at 200 files (`WORKSPACE_GIT_MAX_FILES`) and 512 KiB of raw status output (`WORKSPACE_GIT_MAX_STATUS_STDOUT_BYTES`), setting `truncated: true` when bounded.
+- **`workspace.git.diff`**: `{ sessionId, path?, scope?: 'all' | 'staged' | 'unstaged', contextLines?: 0..20 }` (default `scope: 'all'`, `contextLines: 3`). Validates `path` lexically (POSIX relative path without `..`, drive/ADS colons, backslashes, control chars, or leading `-`) and physically (non-symlink ancestor chain and non-symlink target inside the canonical root). Untracked non-ignored regular files are bounded-read directly without following symlinks and returned as standard Unified Diff text (or `isBinary: true`); ignored files return an empty diff. Responses are capped at 256 KiB (`WORKSPACE_GIT_MAX_DIFF_BYTES`) and 2,500 lines (`WORKSPACE_GIT_MAX_DIFF_LINES`) with `truncated: true` and `truncatedReason: 'max-bytes' | 'max-lines'`.
+- **Execution & error boundaries**: Per-connection concurrency is bounded to 4 (`RATE_LIMITED`, `retryable: true`). Each RPC invocation shares a single 10 s call-level deadline (`RPC_TIMEOUT`, `retryable: true`) and active child processes are killed on peer disconnect (`WORKSPACE_GIT_CLOSED`). Errors use stable sanitized codes (`WORKSPACE_UNAVAILABLE`, `WORKSPACE_PATH_DENIED`, `WORKSPACE_GIT_UNAVAILABLE`, `WORKSPACE_GIT_UNSAFE_REPO`, `WORKSPACE_GIT_FAILED`, `WORKSPACE_GIT_CLOSED`, `RPC_TIMEOUT`, `RATE_LIMITED`) and never echo host paths or raw Git stderr.

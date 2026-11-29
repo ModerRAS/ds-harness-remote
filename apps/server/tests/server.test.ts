@@ -10,7 +10,8 @@ import { request as httpRequest } from 'node:http'
 import { WebSocket } from 'ws'
 import { MAX_CONTROL_FRAME_BYTES, createControlFrame, decodeRelay2Frame, encodeRelay2Attach, encodeRelay2Data } from '@dsh-remote/protocol'
 import { NoiseIkSession, createNoisePrologue, generateKeyPair, toBase64Url, fromBase64Url } from '../../../packages/crypto/src/index.js'
-import { RelayTransport } from '../../../packages/webrtc/src/index.js'
+import { AdaptiveTransport, RelayTransport, stunOnlyIceServers } from '../../../packages/webrtc/src/index.js'
+import { RemoteServerApi } from '../../../packages/app-core/src/services/api'
 import { ClientSecureTransport } from '../../../packages/plugin/src/client-secure-transport.js'
 import { ClientServerApi } from '../../../packages/plugin/src/server-api.js'
 import { IdentityStore } from '../../../packages/plugin/src/identity-store.js'
@@ -59,14 +60,14 @@ async function start(pass = password, trustedProxyIps: readonly string[] = [], c
   base = `http://127.0.0.1:${(app.server.address() as { port: number }).port}`
 }
 /** Send a raw HTTP/1.1 request so duplicate header lines stay separate (fetch merges them). */
-async function rawStatus(headerLines: string[]): Promise<number> {
+async function rawStatus(headerLines: string[], path = '/api/v1/auth/me'): Promise<number> {
   const port = (app.server.address() as { port: number }).port
   const crlf = String.fromCharCode(13, 10)
   const lines = [
-    'GET /api/v1/auth/me HTTP/1.1',
+    `GET ${path} HTTP/1.1`,
     `Host: 127.0.0.1:${port}`,
     ...headerLines,
-    'Connection: close',
+    `Connection: ${path === '/ws/v1/connect' ? 'Upgrade' : 'close'}`,
     '',
     '',
   ]
@@ -119,7 +120,7 @@ async function connection(options: { hostCapabilities?: string[]; clientCapabili
   const host = await socket(h, options.hostCapabilities === undefined ? {} : { capabilities: options.hostCapabilities })
   const client = await socket(c, options.clientCapabilities === undefined ? {} : { capabilities: options.clientCapabilities })
   const ack = await host.next('hello.ack')
-  expect(ack).toMatchObject({ webrtcEnabled: true })
+  expect(ack).toMatchObject({ webrtcEnabled: (options.hostCapabilities ?? fullCapabilities).some(capability => capability === 'transport.lan' || capability === 'transport.p2p') })
   expect(ack.capabilities).toEqual(expect.arrayContaining(['transport.relay']))
   await client.next('hello.ack')
   client.send('connect.request', { hostDeviceId: h.deviceId, preferredTransports: options.preferredTransports ?? ['relay'] })
@@ -189,6 +190,21 @@ const cleanupScenario2 = async () => {
 afterEach(cleanupScenario2)
 
 describe('account and device authorization', () => {
+  it('authorizes mobile and account Host renames and rejects other device roles', async () => {
+    const host = await device('host')
+    const client = await device('client')
+    const path = `/account/devices/${host.deviceId}`
+    const rename = (token?: string) => request(path, 'PATCH', { name: '  书房电脑  ' }, token)
+    expect((await rename()).status).toBe(401)
+    expect((await rename(host.accessToken)).status).toBe(403)
+    expect((await request(`/account/devices/${client.deviceId}`, 'PATCH', { name: 'phone' }, client.accessToken)).status).toBe(403)
+    expect((await request(path, 'PATCH', { name: '中'.repeat(43) }, client.accessToken)).status).toBe(400)
+    expect((await request('/devices', 'GET', undefined, client.accessToken)).data.items[0].name).toBe(host.name)
+    const mobile = new RemoteServerApi(base, client.accessToken)
+    expect(await mobile.renameAccountDevice(host.deviceId, '  书房电脑  ')).toEqual({ name: '书房电脑' })
+    expect((await request('/devices', 'GET', undefined, client.accessToken)).data.items[0].name).toBe('书房电脑')
+    expect((await rename(accountToken)).status).toBe(200)
+  })
   it('rejects duplicate REST fields before authentication or state changes', async () => {
     const d = await device()
     const registration = JSON.stringify({ v: 1, device: {
@@ -221,6 +237,69 @@ describe('account and device authorization', () => {
     const result = await request('/devices/register', 'POST', { v: 1, device: descriptor }, accountToken)
     expect(result.status).toBe(400)
     expect(result.data.error.code).toBe('INVALID_MESSAGE')
+  })
+  it('revokes a device through the account session and blocks re-registration', async () => {
+    const keys = generateKeyPair()
+    const descriptor = { deviceId: randomUUID(), identityKey: keys.publicKey, name: 'revocable-device', role: 'client' as const, platform: 'linux', clientVersion: '0.6.4' }
+    const first = await request('/devices/register', 'POST', { v: 1, device: descriptor }, accountToken)
+    expect(first.status).toBe(200)
+
+    // 设备自身的 bearer token 不能调用账号级删除
+    const byDevice = await request(`/account/devices/${descriptor.deviceId}`, 'DELETE', undefined, first.data.accessToken)
+    expect(byDevice.status).toBe(401)
+    expect(byDevice.data.error.code).toBe('ACCOUNT_AUTH_REQUIRED')
+
+    const revoked = await request(`/account/devices/${descriptor.deviceId}`, 'DELETE', undefined, accountToken)
+    expect(revoked.status).toBe(200)
+    expect(revoked.data.status).toBe('revoked')
+
+    const devices = await request('/account/devices', 'GET', undefined, accountToken)
+    expect(devices.data.items.map((item: { deviceId: string }) => item.deviceId)).not.toContain(descriptor.deviceId)
+
+    const stale = await request('/me', 'GET', undefined, first.data.accessToken)
+    expect(stale.status).toBe(401)
+    expect(stale.data.error.code).toBe('AUTH_INVALID')
+    const refreshed = await request('/auth/refresh', 'POST', { deviceId: descriptor.deviceId, refreshToken: first.data.refreshToken })
+    expect(refreshed.status).toBe(403)
+    expect(refreshed.data.error.code).toBe('DEVICE_REVOKED')
+
+    // 吊销墓碑保留：原身份、换新密钥或换角色都不能重新登记（protocol §7 的 deviceId -> identityKey 固定约束）
+    const same = await request('/devices/register', 'POST', { v: 1, device: descriptor }, accountToken)
+    expect(same.status).toBe(403)
+    expect(same.data.error.code).toBe('DEVICE_REVOKED')
+    const replacedKeys = generateKeyPair()
+    const replaced = await request('/devices/register', 'POST', {
+      v: 1,
+      device: { ...descriptor, identityKey: replacedKeys.publicKey, role: 'host' },
+    }, accountToken)
+    expect(replaced.status).toBe(403)
+    expect(replaced.data.error.code).toBe('DEVICE_REVOKED')
+
+    // 重复撤销被墓碑拦截，不会被清除
+    const twice = await request(`/account/devices/${descriptor.deviceId}`, 'DELETE', undefined, accountToken)
+    expect(twice.status).toBe(403)
+    expect(twice.data.error.code).toBe('DEVICE_REVOKED')
+  })
+  it('closes an online device socket and rejects its refresh token after revocation', async () => {
+    const target = await device('host')
+    const wire = await socket(target)
+    const closed = once(wire.ws, 'close')
+    const revoked = await request(`/account/devices/${target.deviceId}`, 'DELETE', undefined, accountToken)
+    expect(revoked.status).toBe(200)
+    const [closeCode, closeReason] = await closed
+    expect(closeCode).toBe(4001)
+    expect(closeReason.toString()).toBe('AUTH_INVALID')
+    const refreshed = await request('/auth/refresh', 'POST', { deviceId: target.deviceId, refreshToken: target.refreshToken })
+    expect(refreshed.status).toBe(403)
+    expect(refreshed.data.error.code).toBe('DEVICE_REVOKED')
+  })
+  it('rejects revoking without an account session or for an unknown device', async () => {
+    const anonymous = await request('/account/devices/does-not-exist', 'DELETE')
+    expect(anonymous.status).toBe(401)
+    expect(anonymous.data.error.code).toBe('ACCOUNT_AUTH_REQUIRED')
+    const missing = await request('/account/devices/does-not-exist', 'DELETE', undefined, accountToken)
+    expect(missing.status).toBe(404)
+    expect(missing.data.error.code).toBe('DEVICE_NOT_FOUND')
   })
   it('separates account, cookie and device credentials; rejects cross-origin requests', async () => {
     expect((await request('/auth/login', 'POST', { email: account, password: 'wrong' })).status).toBe(401)
@@ -323,6 +402,68 @@ describe('account and device authorization', () => {
   })
 })
 describe('control authorization and encrypted relay', () => {
+  it('closes an established connection on restart without a spurious connection failure', async () => {
+    const ctx = await connection()
+    await handshake(ctx)
+    const info = vi.spyOn(app.gateway.logger, 'info')
+    const hostClose = once(ctx.host.ws, 'close')
+    const clientClose = once(ctx.client.ws, 'close')
+    await app.close()
+    await Promise.all([hostClose, clientClose])
+    await vi.waitFor(() => expect(info.mock.calls.filter(([event]) => event === 'ws_connection_closed')).toHaveLength(2))
+    expect(info.mock.calls.filter(([event]) => event === 'ws_peer_disconnected')).toEqual([])
+    expect(ctx.host.messages.filter(frame => frame.type === 'error')).toEqual([])
+    expect(ctx.client.messages.filter(frame => frame.type === 'error')).toEqual([])
+    await start()
+    const host = await socket(ctx.h)
+    const client = await socket(ctx.c)
+    expect((await host.next('hello.ack')).capabilities).not.toContain('transport.webrtc.resume.v1')
+    await client.next('hello.ack')
+    client.send('relay', { connectionId: ctx.connectionId, targetDeviceId: ctx.h.deviceId, counter: 0, ciphertext: 'AQIDBA' })
+    expect((await client.next('error')).code).toBe('CONNECTION_NOT_FOUND')
+    client.send('connect.request', { hostDeviceId: ctx.h.deviceId, preferredTransports: ['relay'] })
+    const incoming = await host.next('connect.incoming')
+    expect(incoming.connectionId).not.toBe(ctx.connectionId)
+  })
+  it('drops an established link when the Host control TCP socket fails', async () => {
+    const ctx = await connection()
+    await handshake(ctx)
+    ctx.host.ws.terminate()
+    expect((await ctx.client.next('error'))).toMatchObject({
+      code: 'CONNECTION_FAILED', connectionId: ctx.connectionId, retryable: true,
+    })
+    ctx.client.send('relay', {
+      connectionId: ctx.connectionId, targetDeviceId: ctx.h.deviceId, counter: 0, ciphertext: 'AQIDBA',
+    })
+    ctx.client.send('ping', { nonce: 'stale-link-barrier' })
+    expect(await ctx.client.next('pong')).toEqual({ nonce: 'stale-link-barrier' })
+    expect(ctx.client.messages.filter(frame => frame.type === 'error')).toEqual([])
+    expect(ctx.host.messages.filter(frame => frame.type === 'relay')).toEqual([])
+  })
+  it('requires the complete native origin when NetStack omits the WebSocket port', async () => {
+    const hint = 'X-DSH-Native-Origin: http://localhost:8080'
+    await runScenarios([
+      { name: 'browser-same-origin', headers: ['Origin: http://localhost:8080'], status: 101 },
+      { name: 'native-without-origin', headers: [], status: 101 },
+      { name: 'harmony-with-complete-origin', headers: ['Origin: http://localhost', hint], status: 101 },
+      { name: 'missing-native-header', headers: ['Origin: http://localhost'], status: 403 },
+      { name: 'wrong-native-port', headers: ['Origin: http://localhost', 'X-DSH-Native-Origin: http://localhost:8081'], status: 403 },
+      { name: 'wrong-origin-host', headers: ['Origin: http://example.test', hint], status: 403 },
+      { name: 'wrong-origin-scheme', headers: ['Origin: https://localhost', hint], status: 403 },
+      { name: 'duplicate-native-header', headers: ['Origin: http://localhost', hint, hint], status: 403 },
+    ].map(({ name, headers, status }) => ({
+      name,
+      run: async () => {
+        expect(await rawStatus([
+          'Upgrade: websocket',
+          'Sec-WebSocket-Version: 13',
+          'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
+          ...headers,
+        ], '/ws/v1/connect')).toBe(status)
+      },
+    })))
+  })
+
   it('rejects invalid Control messages at the WebSocket boundary', async () => {
     await runScenarios(['unsupported-version', 'binary-control', 'oversized-control', 'unknown-frame-type', 'duplicate-payload-field', 'noncanonical-handshake'].map(reason => ({
       name: reason,
@@ -503,11 +644,13 @@ describe('webrtc signaling and TURN credentials', () => {
     expect(await partial.next('hello.ack')).toMatchObject({
       capabilities: ['transport.p2p', 'transport.relay'],
       webrtcEnabled: true,
-      webrtcFallbackTimeoutMs: 12_000,
+      webrtcFallbackTimeoutMs: 3_000,
     })
     const withoutTurn = await socket(await device(), { capabilities: fullCapabilities })
     expect(await withoutTurn.next('hello.ack')).toMatchObject({
       capabilities: ['transport.lan', 'transport.p2p', 'transport.relay'],
+      webrtcEnabled: true,
+      webrtcFallbackTimeoutMs: 3_000,
     })
     await app.close()
     await start(password, [], {
@@ -520,7 +663,25 @@ describe('webrtc signaling and TURN credentials', () => {
     })
     accountToken = (await request('/auth/login', 'POST', { email: account, password })).data.token
     const withTurn = await socket(await device(), { capabilities: fullCapabilities })
-    expect(await withTurn.next('hello.ack')).toMatchObject({ capabilities: fullCapabilities })
+    expect(await withTurn.next('hello.ack')).toMatchObject({
+      capabilities: fullCapabilities,
+      webrtcEnabled: true,
+      webrtcFallbackTimeoutMs: 12_000,
+    })
+  })
+
+  it('disables WebRTC when negotiation leaves only relay (#449)', async () => {
+    for (const capabilities of [['transport.relay'], ['transport.turn', 'transport.relay']]) {
+      const wire = await socket(await device(), { capabilities })
+      expect(await wire.next('hello.ack')).toMatchObject({
+        capabilities: ['transport.relay'], webrtcEnabled: false,
+      })
+    }
+    const lan = await socket(await device(), { capabilities: ['transport.lan', 'transport.relay'] })
+    expect(await lan.next('hello.ack')).toMatchObject({
+      webrtcEnabled: true,
+      webrtcFallbackTimeoutMs: 3_000,
+    })
   })
 
   it('forwards ordered WebRTC signaling and transport selection', async () => {
@@ -634,7 +795,15 @@ describe('webrtc signaling and TURN credentials', () => {
     expect((await request('/turn/credentials', 'GET', undefined, ctx.c.accessToken)).status).toBe(400)
 
     await handshake(ctx)
-    expect((await request(`/turn/credentials?connection_id=${ctx.connectionId}`, 'GET', undefined, ctx.c.accessToken)).status).toBe(404)
+    // WebRTC-capable ready links remain eligible for post-authentication in-band upgrades (`remote.transport.upgrade.v1`),
+    // while strangers and strictly relay-only ready links are still rejected.
+    expect((await request(`/turn/credentials?connection_id=${ctx.connectionId}`, 'GET', undefined, ctx.c.accessToken)).status).toBe(200)
+    expect((await request(`/turn/credentials?connection_id=${ctx.connectionId}`, 'GET', undefined, ctx.h.accessToken)).status).toBe(200)
+    expect((await request(`/turn/credentials?connection_id=${ctx.connectionId}`, 'GET', undefined, stranger.accessToken)).status).toBe(404)
+
+    const relayOnlyCtx = await connection({ hostCapabilities: ['transport.relay'], clientCapabilities: ['transport.relay'], preferredTransports: ['relay'] })
+    await handshake(relayOnlyCtx)
+    expect((await request(`/turn/credentials?connection_id=${relayOnlyCtx.connectionId}`, 'GET', undefined, relayOnlyCtx.c.accessToken)).status).toBe(404)
   })
 
   it('issues configured static TURN credentials', async () => {
@@ -1587,5 +1756,192 @@ describe('binary relay2', () => {
     expect(client.ws.readyState).toBe(WebSocket.OPEN)
     expect(hostRelay.readyState).toBe(WebSocket.OPEN)
     expect(clientRelay.readyState).toBe(WebSocket.OPEN)
+  })
+
+  it('preserves TURN in preferredTransports under relayFirst and authorizes post-handshake TURN credentials to both peers of the live connection', async () => {
+    await app.close()
+    await start(password, [], {
+      ice: {
+        stunUrls: ['stun:stun.example.test:3478'],
+        turnUrls: ['turn:turn.example.test:3478'],
+        turnSecret: 'test-turn-secret',
+        turnUsername: undefined,
+        turnPassword: undefined,
+        turnTtlSeconds: 120,
+      },
+    })
+    accountToken = (await request('/auth/login', 'POST', { email: account, password })).data.token
+    const h = await device('host')
+    const c = await device('client')
+    const stranger = await device('client')
+    const hostWire = await socket(h)
+    await hostWire.next('hello.ack')
+
+    const prevWs = (globalThis as Record<string, unknown>).WebSocket
+    ;(globalThis as Record<string, unknown>).WebSocket = WebSocket
+    try {
+      const adaptive = new AdaptiveTransport(`${base.replace('http', 'ws')}/ws/v1/connect`, {
+        role: 'client',
+        deviceId: c.deviceId,
+        accessToken: c.accessToken,
+        targetDeviceId: h.deviceId,
+        relayFirst: true,
+        preferredTransports: ['p2p', 'turn', 'relay'],
+      })
+      const connectPromise = adaptive.connect()
+      const incoming = await hostWire.next('connect.incoming')
+      // Relay-first still forwards 'turn' in preferredTransports to the Host!
+      expect(incoming.preferredTransports).toEqual(['p2p', 'turn', 'relay'])
+      hostWire.send('connect.accepted', { connectionId: incoming.connectionId })
+      const selected = await hostWire.next('transport.selected')
+      expect(selected.transport).toBe('relay')
+      await connectPromise
+
+      // Complete full Noise IK handshake -> link enters 'ready' stage on Server
+      const clientNoise = new NoiseIkSession({ role: 'initiator', localPrivateKey: c.keys.privateKey, localPublicKey: c.keys.publicKey, remotePublicKey: h.keys.publicKey, prologue: createNoisePrologue(incoming.connectionId, h.deviceId, c.deviceId) })
+      const hostNoise = new NoiseIkSession({ role: 'responder', localPrivateKey: h.keys.privateKey, localPublicKey: h.keys.publicKey, remotePublicKey: c.keys.publicKey, prologue: createNoisePrologue(incoming.connectionId, h.deviceId, c.deviceId) })
+      noiseSessions.push(clientNoise, hostNoise)
+      const hsDone = new Promise<void>(resolve => {
+        adaptive.onHandshake((step, data) => { if (step === 2) { clientNoise.readHandshake(data); resolve() } })
+      })
+      await adaptive.sendHandshake(1, clientNoise.writeHandshake())
+      const hs1 = await hostWire.next('secure.handshake')
+      hostNoise.readHandshake(fromBase64Url(hs1.data))
+      hostWire.send('secure.handshake', { connectionId: incoming.connectionId, targetDeviceId: c.deviceId, step: 2, data: toBase64Url(hostNoise.writeHandshake()) })
+      await hsDone
+
+      // Post-handshake ICE credentials succeed for both Client and Host, keep TURN servers (not stripped to stunOnly), and reject strangers!
+      const clientTurn = await request(`/turn/credentials?connection_id=${incoming.connectionId}`, 'GET', undefined, c.accessToken)
+      const hostTurn = await request(`/turn/credentials?connection_id=${incoming.connectionId}`, 'GET', undefined, h.accessToken)
+      expect(clientTurn.status).toBe(200)
+      expect(hostTurn.status).toBe(200)
+      const hostFiltered = incoming.preferredTransports.includes('turn') ? hostTurn.data.iceServers : stunOnlyIceServers(hostTurn.data.iceServers)
+      expect(hostFiltered.some((s: { urls: string }) => s.urls.startsWith('turn:'))).toBe(true)
+      expect((await request(`/turn/credentials?connection_id=${incoming.connectionId}`, 'GET', undefined, stranger.accessToken)).status).toBe(404)
+
+      await adaptive.close()
+    } finally {
+      ;(globalThis as Record<string, unknown>).WebSocket = prevWs
+    }
+  })
+
+  it('accepts a delayed pong for the previous ping nonce while rejecting stale or replayed nonces', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    try {
+      await app.close()
+      await start(password, [], { heartbeatIntervalMs: 25_000, heartbeatDisconnectMs: 75_000 })
+      accountToken = (await request('/auth/login', 'POST', { email: account, password })).data.token
+      const d = await device()
+      const wire = await socket(d)
+      await wire.next('hello.ack')
+      const peer = [...app.gateway.peers.values()].find(item => item.id === d.deviceId)!
+
+      // Two consecutive pings arrive across a jitter boundary before the client answers the first.
+      vi.advanceTimersByTime(25_000)
+      const ping1 = await wire.next('ping')
+      vi.advanceTimersByTime(25_000)
+      const ping2 = await wire.next('ping')
+
+      const baseline = Date.now() - 30_000
+      peer.lastPong = baseline
+      wire.send('pong', { nonce: ping1.nonce })
+      wire.send('ping', { nonce: 'sync-1' })
+      await wire.next('pong')
+      expect(peer.lastPong).toBeGreaterThan(baseline)
+
+      // Replaying the already-consumed previous nonce must not refresh lastPong again.
+      peer.lastPong = baseline
+      wire.send('pong', { nonce: ping1.nonce })
+      wire.send('ping', { nonce: 'sync-2' })
+      await wire.next('pong')
+      expect(peer.lastPong).toBe(baseline)
+
+      // The second ping nonce remains valid and refreshes lastPong.
+      wire.send('pong', { nonce: ping2.nonce })
+      wire.send('ping', { nonce: 'sync-3' })
+      await wire.next('pong')
+      expect(peer.lastPong).toBeGreaterThan(baseline)
+
+      // After three new pings, the oldest nonce has been evicted from the 2-nonce window.
+      vi.advanceTimersByTime(25_000)
+      const ping3 = await wire.next('ping')
+      vi.advanceTimersByTime(25_000)
+      await wire.next('ping')
+      vi.advanceTimersByTime(25_000)
+      await wire.next('ping')
+
+      peer.lastPong = baseline
+      wire.send('pong', { nonce: ping3.nonce })
+      wire.send('ping', { nonce: 'sync-4' })
+      await wire.next('pong')
+      expect(peer.lastPong).toBe(baseline)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('updates an existing host version in place across upgrades and keeps device removal restricted to Web account sessions', async () => {
+    const keys = generateKeyPair()
+    const hostId = randomUUID()
+    const initial = await request('/devices/register', 'POST', {
+      v: 1,
+      device: {
+        deviceId: hostId,
+        identityKey: keys.publicKey,
+        name: 'MASO3185',
+        role: 'host',
+        platform: 'win32',
+        clientVersion: '0.6.4',
+        harnessVersion: '1.0.0-rc.1',
+      },
+    }, accountToken)
+    expect(initial.status).toBe(200)
+
+    const upgraded = await request('/devices/register', 'POST', {
+      v: 1,
+      device: {
+        deviceId: hostId,
+        identityKey: keys.publicKey,
+        name: 'MASO3185',
+        role: 'host',
+        platform: 'win32',
+        clientVersion: '0.6.9',
+        harnessVersion: '1.0.0-rc.5',
+      },
+    }, accountToken)
+    expect(upgraded.status).toBe(200)
+
+    const wire = await socket({
+      deviceId: hostId,
+      identityKey: keys.publicKey,
+      name: 'MASO3185',
+      role: 'host',
+      platform: 'win32',
+      clientVersion: '0.6.9',
+      keys,
+      accessToken: upgraded.data.accessToken,
+      refreshToken: upgraded.data.refreshToken,
+    }, { harnessVersion: '1.0.0-rc.5' })
+    await wire.next('hello.ack')
+
+    const client = await device('client')
+    const listed = await request('/devices', 'GET', undefined, client.accessToken)
+    expect(listed.status).toBe(200)
+    expect(listed.data.items).toHaveLength(1)
+    expect(listed.data.items[0]).toMatchObject({
+      deviceId: hostId,
+      name: 'MASO3185',
+      online: true,
+      clientVersion: '0.6.9',
+      harnessVersion: '1.0.0-rc.5',
+    })
+
+    // Client device Bearer tokens must not delete other devices; removal stays Web-session-only.
+    const clientDelete = await request(`/account/devices/${hostId}`, 'DELETE', undefined, client.accessToken)
+    expect(clientDelete.status).toBe(401)
+    expect(clientDelete.data.error.code).toBe('ACCOUNT_AUTH_REQUIRED')
+
+    const webDelete = await request(`/account/devices/${hostId}`, 'DELETE', undefined, accountToken)
+    expect(webDelete.status).toBe(200)
   })
 })

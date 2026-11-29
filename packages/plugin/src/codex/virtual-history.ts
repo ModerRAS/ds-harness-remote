@@ -1,6 +1,13 @@
 import { projectCodexModel, projectCodexThread } from '@dsh-remote/client-core'
 import type { CodexPermissionSnapshot } from '@dsh-remote/protocol'
 import type { HarnessSessionGeneration } from '../harness-version.js'
+import {
+  selectVirtualHistorySlice,
+  utf8JsonByteLength,
+  VIRTUAL_HISTORY_MAX_BYTES,
+  VIRTUAL_HISTORY_MAX_MESSAGES,
+  type VirtualHistoryTurnWindow,
+} from '../virtual-history-pagination.js'
 import { contentBlocks, toolOutputImageBlocks } from './codex-image-codec.js'
 import type { CodexModelSelection } from './virtual-catalog.js'
 import { modelSelection } from './virtual-catalog.js'
@@ -10,7 +17,7 @@ import { array, CODEX_SESSION_PREFIX, hashString, integer, normalizeTime, record
 
 const MAX_LIVE_TOOL_OUTPUT = 128 * 1024
 
-const DEFAULT_HISTORY_MESSAGES = 50
+const CODEX_PAGE_ENVELOPE_HEADROOM_BYTES = 2048
 
 export interface NativeEvent {
   type: string
@@ -63,6 +70,7 @@ export function projectCodexNativeHistory(
   thread: JsonRecord,
   sessionId: string,
   sessionGeneration: HarnessSessionGeneration = 'legacy',
+  cacheToolImages?: (images: JsonRecord[]) => void,
 ): CodexNativeHistory {
   const entries: CodexNativeHistory['entries'] = []
   let seq = 0
@@ -130,10 +138,13 @@ export function projectCodexNativeHistory(
         selection,
         sessionId,
         itemIndex === imageOwner ? toolImages : [],
+        cacheToolImages,
       )) {
         const eventSeq = append(
           event.type,
-          event.data,
+          event.type === 'assistant/message' && typeof turn.id === 'string'
+            ? { ...record(event.data), codexTurnId: turn.id }
+            : event.data,
           normalizeTime(item.createdAt) || time,
           event.view,
           event.type === 'tool/result' && toolCallSeq !== undefined ? [toolCallSeq] : undefined,
@@ -168,30 +179,78 @@ export function projectCodexNativeHistory(
 
 export function paginateCodexNativeHistory(
   history: CodexNativeHistory,
-  request: { beforeSeq?: number; throughSeq?: number; maxMessages?: number },
+  request: {
+    beforeSeq?: number
+    throughSeq?: number
+    maxMessages?: number
+    turnWindow?: VirtualHistoryTurnWindow
+    maxBytes?: number
+    hardMaxBytes?: number
+  },
 ): CodexNativeHistoryPage {
   const throughSeq = Math.min(request.throughSeq ?? history.lastSeq, history.lastSeq)
   const endSeq = Math.min(throughSeq, request.beforeSeq === undefined ? throughSeq : request.beforeSeq - 1)
   const window = endSeq < 0 ? [] : history.entries.filter(entry => entry.event.seq <= endSeq)
-  const maxMessages = request.maxMessages ?? DEFAULT_HISTORY_MESSAGES
-  let messages = 0
-  let cut = 0
-  for (let index = window.length - 1;index >= 0;index -= 1) {
-    const event = window[index]!.event
-    if (!isSurfaceEvent(event.type) || event.surfaceOp !== 'append') continue
-    messages += 1
-    if (messages >= maxMessages) {
-      cut = Math.min(event.seq, ...(event.sourceEventSeqs ?? []))
-      break
-    }
-  }
+  const maxBytes = request.maxBytes ?? VIRTUAL_HISTORY_MAX_BYTES
+  const headroom = Math.min(CODEX_PAGE_ENVELOPE_HEADROOM_BYTES, Math.floor(maxBytes / 8))
+  const envelopeBytes = utf8JsonByteLength({
+    header: history.header,
+    cursor: history.lastSeq,
+    nextTurn: history.nextTurn,
+    records: [],
+    hasMore: true,
+    ...(history.activeTurnId === undefined ? {} : { activeTurnId: history.activeTurnId }),
+  }) + headroom
+  const slice = selectVirtualHistorySlice(window, {
+    maxMessages: request.maxMessages,
+    turnWindow: request.turnWindow,
+    countSurfaceMessages: true,
+    maxBytes,
+    hardMaxBytes: request.hardMaxBytes,
+    envelopeBytes,
+  })
   return {
     header: history.header,
     cursor: history.lastSeq,
     nextTurn: history.nextTurn,
-    records: window.filter(entry => entry.event.seq >= cut),
-    hasMore: window.some(entry => entry.event.seq < cut),
+    records: slice.records,
+    hasMore: slice.hasMore,
     ...(history.activeTurnId === undefined ? {} : { activeTurnId: history.activeTurnId }),
+  }
+}
+
+export function enforceCodexHistoryPageBudget(
+  page: CodexNativeHistoryPage,
+  options: {
+    maxMessages?: number
+    turnWindow?: VirtualHistoryTurnWindow
+    maxBytes?: number
+    hardMaxBytes?: number
+  } = {},
+): CodexNativeHistoryPage {
+  const maxBytes = options.maxBytes ?? VIRTUAL_HISTORY_MAX_BYTES
+  const headroom = Math.min(CODEX_PAGE_ENVELOPE_HEADROOM_BYTES, Math.floor(maxBytes / 8))
+  const envelopeBytes = utf8JsonByteLength({
+    ...page,
+    records: [],
+    hasMore: true,
+  }) + headroom
+  const slice = selectVirtualHistorySlice(page.records, {
+    maxMessages: options.maxMessages ?? VIRTUAL_HISTORY_MAX_MESSAGES,
+    turnWindow: options.turnWindow,
+    countSurfaceMessages: true,
+    hasLeadingHistory: page.hasMore,
+    maxBytes,
+    hardMaxBytes: options.hardMaxBytes,
+    envelopeBytes,
+  })
+  const unchanged = slice.records.length === page.records.length
+    && slice.records.every((entry, index) => entry === page.records[index])
+  if (unchanged) return page
+  return {
+    ...page,
+    records: slice.records,
+    hasMore: page.hasMore || slice.hasMore,
   }
 }
 
@@ -251,6 +310,7 @@ export function itemEvents(
   selection: CodexModelSelection = modelSelection(),
   sessionId = CODEX_SESSION_PREFIX,
   supplementalImages: JsonRecord[] = [],
+  cacheToolImages?: (images: JsonRecord[]) => void,
 ): ProjectedNativeEvent[] {
   const type = string(item.type)
   const id = string(item.id) ?? `${turn}:${step}:${hashString(JSON.stringify(item))}`
@@ -268,7 +328,7 @@ export function itemEvents(
     data: {
       id,
       role: 'user',
-      content: messageContent(item, `${sessionId}:${id}`, 'text', text),
+      content: messageContent(item, `${sessionId}:${id}`, text),
       source: requestId === undefined || requestId === '' ? { kind: 'user' } : { kind: 'user', rpcId: requestId },
     },
   }]
@@ -280,13 +340,9 @@ export function itemEvents(
       message: {
         id,
         role: 'assistant',
-        content: messageContent(
-          item,
-          `${sessionId}:${id}`,
-          type === 'reasoning' ? 'reasoning' : 'text',
-          text,
-          type === 'agentMessage' ? supplementalImages : [],
-        ),
+        content: type === 'reasoning'
+          ? [{ type: 'reasoning', text: itemText({ content: item.summary }) || text || '' }]
+          : messageContent(item, `${sessionId}:${id}`, text, type === 'agentMessage' ? supplementalImages : []),
         source: { kind: 'model', provider: effectiveSelection.provider, model: effectiveSelection.model },
       },
     },
@@ -300,7 +356,7 @@ export function itemEvents(
         data: { turn, step, callId: id, name, arguments: JSON.stringify(args) },
         view: { for: 'call', view: toolCallView(item, type, args) },
       },
-      toolResultEvent(item, turn, step, id, toolResultText(item, type, text)),
+      toolResultEvent(item, turn, step, id, toolResultText(item, type, text), sessionId, cacheToolImages),
     ]
   }
   if (type === 'error') return [{
@@ -322,7 +378,6 @@ export function itemEvents(
 function messageContent(
   item: JsonRecord,
   attachmentSeed: string,
-  fallbackType: 'text' | 'reasoning',
   fallbackText?: string,
   supplementalImages: JsonRecord[] = [],
 ): JsonRecord[] {
@@ -330,9 +385,9 @@ function messageContent(
   const blocks = contentBlocks(source, attachmentSeed)
   const images = contentBlocks(supplementalImages, `${attachmentSeed}:tool-output`)
   if (blocks.length > 0 || images.length > 0) {
-    return [...(blocks.length > 0 ? blocks : [{ type: fallbackType, text: fallbackText ?? '' }]), ...images]
+    return [...(blocks.length > 0 ? blocks : [{ type: 'text', text: fallbackText ?? '' }]), ...images]
   }
-  return [{ type: fallbackType, text: fallbackText ?? '' }]
+  return [{ type: 'text', text: fallbackText ?? '' }]
 }
 
 export function toolResultEvent(
@@ -341,7 +396,12 @@ export function toolResultEvent(
   step: number,
   id: string,
   resultText: string,
+  sessionId?: string,
+  cacheToolImages?: (images: JsonRecord[]) => void,
 ): ProjectedNativeEvent {
+  const images = sessionId === undefined ? [] : contentBlocks(toolOutputImageBlocks(item), `${sessionId}:${id}:result`)
+  if (images.length > 0) cacheToolImages?.(images)
+  const imageReferences = images.map(image => ({ type: 'image', attachment: image.attachment }))
   const type = string(item.type) ?? 'unknown'
   return {
     type: 'tool/result',
@@ -354,7 +414,7 @@ export function toolResultEvent(
         content: [{
           type: 'tool-result',
           toolCallId: id,
-          content: [{ type: 'text', text: resultText }],
+          content: [{ type: 'text', text: resultText }, ...imageReferences],
           ...(item.status === 'failed' || item.success === false ? { isError: true } : {}),
         }],
         source: { kind: 'tool', callId: id },
