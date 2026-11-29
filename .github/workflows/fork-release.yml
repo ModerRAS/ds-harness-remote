@@ -1,0 +1,78 @@
+name: Publish fork release
+
+# Upstream release.yml publishes a GitHub Release only for liguobao/ds-harness-remote
+# and only on v* tags, and that path also publishes to npm. This fork never takes
+# that path. CI still builds the plugin tarball and the Android APK; this workflow
+# attaches those artifacts to the Release named by the plugin version.
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: fork-release-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Attach CI builds to the version release
+    if: >
+      github.repository == 'ModerRAS/ds-harness-remote' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out the verified commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+
+      - name: Download CI artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          gh run download "$RUN_ID" --name "dsh-remote-packages-$SHA" --dir release-assets/packages
+          if ! gh run download "$RUN_ID" --name "dsh-remote-android-$SHA" --dir release-assets/android; then
+            echo "Android artifact was not built for this commit; the existing APK is left in place."
+          fi
+
+      - name: Publish the version release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./packages/plugin/package.json').version")"
+          case "$version" in
+            v*)
+              echo "::error::Refusing a version that looks like an upstream v* tag."
+              exit 1
+              ;;
+          esac
+          plugin="release-assets/packages/workspace/ds-harness-remote-${version}.tgz"
+          if [[ ! -f "$plugin" ]]; then
+            echo "::error::Plugin tarball not found: $plugin"
+            exit 1
+          fi
+          files=("$plugin")
+          apk="release-assets/android/dsh-remote-android.apk"
+          if [[ -f "$apk" ]]; then
+            files+=("$apk")
+          fi
+          if gh release view "$version" >/dev/null 2>&1; then
+            gh release upload "$version" "${files[@]}" --clobber
+          else
+            gh release create "$version" "${files[@]}" \
+              --target "$SHA" \
+              --title "$version" \
+              --notes "CI attached the plugin tarball and Android APK from ${SHA}. This is the fork release. It is not published to npm."
+          fi
