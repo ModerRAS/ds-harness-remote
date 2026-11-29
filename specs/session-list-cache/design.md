@@ -93,6 +93,16 @@ DSH 现读返回 `ok: false` 或抛错时，不发布目录，并把这次失败
 
 DSH 现读失败不发布。这和调用方取消分开：取消发生时现读仍在进行，DSH 失败时现读已经结束且目录保持空。
 
+## 原版协议兼容
+
+这是插件进程内的读取优化。线协议保持 [protocol.md](../../docs/protocol.md) 现有的 `harness.remote.call` + `session/list`。不升协议版本，不改 schema、`fixtures/`、Server、手机和 TUI。已退役的 ApiProxy 路径保持退役。
+
+现有客户端继续发送整表请求。手机是 `{ args: { _request: {} } }`，桥的现有测试还有 `{ args: {} }`。这两种空请求都表示整表，由目录应答，响应仍经过现在的 `filterSessionListProjections`。字段、2048 行预算、投影裁剪、标题抬回和失败码都与现在相同。`remote.session.events.v1` 的含义不变：客户端仍可按该能力停止轮询；没有该能力的旧客户端继续按原间隔轮询整表，热目录时这些轮询不再进入 DSH。
+
+官方 `session/list` 还有可选 `cursor`。带 `cursor` 或其他分页字段的请求原样交给 Gateway，不读目录，也不把这一页写入目录。整表目录只服务上面两种空请求。
+
+事件更新只改目录里已有行的对应字段，或按事件摘要插入、删除行。未提到的字段留着。官方原顺序保留，新建行加在末尾；超过 2048 行时仍按现有规则用 `updatedAt` 取最新根会话。目录不新增客户端必须识别的字段或能力。
+
 ## 测试
 
 在 `packages/plugin/tests/session-list-cache.test.ts` 用假的 Gateway 覆盖同一组场景，失败时报出场景名并继续同组：
@@ -106,5 +116,6 @@ DSH 现读失败不发布。这和调用方取消分开：取消发生时现读�
 - 事件尚未 `ready` 时，现读成功也不发布。
 - DSH 失败不发布，下一次读取会再试。
 - `__remoteCapabilityProbe` 不读目录也不写目录。
+- 带 `cursor` 的 `session/list` 原样交给 Gateway，不读目录，也不写入目录。
 
 不把会话标题、正文或投影写进日志。
