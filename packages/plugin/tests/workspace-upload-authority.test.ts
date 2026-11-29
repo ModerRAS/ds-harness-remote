@@ -31,12 +31,13 @@ it('reads the untrimmed session catalogue before asking the Gateway again', asyn
   expect(await resolve('child', signal)).toBe('/trusted/child')
   expect(dispatch).not.toHaveBeenCalled()
   expect(read).toHaveBeenCalledWith(signal)
+  dispatch.mockResolvedValueOnce({ ok: true, value: [{ sessionId: 'child', cwd: '/from-gateway' }] })
   const denied = {
     serves: () => true,
     read: async () => ({ ok: false, error: { code: 'FAILED', message: '', details: {} } }),
   } as unknown as HarnessSessionCatalog
-  expect(await workspaceUploadRootResolver(gateway, () => true, vi.fn(), vi.fn(), denied)('child', signal)).toBeUndefined()
-  expect(dispatch).not.toHaveBeenCalled()
+  expect(await workspaceUploadRootResolver(gateway, () => true, vi.fn(), vi.fn(), denied)('child', signal)).toBe('/from-gateway')
+  expect(dispatch).toHaveBeenCalledOnce()
 })
 
 it('keeps CodeX/ACP namespace authority separate and never falls back to Harness for foreign or malformed IDs', async () => {

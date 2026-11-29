@@ -312,4 +312,67 @@ describe('Harness session list cache', () => {
     expect(isFullSessionListPayload({ args: { __remoteCapabilityProbe: true } })).toBe(false)
     await harness.catalog.stop()
   })
+
+  it('keeps the Gateway list shape for third-party clients', async () => {
+    const arrayHarness = catalogHarness()
+    arrayHarness.setResult({ ok: true, value: [{ sessionId: 'raw', cwd: '/raw', updatedAt: 1 }] })
+    await warm(arrayHarness)
+    const listed = await arrayHarness.catalog.read()
+    expect(listed).toEqual({ ok: true, value: [{ sessionId: 'raw', cwd: '/raw', updatedAt: 1 }] })
+    if (listed.ok && Array.isArray(listed.value)) listed.value[0] = { sessionId: 'changed' }
+    expect(await arrayHarness.catalog.read()).toEqual({ ok: true, value: [{ sessionId: 'raw', cwd: '/raw', updatedAt: 1 }] })
+    expect(arrayHarness.dispatches).toBe(1)
+    await arrayHarness.catalog.stop()
+
+    const sessionsHarness = catalogHarness()
+    sessionsHarness.setResult({ ok: true, value: { sessions: [{ sessionId: 's', cwd: '/s' }], nextCursor: 'next' } })
+    await warm(sessionsHarness)
+    expect(await sessionsHarness.catalog.read()).toEqual({
+      ok: true,
+      value: { sessions: [{ sessionId: 's', cwd: '/s' }], nextCursor: 'next' },
+    })
+    expect((await sessionsHarness.catalog.read()).ok).toBe(true)
+    expect(sessionsHarness.dispatches).toBe(1)
+    await sessionsHarness.catalog.stop()
+
+    const blocked = catalogHarness()
+    const peer = {
+      supportsCarrier: true,
+      async dispatch() {
+        blocked.dispatches += 1
+        return { ok: true as const, value: { items: [{ sessionId: 'kept', cwd: '/kept', updatedAt: 2 }], nextCursor: null } }
+      },
+      open() {
+        throw Object.assign(new Error('forwarded Remote events require interactions=answer'), { code: 'gateway/interactions-forbidden' })
+      },
+      failure: () => ({ code: 'UPSTREAM', message: 'failed', details: {} }),
+      async dispose() {},
+    }
+    const gateway = { supportsCarrier: true, createPeer: () => peer }
+    const catalog = new HarnessSessionCatalog(gateway as unknown as LocalTypertGateway, { retryDelay: async () => {} })
+    catalog.start()
+    await flush()
+    expect(itemsOf(await catalog.read())).toEqual([{ sessionId: 'kept', cwd: '/kept', updatedAt: 2 }])
+    catalog.observe({ type: 'emit', event: 'api-session/updated', args: [{ sessionId: 'kept', title: 'Opened' }] })
+    await flush()
+    expect(itemsOf(await catalog.read())).toEqual([{ sessionId: 'kept', cwd: '/kept', updatedAt: 2, title: 'Opened' }])
+    expect(blocked.dispatches).toBe(1)
+    const bridgeDispatch = vi.fn(async () => ({ ok: true as const, value: [{ id: 'live' }] }))
+    const failed = catalogHarness()
+    await warm(failed)
+    failed.setResult({ ok: false, error: { code: 'gateway/failed', message: 'no', details: {} } })
+    const bridge = new HarnessRemoteBridge(
+      { supportsCarrier: true, dispatch: bridgeDispatch, failure: () => ({ code: 'FAILED', message: '', details: {} }) } as unknown as LocalTypertGateway,
+      vi.fn(async () => undefined),
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+      failed.catalog,
+    )
+    await expect(bridge.call({ endpoint: 'session/list', payload: { args: { _request: {} } } })).resolves.toEqual({
+      ok: true,
+      value: [{ id: 'live' }],
+    })
+    expect(bridgeDispatch).toHaveBeenCalledOnce()
+    await catalog.stop()
+    await failed.catalog.stop()
+  })
 })

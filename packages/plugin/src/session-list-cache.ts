@@ -17,7 +17,10 @@ export class HarnessSessionCatalog {
   private generation = 0
   private eventsReady = false
   private published = false
+  /** Official Gateway rejects `$events` on `interactions: 'none'`. The list still publishes. */
+  private eventsBlocked = false
   private rows: Record<string, unknown>[] = []
+  private shape: ListShape = { kind: 'items', extras: {} }
   private buffer: SessionPatch[] = []
   private fill: Promise<TypertRpcResult> | undefined
 
@@ -57,9 +60,19 @@ export class HarnessSessionCatalog {
       return { ok: false, error: { code: 'HARNESS_UNAVAILABLE', message: 'The Host Harness gateway is unavailable.', details: {} } }
     }
     this.start()
-    if (this.published) return { ok: true, value: { items: copyRows(this.rows) } }
+    if (this.published) return presentList(this.shape, this.rows)
     const fill = this.fill ?? this.beginFill()
     return waitForCaller(fill, caller)
+  }
+
+  /**
+   * Apply one `$events` frame already forwarded to an authenticated client.
+   * A `interactions: 'none'` peer cannot open `$events` itself.
+   */
+  observe(frame: unknown): void {
+    if (this.stopped) return
+    const patch = parseSessionPatch(frame)
+    if (patch !== undefined) this.ingest(patch)
   }
 
   private beginFill(): Promise<TypertRpcResult> {
@@ -85,20 +98,22 @@ export class HarnessSessionCatalog {
       return { ok: false, error: described }
     }
     if (!result.ok) return result
-    const items = listItems(result)
-    if (items === undefined) return result
-    if (generation !== this.generation || !this.eventsReady || this.stopped) {
-      return { ok: true, value: { items: copyRows(items) } }
-    }
-    let next = copyRows(items)
+    const captured = captureList(result)
+    if (captured === undefined) return result
+    const publishable = this.canPublish(generation)
+    if (!publishable) return presentList(captured.shape, captured.rows)
+    let next = captured.rows
     const buffered = this.buffer.splice(0)
     for (const patch of buffered) next = applyPatch(next, patch)
-    if (generation !== this.generation || !this.eventsReady || this.stopped) {
-      return { ok: true, value: { items: copyRows(next) } }
-    }
+    if (!this.canPublish(generation)) return presentList(captured.shape, next)
     this.rows = next
+    this.shape = captured.shape
     this.published = true
-    return { ok: true, value: { items: copyRows(this.rows) } }
+    return presentList(this.shape, this.rows)
+  }
+
+  private canPublish(generation: number): boolean {
+    return generation === this.generation && !this.stopped && (this.eventsReady || this.eventsBlocked)
   }
 
   private async runLoop(): Promise<void> {
@@ -108,8 +123,13 @@ export class HarnessSessionCatalog {
       if (peer === undefined) return
       try {
         await this.consumeOnce(peer)
-      } catch {
-        // A broken `$events` subscription cannot keep the catalogue warm.
+      } catch (error) {
+        // The official Gateway refuses `$events` unless the Peer can answer.
+        // Retrying that open only invalidates a list the client still needs.
+        if (isInteractionsForbidden(error)) {
+          this.eventsBlocked = true
+          return
+        }
       }
       if (this.stopped) return
       this.invalidate()
@@ -149,7 +169,7 @@ export class HarnessSessionCatalog {
   }
 
   private ingest(patch: SessionPatch): void {
-    if (!this.eventsReady || this.stopped) return
+    if (this.stopped || (!this.eventsReady && !this.eventsBlocked)) return
     if (!this.published) {
       this.buffer.push(patch)
       return
@@ -282,17 +302,47 @@ function applyPatch(rows: readonly Record<string, unknown>[], patch: SessionPatc
   }
 }
 
-function listItems(result: TypertRpcResult): Record<string, unknown>[] | undefined {
+type ListShape =
+  | { kind: 'array' }
+  | { kind: 'items' | 'sessions'; extras: Record<string, unknown> }
+
+function captureList(result: TypertRpcResult): { rows: Record<string, unknown>[]; shape: ListShape } | undefined {
   if (!result.ok) return undefined
-  if (isRecord(result.value) && Array.isArray(result.value.items)) return result.value.items.flatMap(item => {
-    const row = copyRow(item)
-    return row === undefined ? [] : [row]
-  })
-  if (Array.isArray(result.value)) return result.value.flatMap(item => {
-    const row = copyRow(item)
-    return row === undefined ? [] : [row]
-  })
+  if (Array.isArray(result.value)) return { rows: rowsFrom(result.value), shape: { kind: 'array' } }
+  if (!isRecord(result.value)) return undefined
+  if (Array.isArray(result.value.items)) {
+    return { rows: rowsFrom(result.value.items), shape: { kind: 'items', extras: extrasExcept(result.value, 'items') } }
+  }
+  if (Array.isArray(result.value.sessions)) {
+    return { rows: rowsFrom(result.value.sessions), shape: { kind: 'sessions', extras: extrasExcept(result.value, 'sessions') } }
+  }
   return undefined
+}
+
+function presentList(shape: ListShape, rows: readonly Record<string, unknown>[]): TypertRpcResult {
+  const items = copyRows(rows)
+  if (shape.kind === 'array') return { ok: true, value: items }
+  return { ok: true, value: { ...shape.extras, [shape.kind]: items } }
+}
+
+function extrasExcept(value: Record<string, unknown>, key: string): Record<string, unknown> {
+  const extras: Record<string, unknown> = {}
+  for (const [name, item] of Object.entries(value)) {
+    if (name === key || name === '__proto__' || name === 'prototype' || name === 'constructor') continue
+    extras[name] = item
+  }
+  return extras
+}
+
+function rowsFrom(items: readonly unknown[]): Record<string, unknown>[] {
+  return items.flatMap(item => {
+    const row = copyRow(item)
+    return row === undefined ? [] : [row]
+  })
+}
+
+function isInteractionsForbidden(error: unknown): boolean {
+  return isRecord(error) && error.code === 'gateway/interactions-forbidden'
 }
 
 function copyRows(rows: readonly Record<string, unknown>[]): Record<string, unknown>[] {

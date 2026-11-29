@@ -221,7 +221,7 @@ export class HostPluginRuntime {
             this.schedule,
             uploadBridge === undefined ? undefined : body => uploadBridge.call({ route: 'api/session/uploadFileBinary', body }, true),
             attachmentHostPath,
-            this.attention.createHarnessBridgeObserver(),
+            this.forwardedSessionEvents(),
             this.sessionCatalog,
           )
         : undefined
@@ -312,6 +312,22 @@ export class HostPluginRuntime {
     }, this.logger)
     if (config.serverUrl !== undefined) {
       this.serverApi = new HostServerApi(config.serverUrl, new ServerCredentialStore(identities.directory), fetch, 'host', config.httpServerAllowlist)
+    }
+  }
+
+  /** Client `$events` frames keep the catalogue current. A none-Peer cannot subscribe itself. */
+  private forwardedSessionEvents() {
+    const events = this.attention.createHarnessBridgeObserver()
+    return {
+      ...events,
+      onFrame: (frame: unknown) => {
+        events.onFrame(frame)
+        try {
+          this.sessionCatalog.observe(frame)
+        } catch {
+          // Catalogue maintenance must not fail the forwarded event stream.
+        }
+      },
     }
   }
 

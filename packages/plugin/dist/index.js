@@ -112680,10 +112680,12 @@ function resolveSessionWorkspaceRoot(gateway, supportsHarnessSessions, codex, ac
       }
     }
     if (!gateway?.supportsCarrier || !supportsHarnessSessions()) throw unavailableError();
-    const result = catalog?.serves() === true ? await catalog.read(signal) : await gateway.dispatch("session/list", { args: { _request: {} } }, signal);
+    let result = catalog?.serves() === true ? await catalog.read(signal) : await gateway.dispatch("session/list", { args: { _request: {} } }, signal);
+    if (catalog?.serves() === true && !result.ok) {
+      result = await gateway.dispatch("session/list", { args: { _request: {} } }, signal);
+    }
     signal.throwIfAborted();
-    const value = result.ok ? result.value : void 0;
-    return value?.items?.find((item) => item.sessionId === sessionId)?.cwd;
+    return sessionRows(result.ok ? result.value : void 0).find((item) => item.sessionId === sessionId)?.cwd;
   };
 }
 function workspaceUploadRootResolver(gateway, supportsHarnessSessions, codex, acp, catalog) {
@@ -112691,6 +112693,14 @@ function workspaceUploadRootResolver(gateway, supportsHarnessSessions, codex, ac
 }
 function unavailable3() {
   return new RpcError("UPLOAD_WORKSPACE_UNAVAILABLE", "The session workspace is unavailable.");
+}
+function sessionRows(value) {
+  if (Array.isArray(value)) return value;
+  if (typeof value !== "object" || value === null) return [];
+  const record12 = value;
+  if (Array.isArray(record12.items)) return record12.items;
+  if (Array.isArray(record12.sessions)) return record12.sessions;
+  return [];
 }
 
 // packages/plugin/src/connection-controller.ts
@@ -115804,7 +115814,10 @@ var HarnessSessionCatalog = class {
   generation = 0;
   eventsReady = false;
   published = false;
+  /** Official Gateway rejects `$events` on `interactions: 'none'`. The list still publishes. */
+  eventsBlocked = false;
   rows = [];
+  shape = { kind: "items", extras: {} };
   buffer = [];
   fill;
   /** True when a dedicated read-only Peer can own the fill and `$events`. */
@@ -115833,9 +115846,18 @@ var HarnessSessionCatalog = class {
       return { ok: false, error: { code: "HARNESS_UNAVAILABLE", message: "The Host Harness gateway is unavailable.", details: {} } };
     }
     this.start();
-    if (this.published) return { ok: true, value: { items: copyRows(this.rows) } };
+    if (this.published) return presentList(this.shape, this.rows);
     const fill = this.fill ?? this.beginFill();
     return waitForCaller(fill, caller);
+  }
+  /**
+   * Apply one `$events` frame already forwarded to an authenticated client.
+   * A `interactions: 'none'` peer cannot open `$events` itself.
+   */
+  observe(frame) {
+    if (this.stopped) return;
+    const patch = parseSessionPatch(frame);
+    if (patch !== void 0) this.ingest(patch);
   }
   beginFill() {
     const generation = this.generation;
@@ -115859,20 +115881,21 @@ var HarnessSessionCatalog = class {
       return { ok: false, error: described };
     }
     if (!result.ok) return result;
-    const items = listItems(result);
-    if (items === void 0) return result;
-    if (generation !== this.generation || !this.eventsReady || this.stopped) {
-      return { ok: true, value: { items: copyRows(items) } };
-    }
-    let next = copyRows(items);
+    const captured = captureList(result);
+    if (captured === void 0) return result;
+    const publishable = this.canPublish(generation);
+    if (!publishable) return presentList(captured.shape, captured.rows);
+    let next = captured.rows;
     const buffered = this.buffer.splice(0);
     for (const patch of buffered) next = applyPatch(next, patch);
-    if (generation !== this.generation || !this.eventsReady || this.stopped) {
-      return { ok: true, value: { items: copyRows(next) } };
-    }
+    if (!this.canPublish(generation)) return presentList(captured.shape, next);
     this.rows = next;
+    this.shape = captured.shape;
     this.published = true;
-    return { ok: true, value: { items: copyRows(this.rows) } };
+    return presentList(this.shape, this.rows);
+  }
+  canPublish(generation) {
+    return generation === this.generation && !this.stopped && (this.eventsReady || this.eventsBlocked);
   }
   async runLoop() {
     let attempt = 0;
@@ -115881,7 +115904,11 @@ var HarnessSessionCatalog = class {
       if (peer === void 0) return;
       try {
         await this.consumeOnce(peer);
-      } catch {
+      } catch (error62) {
+        if (isInteractionsForbidden(error62)) {
+          this.eventsBlocked = true;
+          return;
+        }
       }
       if (this.stopped) return;
       this.invalidate();
@@ -115919,7 +115946,7 @@ var HarnessSessionCatalog = class {
     }
   }
   ingest(patch) {
-    if (!this.eventsReady || this.stopped) return;
+    if (this.stopped || !this.eventsReady && !this.eventsBlocked) return;
     if (!this.published) {
       this.buffer.push(patch);
       return;
@@ -116034,17 +116061,39 @@ function applyPatch(rows, patch) {
     }
   }
 }
-function listItems(result) {
+function captureList(result) {
   if (!result.ok) return void 0;
-  if (isRecord27(result.value) && Array.isArray(result.value.items)) return result.value.items.flatMap((item) => {
-    const row = copyRow(item);
-    return row === void 0 ? [] : [row];
-  });
-  if (Array.isArray(result.value)) return result.value.flatMap((item) => {
-    const row = copyRow(item);
-    return row === void 0 ? [] : [row];
-  });
+  if (Array.isArray(result.value)) return { rows: rowsFrom(result.value), shape: { kind: "array" } };
+  if (!isRecord27(result.value)) return void 0;
+  if (Array.isArray(result.value.items)) {
+    return { rows: rowsFrom(result.value.items), shape: { kind: "items", extras: extrasExcept(result.value, "items") } };
+  }
+  if (Array.isArray(result.value.sessions)) {
+    return { rows: rowsFrom(result.value.sessions), shape: { kind: "sessions", extras: extrasExcept(result.value, "sessions") } };
+  }
   return void 0;
+}
+function presentList(shape, rows) {
+  const items = copyRows(rows);
+  if (shape.kind === "array") return { ok: true, value: items };
+  return { ok: true, value: { ...shape.extras, [shape.kind]: items } };
+}
+function extrasExcept(value, key) {
+  const extras = {};
+  for (const [name2, item] of Object.entries(value)) {
+    if (name2 === key || name2 === "__proto__" || name2 === "prototype" || name2 === "constructor") continue;
+    extras[name2] = item;
+  }
+  return extras;
+}
+function rowsFrom(items) {
+  return items.flatMap((item) => {
+    const row = copyRow(item);
+    return row === void 0 ? [] : [row];
+  });
+}
+function isInteractionsForbidden(error62) {
+  return isRecord27(error62) && error62.code === "gateway/interactions-forbidden";
 }
 function copyRows(rows) {
   return rows.map((row) => ({ ...row }));
@@ -116511,7 +116560,7 @@ var HarnessRemoteBridge = class {
       } else if (this.resolveWorkspaceRoot !== void 0 && (WORKSPACE_FILE_READ_ENDPOINTS.has(params.endpoint) || OFFICE_RENDER_ENDPOINTS.has(params.endpoint) || params.endpoint === "workspaceFiles/list" && this.requiresWorkspaceTreeContainment())) {
         nativePayload = await this.assertNativeWorkspaceFileCall(params.endpoint, nativePayload, signal);
       }
-      let nativeResult = params.endpoint === "commands/execute" ? await dispatchCommandForHost(this.gateway, params.payload, signal, this.harnessVersion) : this.terminalCarrier !== void 0 && (params.endpoint === "terminal/write" || params.endpoint === "terminal/resize") ? await this.terminalCarrier.call(params.endpoint, nativePayload, signal) : params.endpoint === "session/list" && this.sessionCatalog?.serves() === true && isFullSessionListPayload(nativePayload) ? await this.sessionCatalog.read(signal) : await this.dispatchWithOfficeFallback(params.endpoint, nativePayload, signal);
+      let nativeResult = params.endpoint === "commands/execute" ? await dispatchCommandForHost(this.gateway, params.payload, signal, this.harnessVersion) : this.terminalCarrier !== void 0 && (params.endpoint === "terminal/write" || params.endpoint === "terminal/resize") ? await this.terminalCarrier.call(params.endpoint, nativePayload, signal) : await this.readSessionList(params.endpoint, nativePayload, signal);
       if (validatedDsBotBody !== void 0 && nativeResult.ok) {
         nativeResult = {
           ...nativeResult,
@@ -116572,6 +116621,13 @@ var HarnessRemoteBridge = class {
     } finally {
       clearTimeout(timer2);
     }
+  }
+  async readSessionList(endpoint, nativePayload, signal) {
+    if (endpoint === "session/list" && this.sessionCatalog?.serves() === true && isFullSessionListPayload(nativePayload)) {
+      const cached2 = await this.sessionCatalog.read(signal);
+      if (cached2.ok) return cached2;
+    }
+    return this.dispatchWithOfficeFallback(endpoint, nativePayload, signal);
   }
   async dispatchWithOfficeFallback(endpoint, nativePayload, signal) {
     const fallbackEndpoint = OFFICE_FALLBACK_ENDPOINT.get(endpoint);
@@ -118291,7 +118347,7 @@ var HostPluginRuntime = class {
         this.schedule,
         uploadBridge === void 0 ? void 0 : (body) => uploadBridge.call({ route: "api/session/uploadFileBinary", body }, true),
         attachmentHostPath,
-        this.attention.createHarnessBridgeObserver(),
+        this.forwardedSessionEvents(),
         this.sessionCatalog
       ) : void 0;
       const fileViewer = new RemoteFileViewerBridge(
@@ -118405,6 +118461,20 @@ var HostPluginRuntime = class {
   localAcpPublish = async () => void 0;
   warnedMissingHostApi = false;
   sessionCatalog;
+  /** Client `$events` frames keep the catalogue current. A none-Peer cannot subscribe itself. */
+  forwardedSessionEvents() {
+    const events = this.attention.createHarnessBridgeObserver();
+    return {
+      ...events,
+      onFrame: (frame) => {
+        events.onFrame(frame);
+        try {
+          this.sessionCatalog.observe(frame);
+        } catch {
+        }
+      }
+    };
+  }
   setTerminalEnabled(enabled) {
     this.terminalEnabled = enabled;
   }
