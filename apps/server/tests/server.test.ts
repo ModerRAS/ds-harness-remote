@@ -34,7 +34,7 @@ import {
   parseLogLevel,
   type LogEntry,
 } from '../src/logger.js'
-import { MAX_ICE_CANDIDATES_PER_CONNECTION, peerKey } from '../src/gateway.js'
+import { HELLO_HARD_CAP_MS, MAX_ICE_CANDIDATES_PER_CONNECTION, helloDeadlineAt, peerKey } from '../src/gateway.js'
 import { parseIceConfig } from '../src/ice.js'
 
 const account = 'owner@example.com', password = 'local-test-password'
@@ -120,7 +120,9 @@ async function connection(options: { hostCapabilities?: string[]; clientCapabili
   const host = await socket(h, options.hostCapabilities === undefined ? {} : { capabilities: options.hostCapabilities })
   const client = await socket(c, options.clientCapabilities === undefined ? {} : { capabilities: options.clientCapabilities })
   const ack = await host.next('hello.ack')
-  expect(ack).toMatchObject({ webrtcEnabled: (options.hostCapabilities ?? fullCapabilities).some(capability => capability === 'transport.lan' || capability === 'transport.p2p') })
+  const offered = options.hostCapabilities ?? fullCapabilities
+  const offeredWebRtc = offered.some(capability => capability === 'transport.lan' || capability === 'transport.p2p' || capability === 'transport.turn')
+  expect(ack).toMatchObject({ webrtcEnabled: app.gateway.turnEnabled && offeredWebRtc })
   expect(ack.capabilities).toEqual(expect.arrayContaining(['transport.relay']))
   await client.next('hello.ack')
   client.send('connect.request', { hostDeviceId: h.deviceId, preferredTransports: options.preferredTransports ?? ['relay'] })
@@ -643,13 +645,13 @@ describe('webrtc signaling and TURN credentials', () => {
     const partial = await socket(await device(), { capabilities: ['transport.p2p', 'transport.relay'] })
     expect(await partial.next('hello.ack')).toMatchObject({
       capabilities: ['transport.p2p', 'transport.relay'],
-      webrtcEnabled: true,
+      webrtcEnabled: false,
       webrtcFallbackTimeoutMs: 3_000,
     })
     const withoutTurn = await socket(await device(), { capabilities: fullCapabilities })
     expect(await withoutTurn.next('hello.ack')).toMatchObject({
       capabilities: ['transport.lan', 'transport.p2p', 'transport.relay'],
-      webrtcEnabled: true,
+      webrtcEnabled: false,
       webrtcFallbackTimeoutMs: 3_000,
     })
     await app.close()
@@ -679,7 +681,7 @@ describe('webrtc signaling and TURN credentials', () => {
     }
     const lan = await socket(await device(), { capabilities: ['transport.lan', 'transport.relay'] })
     expect(await lan.next('hello.ack')).toMatchObject({
-      webrtcEnabled: true,
+      webrtcEnabled: false,
       webrtcFallbackTimeoutMs: 3_000,
     })
   })
@@ -1016,6 +1018,26 @@ describe('gateway hello timeout and diagnostics', () => {
     const ack = await wire.next('hello.ack')
     expect(ack.protocol).toBe(1)
     expect(ack.heartbeatIntervalMs).toBe(25000)
+  })
+
+  it('resets the hello deadline when more bytes arrive and keeps the 60s cap', async () => {
+    expect(helloDeadlineAt(1_000, 0, 5_000)).toBe(6_000)
+    expect(helloDeadlineAt(50_000, 0, 5_000)).toBe(55_000)
+    expect(helloDeadlineAt(58_000, 0, 5_000)).toBe(HELLO_HARD_CAP_MS)
+
+    await app.close()
+    await start(password, [], { helloTimeoutMs: 1000 })
+    const ws = new WebSocket(base.replace('http:', 'ws:') + '/ws/v1/connect')
+    sockets.push(ws)
+    const wire = new Wire(ws)
+    await once(ws, 'open')
+    await new Promise(resolve => setTimeout(resolve, 700))
+    const raw = (ws as WebSocket & { _socket?: { write: (chunk: Buffer) => void } })._socket
+    expect(raw).toBeDefined()
+    raw!.write(Buffer.from([0x81]))
+    await new Promise(resolve => setTimeout(resolve, 700))
+    expect(ws.readyState).toBe(WebSocket.OPEN)
+    expect(wire.messages.filter(message => message.type === 'error')).toHaveLength(0)
   })
 })
 

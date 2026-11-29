@@ -82,6 +82,14 @@ type DroppedLink = { accountKey: string; host: string; client: string; hostKey: 
 type HostAttentionState = { digest?: AttentionDigest; lastRevision: number; tokens: number; lastRefillAt: number }
 
 /** One account must not replace or address another account's socket, even when device ids collide. */
+/** A slow hello may continue while bytes are still arriving, but not past this. */
+export const HELLO_HARD_CAP_MS = 60_000
+
+/** Next absolute deadline for an unfinished hello. `from` is the latest byte time. */
+export function helloDeadlineAt(from: number, acceptedAt: number, helloTimeoutMs: number): number {
+  return Math.min(from + helloTimeoutMs, acceptedAt + HELLO_HARD_CAP_MS)
+}
+
 export function peerKey(accountKey: string, deviceId: string): string {
   return `${accountKey}\u0000${deviceId}`
 }
@@ -597,10 +605,58 @@ export class Gateway {
 
     // Timer cleanup is idempotent: every path (auth, timeout, close) can call
     // it any number of times without leaving a scheduled callback behind.
+    const acceptedAt = Date.now()
+    let reportedTimeoutMs = this.helloTimeoutMs
+    const helloSocket = peerSocket(ws)
+    let watchingHelloBytes = false
+    const onHelloBytes = (): void => {
+      if (state !== 'awaiting_hello') return
+      armHelloDeadline(Date.now())
+    }
     const clearDeadline = (): void => {
-      if (deadline === undefined) return
-      clearTimeout(deadline)
-      deadline = undefined
+      if (deadline !== undefined) {
+        clearTimeout(deadline)
+        deadline = undefined
+      }
+      if (!watchingHelloBytes || helloSocket === undefined) return
+      helloSocket.off('data', onHelloBytes)
+      watchingHelloBytes = false
+    }
+    const armHelloDeadline = (from: number): void => {
+      if (deadline !== undefined) {
+        clearTimeout(deadline)
+        deadline = undefined
+      }
+      const nextAt = helloDeadlineAt(from, acceptedAt, this.helloTimeoutMs)
+      const capped = from + this.helloTimeoutMs > acceptedAt + HELLO_HARD_CAP_MS
+      reportedTimeoutMs = capped ? HELLO_HARD_CAP_MS : this.helloTimeoutMs
+      deadline = setTimeout(() => {
+        deadline = undefined
+        if (state !== 'awaiting_hello') return
+        // Close the door before closing the socket: any hello still in flight is
+        // then discarded by the frame guard instead of authenticating late.
+        state = 'closing'
+        this.logger.warn('ws_hello_timeout', { timeoutMs: reportedTimeoutMs, readyState: ws.readyState })
+        if (ws.readyState === WebSocket.OPEN) {
+          try {
+            const frame = createControlFrame('error', {
+              code: 'HELLO_TIMEOUT',
+              message: `Hello handshake timed out after ${reportedTimeoutMs}ms`,
+              retryable: true,
+            })
+            ws.send(JSON.stringify(frame))
+          } catch (error) {
+            this.logger.warn('ws_hello_timeout_send_failed', { errorName: errorName(error) })
+          }
+        }
+        try {
+          ws.close(4001, 'CONNECTION_FAILED')
+        } catch {
+          // ws might not be closable in some edge states; the grace below terminates it.
+        }
+        terminateSoon(ws)
+      }, Math.max(0, nextAt - Date.now()))
+      deadline.unref()
     }
     const clearGrace = (): void => {
       if (graceTimer === undefined) return
@@ -617,34 +673,11 @@ export class Gateway {
     }
 
     this.logger.debug('ws_connection_accepted', { clientCount: this.wss.clients.size })
-
-    deadline = setTimeout(() => {
-      deadline = undefined
-      if (state !== 'awaiting_hello') return
-      // Close the door before closing the socket: any hello still in flight is
-      // then discarded by the frame guard instead of authenticating late.
-      state = 'closing'
-      this.logger.warn('ws_hello_timeout', { timeoutMs: this.helloTimeoutMs, readyState: ws.readyState })
-      if (ws.readyState === WebSocket.OPEN) {
-        try {
-          const frame = createControlFrame('error', {
-            code: 'HELLO_TIMEOUT',
-            message: `Hello handshake timed out after ${this.helloTimeoutMs}ms`,
-            retryable: true,
-          })
-          ws.send(JSON.stringify(frame))
-        } catch (error) {
-          this.logger.warn('ws_hello_timeout_send_failed', { errorName: errorName(error) })
-        }
-      }
-      try {
-        ws.close(4001, 'CONNECTION_FAILED')
-      } catch {
-        // ws might not be closable in some edge states; the grace below terminates it.
-      }
-      terminateSoon(ws)
-    }, this.helloTimeoutMs)
-    deadline.unref()
+    armHelloDeadline(acceptedAt)
+    if (helloSocket !== undefined) {
+      helloSocket.on('data', onHelloBytes)
+      watchingHelloBytes = true
+    }
 
     let windowStart = Date.now(), frames = 0, bytes = 0, droppedFrames = 0, droppedBytes = 0
     ws.on('error', (error) => {
@@ -732,11 +765,12 @@ export class Gateway {
             clientVersion: safeText(peer.version),
             capabilities: peer.capabilities.filter(capability => typeof capability === 'string' && SAFE_TEXT.test(capability)).slice(0, 8),
           })
-          const webrtcEnabled = peer.capabilities.some(capability =>
+          const offeredWebRtc = peer.capabilities.some(capability =>
             capability === 'transport.lan' || capability === 'transport.p2p' || capability === 'transport.turn')
-          const webrtcFallbackTimeoutMs = webrtcEnabled && !this.turnEnabled
-            ? DIRECT_ONLY_WEBRTC_FALLBACK_TIMEOUT_MS
-            : WEBRTC_FALLBACK_TIMEOUT_MS
+          const webrtcEnabled = this.turnEnabled && offeredWebRtc
+          const webrtcFallbackTimeoutMs = this.turnEnabled
+            ? WEBRTC_FALLBACK_TIMEOUT_MS
+            : DIRECT_ONLY_WEBRTC_FALLBACK_TIMEOUT_MS
           this.send(peer, createControlFrame('hello.ack', {
             protocol: 1,
             serverVersion: 'self-hosted/0.1.0',

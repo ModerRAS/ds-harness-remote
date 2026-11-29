@@ -116,6 +116,8 @@ export function followSnapshotHash(snapshot: {
 export interface FollowResume {
   hash: string
   cursor: number
+  /** When set, a hash mismatch sends only records after `cursor`. */
+  tail?: boolean
 }
 
 /** Replace a snapshot the phone already has with a tiny unchanged marker. */
@@ -132,5 +134,19 @@ export function resumeFollowSnapshot(snapshot: Record<string, unknown>, resume?:
     ...(snapshot.projections === undefined ? {} : { projections: snapshot.projections }),
     ...(snapshot.header === undefined ? {} : { header: snapshot.header }),
     ...(snapshot.assistantStream === undefined ? {} : { assistantStream: snapshot.assistantStream }),
+  }
+}
+
+/** Drop history the phone already summarized. Live frames and unchanged stubs pass through. */
+export function followTailSnapshot(snapshot: Record<string, unknown>, resume?: FollowResume): Record<string, unknown> {
+  if (resume?.tail !== true || snapshot.unchanged === true || !Array.isArray(snapshot.records)) return snapshot
+  return {
+    ...snapshot,
+    records: snapshot.records.filter(record => {
+      if (record === null || typeof record !== 'object') return true
+      const carrier = record as { seq?: unknown; event?: { seq?: unknown } }
+      const seq = typeof carrier.event?.seq === 'number' ? carrier.event.seq : carrier.seq
+      return typeof seq !== 'number' || seq > resume.cursor
+    }),
   }
 }

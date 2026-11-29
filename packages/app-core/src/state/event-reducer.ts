@@ -331,6 +331,7 @@ function addAssistantMessage(current: ChatItem[], data: UnknownRecord, sessionId
     ...(images.length === 0 ? {} : { images }),
     ...(group === undefined ? {} : { replyGroup: group }),
     ...(finalReasoning === undefined ? {} : { reasoning: finalReasoning }),
+    ...(reasoningOutline(data) === undefined ? {} : { outlineReasoning: reasoningOutline(data) }),
   }
   if (streamingIndex >= 0) {
     return current.map((item, index) => index === streamingIndex ? message : item)
@@ -410,6 +411,7 @@ function applyToolCall(
     toolName: name,
     ...(isRecord(data.remoteDetail) && typeof data.remoteDetail.threadId === 'string' && typeof data.remoteDetail.detailId === 'string'
       ? {remoteDetail: {threadId: data.remoteDetail.threadId, detailId: data.remoteDetail.detailId}} : {}),
+    ...(outlineBodyRef(data) === undefined ? {} : { outlineBody: outlineBodyRef(data) }),
     ...(stringValue(data.name) ?? stringValue(data.toolName) ? { toolKey: stringValue(data.name) ?? stringValue(data.toolName) } : {}),
     ...(argumentsText.length > 0 ? { arguments: argumentsText } : {}),
     ...(summary === undefined ? {} : { summary }),
@@ -726,6 +728,27 @@ function messageText(data: UnknownRecord): string {
   return content.flatMap(block => isRecord(block) && block.type === 'text' && typeof block.text === 'string'
     ? [block.text]
     : []).join('\n')
+}
+
+function bodyRef(value: unknown): { seq: number; index: number } | undefined {
+  if (!isRecord(value) || typeof value.seq !== 'number' || typeof value.index !== 'number') return undefined
+  return { seq: value.seq, index: value.index }
+}
+
+function reasoningOutline(data: UnknownRecord): { seq: number; index: number } | undefined {
+  const message = isRecord(data.message) ? data.message : data
+  const content = Array.isArray(message.content) ? message.content : []
+  for (const block of content) {
+    if (!isRecord(block) || block.type !== 'reasoning' || block.outline !== true) continue
+    const ref = bodyRef(block.bodyRef)
+    if (ref !== undefined) return ref
+  }
+  return undefined
+}
+
+function outlineBodyRef(data: UnknownRecord): { seq: number; index: number } | undefined {
+  if (data.outline !== true) return undefined
+  return bodyRef(data.bodyRef)
 }
 
 function messageReasoning(data: UnknownRecord): string {

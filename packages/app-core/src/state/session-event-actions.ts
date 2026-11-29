@@ -12,6 +12,7 @@ import { isAcpManagedBackend } from '../lib/workspace-key'
 import { applyCursorFrame, cursorNativeId, normalizeAcpTodos } from '../services/cursor'
 import type { ChatItem, RemoteSession } from '../types'
 import { applyMuxFrameToMessages, sessionRunningForMuxFrame, settleOrphanedQueuedItems } from './event-reducer'
+import { browseScope, getFollowResume, saveFollowResume, saveSessionMessagesSnapshot } from '../services/browse-memory'
 import { inboxRpcIds, reconcileUserQuestionsProjection } from './message-helpers'
 import type { SessionAccess } from './session-runtime'
 import { acpUnavailableMessage } from './acp-backend-helpers'
@@ -140,6 +141,7 @@ export function createSessionEventActions({ get, set, runtime }: SessionAccess):
         })
         return
       }
+      let changedSession: string | undefined
       set(state => {
         const sessionId = frame.payload.sessionId
         if (frame.payload.type === 'session/projection' && sessionId !== undefined && typeof frame.payload.key === 'string') {
@@ -244,6 +246,7 @@ export function createSessionEventActions({ get, set, runtime }: SessionAccess):
             }
           }
         }
+        if (typeof sessionId === 'string' && nextMessages[sessionId] !== state.messages[sessionId]) changedSession = sessionId
         return {
           messages: nextMessages,
           ...(sessionId === undefined || running === undefined ? {} : {
@@ -265,6 +268,7 @@ export function createSessionEventActions({ get, set, runtime }: SessionAccess):
           ...(releasePrompt ? { busyAction: undefined } : {}),
         }
       })
+      if (changedSession !== undefined) persistLiveSession(get(), changedSession)
     },
 
     handleCodexFrame(frame) {
@@ -431,4 +435,20 @@ function acpPromptFailureMessage(
     return `${fallback} (${code})`
   }
   return resolved
+}
+
+function persistLiveSession(state: AppState, sessionId: string): void {
+  if (state.config?.baseUrl === undefined || state.selectedDevice?.identityKey === undefined) return
+  const list = state.messages[sessionId]
+  if (list === undefined || list.length === 0) return
+  const scope = browseScope(state)
+  saveSessionMessagesSnapshot(scope, sessionId, list)
+  const resume = getFollowResume(scope, sessionId)
+  if (resume === undefined) return
+  let cursor = resume.cursor
+  for (const item of list) {
+    const seq = item.nativeRevisionSeq ?? item.nativeSeq
+    if (typeof seq === 'number' && seq > cursor) cursor = seq
+  }
+  if (cursor !== resume.cursor) saveFollowResume(scope, sessionId, resume.hash, cursor, resume.truncated === true)
 }

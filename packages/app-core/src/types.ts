@@ -286,6 +286,8 @@ export interface ChatMessage extends ChatItemBase {
   /** Native turn identifier used to merge multiple reasoning segments in one reply. */
   replyGroup?: string
   reasoning?: string
+  /** Finished reasoning is still a one-line summary; the body is fetched by this ref. */
+  outlineReasoning?: { seq: number; index: number }
   images?: ChatImage[]
   files?: ChatFile[]
   streaming?: boolean
@@ -390,6 +392,8 @@ export interface ToolActivity extends ChatItemBase {
   /** Complete native tool-result metadata; never truncated into ToolDisplayDetail. */
   uiResultMeta?: unknown
   state: 'running' | 'finished' | 'failed'
+  /** Finished tool body is still a one-line summary; fetched by this ref. */
+  outlineBody?: { seq: number; index: number }
 }
 
 export interface ToolDisplayDetail {

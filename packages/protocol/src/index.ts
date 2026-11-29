@@ -38,7 +38,8 @@ import { z } from 'zod'
 
 export const WEBRTC_RESUME_CAPABILITY = 'transport.webrtc.resume.v1'
 export const RELAY_RESUME_CAPABILITY = 'transport.relay.resume.v1'
-export { RELAY2_CAPABILITY, encodeRelay2Attach, encodeRelay2Ready, encodeRelay2Data, decodeRelay2Frame, followSnapshotHash, resumeFollowSnapshot, type Relay2Attach, type Relay2Frame, type FollowResume } from './relay2.js'
+export { RELAY2_CAPABILITY, encodeRelay2Attach, encodeRelay2Ready, encodeRelay2Data, decodeRelay2Frame, followSnapshotHash, resumeFollowSnapshot, followTailSnapshot, type Relay2Attach, type Relay2Frame, type FollowResume } from './relay2.js'
+export type { OutlineBodyRef, SessionOutlineRequest, SessionOutlineSnapshot, SessionBodiesRequest, SessionBody, SessionBodiesResponse } from './outline.js'
 export const WEBRTC_LEASE_MS = 300_000
 import { SERVER_SHUTDOWN_REASON as SERVER_SHUTDOWN_REASON_NAME } from './close-semantics.js'
 export {

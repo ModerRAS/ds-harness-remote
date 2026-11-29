@@ -44,6 +44,7 @@ import { readPiHistory } from '../services/pi'
 import { saveCodexPermissionPreset } from '../services/storage'
 import * as browseMemoryModule from '../services/browse-memory'
 import { browseKey, browseScope, getCachedSessionMessages, getFollowResume, recordHandoffOrigin, saveFollowResume, saveSessionMessagesSnapshot, updateBrowseEntry, useBrowseMemory } from '../services/browse-memory'
+import { beginOutlineFill, patchOutlineBodies } from '../services/outline-fill'
 import type { AgentBackend, ChatItem, RemoteSession, WorkspaceView } from '../types'
 import { loadSavedCodexPermissions, withBestCodexPermission, withCodexPermissionState } from './codex-session-state'
 import { foldHistory, settleTurnItems } from './event-reducer'
@@ -947,14 +948,70 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
           ? getFollowResume(memoryScope, session.sessionId)
           : undefined
         const parentSessionId = isSubagentSession(session) ? session.parentSessionId : undefined
-        const historyRequest = resume === undefined
-          ? runtime.connection.requireProxy().sessionHistory(session.sessionId, undefined, 16, parentSessionId)
-          : runtime.connection.requireProxy().sessionHistory(session.sessionId, undefined, 16, parentSessionId, resume)
+        const proxy = runtime.connection.requireProxy()
+        let usedOutline = false
+        const historyRequest = (async () => {
+          if (typeof proxy.sessionOutline === 'function') {
+            try {
+              const page = resume === undefined
+                ? await proxy.sessionOutline(session.sessionId, 16, parentSessionId)
+                : await proxy.sessionOutline(session.sessionId, 16, parentSessionId, resume)
+              usedOutline = true
+              return page
+            } catch (error) {
+              const code = (error as { code?: unknown } | null)?.code
+              if (code !== 'METHOD_NOT_ALLOWED' && code !== 'FEATURE_NOT_SUPPORTED') throw error
+            }
+          }
+          return resume === undefined
+            ? proxy.sessionHistory(session.sessionId, undefined, 16, parentSessionId)
+            : proxy.sessionHistory(session.sessionId, undefined, 16, parentSessionId, resume)
+        })()
         const [history, feedback] = await Promise.all([
           historyRequest,
           // Older carriers may not expose feedback; history must remain usable.
-          runtime.connection.requireProxy().messageFeedbackList(session.sessionId).catch(() => undefined),
+          proxy.messageFeedbackList(session.sessionId).catch(() => undefined),
         ])
+        const continueLive = () => {
+          if (!usedOutline || !current() || history.snapshotHash === undefined || history.throughSeq === undefined) return
+          void proxy.sessionHistory(session.sessionId, undefined, 16, parentSessionId, {
+            hash: history.snapshotHash,
+            cursor: history.throughSeq,
+            tail: true,
+          }).then(live => {
+            if (!current() || live.unchanged === true || live.events.length === 0) return
+            const cursor = history.throughSeq ?? -1
+            const extra = foldHistory(live.events, session.sessionId, true).filter(item => {
+              const seq = item.nativeOrderSeq ?? item.nativeSeq
+              return seq === undefined || seq > cursor
+            })
+            set(state => {
+              const prev = state.messages[session.sessionId] ?? []
+              const known = new Set(prev.map(item => item.id))
+              const appended = extra.filter(item => !known.has(item.id))
+              if (appended.length === 0) return {}
+              const next = [...prev, ...appended]
+              if (canPersistSnapshot()) saveSessionMessagesSnapshot(memoryScope, session.sessionId, next)
+              return { messages: { ...state.messages, [session.sessionId]: next } }
+            })
+          }).catch(() => undefined)
+        }
+        const fillBodies = () => {
+          if (!usedOutline || !current()) return
+          beginOutlineFill(session.sessionId, get().messages[session.sessionId] ?? [], items => (
+            proxy.sessionBodies(session.sessionId, items, parentSessionId)
+          ), bodies => {
+            if (!current() || bodies.length === 0) return
+            set(state => {
+              const list = state.messages[session.sessionId]
+              if (list === undefined) return {}
+              const next = patchOutlineBodies(list, bodies)
+              if (next === undefined) return {}
+              if (canPersistSnapshot()) saveSessionMessagesSnapshot(memoryScope, session.sessionId, next)
+              return { messages: { ...state.messages, [session.sessionId]: next } }
+            })
+          })
+        }
         if (!current()) return
         // The follow snapshot's projections were emitted synchronously inside
         // sessionHistory — apply queued frames before reading them below, or the
@@ -969,6 +1026,8 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
             historyHasMore: history.hasMore === true || (showingDiskCache && resume?.truncated === true),
             ...(oldest === undefined ? {} : { oldestLoadedSeq: oldest }),
           })
+          fillBodies()
+          continueLive()
           return
         }
         const ratings = feedback === undefined ? undefined : new Map(feedback.map(row => [row.messageId, row.rating]))
@@ -1042,6 +1101,8 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
             busyAction: undefined,
           }
         })
+        fillBodies()
+        continueLive()
         void runtime.refreshSessionModels(session.sessionId)
       }
       try {
@@ -2020,9 +2081,20 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
       }
       set({ historyLoadingOlder: true })
       try {
+        const proxy = runtime.connection.requireProxy()
+        const parentSessionId = isSubagentSession(session) ? session.parentSessionId : undefined
         const page = session.backend === 'codex'
           ? await readCodexHistoryPage(runtime.connection.requireCodex(), codexThreadId(session), beforeSeq, 60)
-          : await runtime.connection.requireProxy().sessionHistory(session.sessionId, beforeSeq, 60, isSubagentSession(session) ? session.parentSessionId : undefined)
+          : await (async () => {
+            if (typeof proxy.sessionOutline !== 'function') return proxy.sessionHistory(session.sessionId, beforeSeq, 60, parentSessionId)
+            try {
+              return await proxy.sessionOutline(session.sessionId, 60, parentSessionId, undefined, beforeSeq)
+            } catch (error) {
+              const code = (error as { code?: unknown } | null)?.code
+              if (code !== 'METHOD_NOT_ALLOWED' && code !== 'FEATURE_NOT_SUPPORTED') throw error
+              return proxy.sessionHistory(session.sessionId, beforeSeq, 60, parentSessionId)
+            }
+          })()
         if (!current()) return
         const items = foldHistory(page.events, session.sessionId, true)
         const older = oldestSeq(page.events)
@@ -2037,6 +2109,20 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
             historyLoadingOlder: false,
           } : {}),
         }))
+        if (session.backend !== 'codex' && typeof proxy.sessionOutline === 'function') {
+          beginOutlineFill(session.sessionId, get().messages[session.sessionId] ?? [], items => (
+            proxy.sessionBodies(session.sessionId, items, parentSessionId)
+          ), bodies => {
+            if (!current() || bodies.length === 0) return
+            set(state => {
+              const list = state.messages[session.sessionId]
+              if (list === undefined) return {}
+              const next = patchOutlineBodies(list, bodies)
+              if (next === undefined) return {}
+              return { messages: { ...state.messages, [session.sessionId]: next } }
+            })
+          })
+        }
       } catch (error) {
         if (!current()) return
         set(state => state.selectedSession?.sessionId === session.sessionId

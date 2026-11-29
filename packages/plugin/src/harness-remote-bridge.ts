@@ -1,4 +1,5 @@
 import { compactHistory } from './compact-history.js'
+import { OutlineRecordCache, readSessionBodies, readSessionOutline } from './session-outline.js'
 import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { lstat, realpath, stat } from 'node:fs/promises'
@@ -24,6 +25,7 @@ import {
   MAX_HARNESS_API_TRANSFER_BYTES,
   MAX_SECURE_MESSAGE_BYTES,
   TRANSFER_IDLE_MS,
+  followTailSnapshot,
   resumeFollowSnapshot,
   type FollowResume,
 } from '@dsh-remote/protocol'
@@ -185,6 +187,8 @@ export const HARNESS_REMOTE_ALLOWLIST = [
   'session/control',
   'session/create',
   'session/follow',
+  'session/outline',
+  'session/bodies',
   'session/fork',
   'session/list',
   'session/events',
@@ -343,6 +347,7 @@ export class HarnessRemoteBridge {
   private readonly incomingTransfers = new Map<string, IncomingTransfer>()
   private readonly outgoingTransfers = new Map<string, OutgoingTransfer>()
   private readonly messageFiles = new MessageFileAttachments()
+  private readonly outlineRecords = new OutlineRecordCache()
   private warnedMissingRemoteEvents = false
 
   private readonly terminalCarrier: TerminalCarrierCompat | undefined
@@ -370,6 +375,12 @@ export class HarnessRemoteBridge {
       return { ok: true, value: await this.uploadAttachment(payload.args) }
     }
     this.assertAllowed(params.endpoint)
+    if (params.endpoint === 'session/outline' || params.endpoint === 'session/bodies') {
+      const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(DEFAULT_CALL_TIMEOUT_MS)])
+      return params.endpoint === 'session/outline'
+        ? readSessionOutline(this.gateway, params.payload, signal, this.outlineRecords)
+        : readSessionBodies(this.gateway, params.payload, signal, this.outlineRecords)
+    }
     if (TERMINAL_STREAMS.has(params.endpoint)) throw new RpcError('METHOD_NOT_ALLOWED', 'Use a stream for this terminal endpoint.')
     if (params.endpoint === 'speech/follow') throw new RpcError('METHOD_NOT_ALLOWED', 'Use a stream for this speech endpoint.')
     if (params.endpoint === 'dsBot/feed') throw new RpcError('METHOD_NOT_ALLOWED', 'Use a stream for this DS Bot feed endpoint.')
@@ -747,6 +758,9 @@ export class HarnessRemoteBridge {
     if (params.endpoint === 'dsBot/call') {
       throw new RpcError('METHOD_NOT_ALLOWED', 'This DS Bot endpoint is not a stream.')
     }
+    if (params.endpoint === 'session/outline' || params.endpoint === 'session/bodies') {
+      throw new RpcError('METHOD_NOT_ALLOWED', 'Use a call for this session endpoint.')
+    }
     if (TERMINAL_STREAMS.has(params.endpoint)) this.terminal.check(params.endpoint, params.payload)
     if (this.streams.has(params.streamId)) throw new RpcError('REQUEST_CONFLICT', 'The Harness Remote stream is already open.')
     if (this.streams.size >= MAX_ACTIVE_STREAMS) {
@@ -957,7 +971,7 @@ export class HarnessRemoteBridge {
           }
         }
         const sent = historyFollow && this.compactHistoryEnabled && isCompactSnapshot(value) ? compactHistory(value) : value
-        const resumed = historyFollow && isRecord(sent) ? resumeFollowSnapshot(sent, resume) : sent
+        const resumed = historyFollow && isRecord(sent) ? followTailSnapshot(resumeFollowSnapshot(sent, resume), resume) : sent
         const frame: HarnessRemoteFrameData = {
           streamId,
           hasValue: true,
@@ -1826,7 +1840,7 @@ function takeFollowResume(payload: unknown): { payload: unknown; resume?: Follow
   const { resume, ...rest } = request
   const next = { ...payload, args: { ...payload.args, request: rest } }
   if (!isRecord(resume) || typeof resume.hash !== 'string' || typeof resume.cursor !== 'number') return { payload: next }
-  return { payload: next, resume: { hash: resume.hash, cursor: resume.cursor } }
+  return { payload: next, resume: { hash: resume.hash, cursor: resume.cursor, ...(resume.tail === true ? { tail: true } : {}) } }
 }
 
 function isCompactSnapshot(value: unknown): boolean {

@@ -905,6 +905,54 @@ export class HarnessAlphaClient {
   }
 
   /**
+   * Framework snapshot. The Host plugin reads the full page locally and returns
+   * one-line reasoning and tool bodies. Live follow stays on `sessionHistory`.
+   */
+  async sessionOutline(sessionId: string, maxMessages = 16, parentSessionId?: string, resume?: FollowResume, beforeSeq?: number): Promise<HarnessSessionHistoryPage> {
+    const snapshot = await this.callValue<Record<string, unknown>>('session/outline', {
+      request: {
+        address: this.sessionAddress(sessionId, parentSessionId),
+        maxMessages,
+        ...(beforeSeq === undefined ? {} : { beforeSeq }),
+        ...(resume === undefined ? {} : { resume }),
+      },
+    })
+    const hash = typeof snapshot.snapshotHash === 'string' ? snapshot.snapshotHash : undefined
+    const cursor = typeof snapshot.throughSeq === 'number'
+      ? snapshot.throughSeq
+      : typeof snapshot.cursor === 'number' ? snapshot.cursor : undefined
+    if (snapshot.unchanged === true) {
+      return {
+        events: [],
+        hasMore: snapshot.hasMore === true,
+        ...(cursor === undefined ? {} : { throughSeq: cursor }),
+        unchanged: true,
+        ...(hash === undefined ? {} : { snapshotHash: hash }),
+      }
+    }
+    return {
+      events: historyEntriesFromRecords(Array.isArray(snapshot.records) ? snapshot.records : []),
+      hasMore: snapshot.hasMore === true,
+      ...(cursor === undefined ? {} : { throughSeq: cursor }),
+      ...(hash === undefined ? {} : { snapshotHash: hash }),
+    }
+  }
+
+  async sessionBodies(sessionId: string, items: ReadonlyArray<{ seq: number; index: number }>, parentSessionId?: string): Promise<Array<{ seq: number; index: number; text: string }>> {
+    const value = await this.callValue<{ bodies?: unknown }>('session/bodies', {
+      request: {
+        address: this.sessionAddress(sessionId, parentSessionId),
+        items: items.slice(0, 4),
+      },
+    })
+    const bodies = Array.isArray(value.bodies) ? value.bodies : []
+    return bodies.flatMap(item => {
+      if (!isRecord(item) || typeof item.seq !== 'number' || typeof item.index !== 'number' || typeof item.text !== 'string') return []
+      return [{ seq: item.seq, index: item.index, text: item.text }]
+    })
+  }
+
+  /**
    * Read another session's recent history without closing or displacing the
    * currently followed session stream.
    */

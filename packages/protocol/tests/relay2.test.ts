@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
-import { decodeRelay2Frame, encodeRelay2Attach, encodeRelay2Data, encodeRelay2Ready, followSnapshotHash, resumeFollowSnapshot } from '../src/index.js'
+import { decodeRelay2Frame, encodeRelay2Attach, encodeRelay2Data, encodeRelay2Ready, followSnapshotHash, followTailSnapshot, resumeFollowSnapshot } from '../src/index.js'
 import { sha256 } from '../src/sha256.js'
 
 describe('relay2', () => {
@@ -33,5 +33,12 @@ describe('relay2', () => {
       projections: { values: { inbox: [1] } },
     })
     expect(resumeFollowSnapshot({ ...snapshot, records: [{ seq: 5 }] }, { hash, cursor: 4 }).unchanged).toBeUndefined()
+  })
+
+  it('sends only records after the cursor when a tail resume misses', () => {
+    const snapshot = { type: 'snapshot', records: [{ seq: 2, text: '旧' }, { seq: 6, text: '新' }] }
+    expect(followTailSnapshot(snapshot, { hash: 'ab'.repeat(32), cursor: 4, tail: true }).records).toEqual([{ seq: 6, text: '新' }])
+    expect(followTailSnapshot({ ...snapshot, unchanged: true }, { hash: 'ab'.repeat(32), cursor: 4, tail: true })).toEqual({ ...snapshot, unchanged: true })
+    expect(followTailSnapshot(snapshot, { hash: 'ab'.repeat(32), cursor: 4 }).records).toEqual(snapshot.records)
   })
 })

@@ -22,6 +22,7 @@ import Svg, { Path } from 'react-native-svg'
 import { parseHandoffMessage, type ParsedHandoffMessage } from '../../lib/handoff-context'
 import { strings as zhCN } from '../../locales/i18n'
 import { foldHistory, hasVisibleMessageText } from '../../state/event-reducer'
+import { prioritizeOutlineBody } from '../../services/outline-fill'
 import { readToolHistoryDetail, useAppStore } from '../../state/store'
 import { formatQuoteDraftSnippet } from '../../ui/quote-helpers'
 import { IconChecklistOutline, IconCheckOutline, IconCopyOutline, IconDatabaseOutline } from '../../ui/dsh-icons'
@@ -910,7 +911,10 @@ function ReasoningDisclosure({ item }: { item: ChatMessage }) {
         accessibilityLabel={`${actionLabel}。${preview}`}
         accessibilityState={{ expanded }}
         hitSlop={{ top: 7, bottom: 7 }}
-        onPress={() => setExpanded(value => !value)}
+        onPress={() => {
+          if (!expanded && item.outlineReasoning !== undefined) prioritizeOutlineBody(item.sessionId, item.outlineReasoning)
+          setExpanded(value => !value)
+        }}
         style={({ pressed }) => [styles.reasoningHeader, pressed && styles.reasoningHeaderPressed]}
       >
         <View style={styles.processIcon}>
@@ -954,7 +958,7 @@ function ToolRow({ item: original, compact }: { item: ToolActivity; compact: boo
   const stateText = item.state === 'running' ? zhCN.status.running : item.state === 'failed' ? zhCN.chat.failed : zhCN.chat.completed
   const detail = processDetail(item)
   const name = toolDisplayName(item)
-  const hasDetail = (item.callDetail !== undefined || item.resultDetail !== undefined || item.remoteDetail !== undefined)
+  const hasDetail = (item.callDetail !== undefined || item.resultDetail !== undefined || item.remoteDetail !== undefined || item.outlineBody !== undefined)
   return (
     <View style={[styles.toolCard, expanded && styles.toolCardExpanded]}>
       <Pressable
@@ -962,7 +966,11 @@ function ToolRow({ item: original, compact }: { item: ToolActivity; compact: boo
         accessibilityLabel={hasDetail ? (expanded ? zhCN.chat.toolCollapse(name) : zhCN.chat.toolExpand(name)) : undefined}
         accessibilityState={hasDetail ? { expanded } : undefined}
         disabled={!hasDetail}
-        onPress={() => {if (!expanded) void loadDetail(); setExpanded(value => !value)}}
+        onPress={() => {
+          if (!expanded && item.outlineBody !== undefined) prioritizeOutlineBody(item.sessionId, item.outlineBody)
+          if (!expanded) void loadDetail()
+          setExpanded(value => !value)
+        }}
         style={({ pressed }) => [styles.toolRow, pressed && hasDetail && styles.toolRowPressed]}
       >
         <View style={styles.toolIcon}>

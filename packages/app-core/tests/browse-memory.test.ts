@@ -348,3 +348,18 @@ it('excludes approval items and handles from message snapshots and legacy hydrat
   const c = await load()
   expect(c.getCachedSessionMessages(scope, 's-approval')?.map(item => item.kind)).toEqual(['message', 'tool'])
 })
+
+it('keeps the session cache and follow cursor when the connection drops', async () => {
+  const memory = await load()
+  const scope = memory.browseScope({ config: { baseUrl: 'https://example.com', account: 'a' }, selectedDevice: { deviceId: 'host', identityKey: 'key' } } as never)
+  const hash = 'ab'.repeat(32)
+  memory.saveSessionMessagesSnapshot(scope, 's1', [{
+    id: 'm1', kind: 'message', role: 'assistant', sessionId: 's1', text: '可见', reasoning: '一行', createdAt: 1,
+    outlineReasoning: { seq: 4, index: 0 },
+  }] as never)
+  memory.saveFollowResume(scope, 's1', hash, 4)
+  await memory.flushBrowseMemory()
+  const restored = await load()
+  expect(restored.getCachedSessionMessages(scope, 's1')).toMatchObject([{ text: '可见', outlineReasoning: { seq: 4, index: 0 } }])
+  expect(restored.getFollowResume(scope, 's1')).toEqual({ hash, cursor: 4 })
+})
