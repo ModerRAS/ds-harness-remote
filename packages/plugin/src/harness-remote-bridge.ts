@@ -40,6 +40,7 @@ import type { LocalTypertGateway, TypertRpcResult } from './typert-gateway-contr
 import { isMessageFilePath, MessageFileAttachments, type MessageFileAttachment } from './message-file-attachment.js'
 import { CodexWorkspaceBridge } from './codex-workspace-bridge.js'
 import { BOT_REMOTE_OPERATION_SET, sanitizeBotRequestBody, sanitizeBotResponseJson } from './plugin-route-bridge.js'
+import { HarnessSessionCatalog, isFullSessionListPayload } from './session-list-cache.js'
 import { compareVersions } from './version-compare.js'
 
 type PublishRemoteFrame = (
@@ -364,6 +365,7 @@ export class HarnessRemoteBridge {
     private readonly uploadAttachment?: (body: unknown) => Promise<unknown>,
     private readonly attachmentHostPath?: (ref: MessageFileAttachment) => string | undefined,
     private readonly forwardedEventsObserver?: HarnessForwardedEventsObserver,
+    private readonly sessionCatalog?: HarnessSessionCatalog,
   ) {
     this.terminalCarrier = usesDuplexTerminal(harnessVersion) ? new TerminalCarrierCompat(gateway) : undefined
   }
@@ -471,7 +473,9 @@ export class HarnessRemoteBridge {
         ? await dispatchCommandForHost(this.gateway, params.payload, signal, this.harnessVersion)
         : this.terminalCarrier !== undefined && (params.endpoint === 'terminal/write' || params.endpoint === 'terminal/resize')
           ? await this.terminalCarrier.call(params.endpoint, nativePayload, signal)
-          : await this.dispatchWithOfficeFallback(params.endpoint, nativePayload, signal)
+          : params.endpoint === 'session/list' && this.sessionCatalog?.serves() === true && isFullSessionListPayload(nativePayload)
+            ? await this.sessionCatalog.read(signal)
+            : await this.dispatchWithOfficeFallback(params.endpoint, nativePayload, signal)
       if (validatedDsBotBody !== undefined && nativeResult.ok) {
         nativeResult = {
           ...nativeResult,
