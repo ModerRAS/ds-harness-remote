@@ -1,6 +1,6 @@
 import { runScenarios } from '../../../scripts/test-scenarios.mjs'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createEvent, createRpcError, createRpcResponse, encodeMessage, REMOTE_COMPACTION_CAPABILITY } from '@dsh-remote/protocol'
+import { createEvent, createRpcError, createRpcResponse, encodeMessage, followSnapshotHash, REMOTE_COMPACTION_CAPABILITY } from '@dsh-remote/protocol'
 import { BaseTransport } from '@dsh-remote/webrtc'
 import {
   CodexRemoteClient,
@@ -1787,15 +1787,21 @@ describe('HarnessAlphaClient', () => {
     const activeHistory = client.sessionHistory('active-session')
     await vi.waitFor(() => expect(core.streamIdFor('session/follow')).toBeTruthy())
     const activeStreamId = core.streamIdFor('session/follow')
+    const activeSnapshot = { type: 'snapshot', cursor: 4, records: [], hasMore: false, projections: { asOfSeq: 4, values: {} } }
     core.emit({
       event: 'harness.remote.frame',
       data: {
         streamId: activeStreamId,
         hasValue: true,
-        value: { type: 'snapshot', cursor: 4, records: [], hasMore: false, projections: { asOfSeq: 4, values: {} } },
+        value: activeSnapshot,
       },
     })
-    await expect(activeHistory).resolves.toEqual({ events: [], hasMore: false, throughSeq: 4 })
+    await expect(activeHistory).resolves.toEqual({
+      events: [],
+      hasMore: false,
+      throughSeq: 4,
+      snapshotHash: followSnapshotHash(activeSnapshot),
+    })
 
     const readOnly = await client.sessionReadOnlyHistory('other-session', 60)
     expect(readOnly).toEqual({
