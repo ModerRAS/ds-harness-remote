@@ -62,17 +62,19 @@ function snapshot() {
 describe('session outline', () => {
   it('keeps a single short line and the tool name', () => {
     const projected = projectOutline(snapshot())
-    const assistant = projected.records[1]!.event.data.message.content
-    expect(assistant[1]).toEqual({ type: 'text', text: '可见回复' })
-    expect(assistant[0].text.length).toBeLessThanOrEqual(120)
-    expect(assistant[0].text.includes('\n')).toBe(false)
-    expect(assistant[0].bodyRef).toEqual({ seq: 2, index: 0 })
+    const message = projected.records[1]!.event.data.message
+    if (message === undefined) throw new Error('missing assistant')
+    const line = message.content[0] as Record<string, unknown>
+    expect(message.content[1]).toEqual({ type: 'text', text: '可见回复' })
+    expect(String(line.text).length).toBeLessThanOrEqual(120)
+    expect(String(line.text).includes('\n')).toBe(false)
+    expect(line.bodyRef).toEqual({ seq: 2, index: 0 })
     expect(outlineLine(reasoning).length).toBe(120)
-    const tool = projected.records[2]!.event.data
+    const tool = projected.records[2]!.event.data as Record<string, unknown>
     expect(tool.name).toBe('read_file')
     expect(tool.state).toBe('finished')
     expect(tool.arguments).toBeUndefined()
-    expect(tool.summary.length).toBeLessThanOrEqual(120)
+    expect(String(tool.summary).length).toBeLessThanOrEqual(120)
     expect(tool.bodyRef).toEqual({ seq: 3, index: 0 })
     expect(projected.records[3]!.event.data.arguments).toBe('y'.repeat(300))
   })
