@@ -39,6 +39,7 @@ import { HostServerConnection } from './server-connection.js'
 import { ServerCredentialStore } from './server-credentials.js'
 import type { MessageFileAttachment } from './message-file-attachment.js'
 import { dispatchCommandForHost, HarnessRemoteBridge, type ScheduleCreateService } from './harness-remote-bridge.js'
+import { HarnessSessionCatalog } from './session-list-cache.js'
 import { readCompactionConfirmation, RemoteCompactionOperations } from './remote-compaction-operations.js'
 import type { PluginRouteDispatcher } from './plugin-route-bridge.js'
 import { PluginRouteBridge } from './plugin-route-bridge.js'
@@ -109,6 +110,7 @@ export class HostPluginRuntime {
   private localAcpPeer?: AcpPeerBridge
   private localAcpPublish: PublishAcpFrame = async () => undefined
   private warnedMissingHostApi = false
+  private readonly sessionCatalog: HarnessSessionCatalog
 
   constructor(
     private readonly config: ResolvedConfig,
@@ -128,6 +130,7 @@ export class HostPluginRuntime {
   ) {
     this.terminalEnabled = config.terminal.enabled
     this.loopbackPorts = [...config.loopback.ports]
+    this.sessionCatalog = new HarnessSessionCatalog(localGateway)
     this.attention = new HostAttentionTracker({
       localGateway,
       onDigest: digest => this.serverConnection?.publishAttentionDigest(digest),
@@ -213,11 +216,13 @@ export class HostPluginRuntime {
               () => harnessSessionGeneration(this.harnessVersion) === 'v3',
               threadId => this.codex.resolveThreadWorkspace(context.connectionId, threadId),
               sessionId => this.acp.resolveUploadWorkspace(context.connectionId, sessionId),
+              this.sessionCatalog,
             ),
             this.schedule,
             uploadBridge === undefined ? undefined : body => uploadBridge.call({ route: 'api/session/uploadFileBinary', body }, true),
             attachmentHostPath,
-            this.attention.createHarnessBridgeObserver(),
+            this.forwardedSessionEvents(),
+            this.sessionCatalog,
           )
         : undefined
       const fileViewer = new RemoteFileViewerBridge(
@@ -257,6 +262,7 @@ export class HostPluginRuntime {
           () => harnessSessionGeneration(this.harnessVersion) === 'v3',
           threadId => this.codex.resolveThreadWorkspace(context.connectionId, threadId),
           sessionId => this.acp.resolveUploadWorkspace(context.connectionId, sessionId),
+          this.sessionCatalog,
         ), undefined, context.transportMode, Date.now, this.uploadBudget, context.memberRelayUpload)
       const workspaceGit = new WorkspaceGitHost(resolveSessionWorkspaceRoot(
         peerGateway,
@@ -264,6 +270,7 @@ export class HostPluginRuntime {
         threadId => this.codex.resolveThreadWorkspace(context.connectionId, threadId),
         sessionId => this.acp.resolveUploadWorkspace(context.connectionId, sessionId),
         () => workspaceFileFailure('WORKSPACE_UNAVAILABLE', 'The session workspace is unavailable.', 'authority-unavailable'),
+        this.sessionCatalog,
       ))
       const lanUpload = context.peerIdentityKey && context.transportMode ? new LanUploadHost(workspaceUpload, {
         connectionId: context.connectionId, peerIdentityKey: context.peerIdentityKey,
@@ -305,6 +312,22 @@ export class HostPluginRuntime {
     }, this.logger)
     if (config.serverUrl !== undefined) {
       this.serverApi = new HostServerApi(config.serverUrl, new ServerCredentialStore(identities.directory), fetch, 'host', config.httpServerAllowlist)
+    }
+  }
+
+  /** Client `$events` frames keep the catalogue current. A none-Peer cannot subscribe itself. */
+  private forwardedSessionEvents() {
+    const events = this.attention.createHarnessBridgeObserver()
+    return {
+      ...events,
+      onFrame: (frame: unknown) => {
+        events.onFrame(frame)
+        try {
+          this.sessionCatalog.observe(frame)
+        } catch {
+          // Catalogue maintenance must not fail the forwarded event stream.
+        }
+      },
     }
   }
 
@@ -375,6 +398,7 @@ export class HostPluginRuntime {
     }
     this.attention.start(attentionHarnessVersion)
     this.attention.startBotFeed()
+    this.sessionCatalog.start()
   }
 
   attentionTracker(): HostAttentionTracker {
@@ -638,6 +662,7 @@ export class HostPluginRuntime {
   async close(): Promise<void> {
     if (this.closed) return
     this.closed = true
+    await this.sessionCatalog.stop()
     this.pairing?.close()
     await this.attention.close()
     await this.serverConnection?.stop()
