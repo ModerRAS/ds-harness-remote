@@ -30,7 +30,6 @@ export function createConnectionActions({ get, set, runtime }: SessionAccess): P
       ++runtime.sessionLoadGeneration
       runtime.sessionReadAbort?.abort()
       runtime.clearHarnessCatalogSync()
-      sessionFileStatCache.clear()
       const memory = useBrowseMemory.getState()
       const scope = browseScope({...get(), selectedDevice: device})
       const cached = device.trusted ? memory.catalogs[scope] : undefined
@@ -39,13 +38,14 @@ export function createConnectionActions({ get, set, runtime }: SessionAccess): P
         if (item.backend !== undefined) registerAcpBackendId(item.backend)
       }
       const sameHost = get().selectedDevice?.deviceId === device.deviceId
+      const recovering = sameHost && get().connection.phase === 'reconnecting'
+      if (!recovering) sessionFileStatCache.clear()
       if (!sameHost) {
         runtime.webRtcFallbackStreak = 0
         void useAttentionStore.getState().detachConnection()
       }
       // reconnect() marks recovery before delegating here. A direct connect starts
       // a new usage lifecycle even when choosing the same Host again.
-      const recovering = sameHost && get().connection.phase === 'reconnecting'
       // In-memory catalogs belong to one Host; keep them only across its reconnect.
       set(state => ({
         ...(!recovering ? { currentWorkSessionIds: [] } : {}),

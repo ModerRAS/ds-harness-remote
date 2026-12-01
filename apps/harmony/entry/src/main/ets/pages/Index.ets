@@ -717,6 +717,15 @@ struct Index {
     // 重连文案原来只用于给状态点染色，用户看不到「几秒后重连第几次」。
     this.reconnectNotice = this.runtime.reconnectStatus;
     this.reconnecting = this.runtime.reconnecting;
+    if (wasReconnecting && !this.reconnecting) {
+      const failed: string[] = this.images.dropFailures();
+      for (const src of failed) {
+        this.loadMdImage(src);
+      }
+      if (failed.length > 0) {
+        this.imageVersion = this.imageVersion + 1;
+      }
+    }
     if (this.terminalOpen && (this.reconnecting || this.phase !== PHASE_CHAT
       || this.currentSessionId !== this.terminalSessionId)) {
       this.closeTerminalPage();
@@ -9011,6 +9020,17 @@ class MarkdownImageCache {
     this.pending.delete(key);
     this.failures.delete(key);
     this.pixels.delete(key);
+  }
+
+  /** 断线留下的失败可以在新连接上再试。已经解码的图留着。 */
+  dropFailures(): string[] {
+    const keys: string[] = [];
+    this.failures.forEach((_reason: string, key: string) => {
+      keys.push(key);
+    });
+    this.failures.clear();
+    this.pending.clear();
+    return keys;
   }
 }
 

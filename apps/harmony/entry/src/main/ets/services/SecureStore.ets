@@ -46,6 +46,7 @@ const KEY_SECRET_MASK = 'dshremote.secretMask.v1';
 // guarded by the device lock credential and (with SyncType.NEVER) never leaves this device.
 const ASSET_ALIAS_CREDENTIALS = 'dshremote.credentials.v1';
 const ASSET_ALIAS_HOST_PINS = 'dshremote.hostPins.v1';
+const ASSET_ALIAS_MEDIA_KEY = 'dshremote.media-key.v1';
 
 /** Per-identity alias: the private key is bound to one device identity. */
 function identitySecretAlias(deviceId: string): string {
@@ -399,6 +400,17 @@ export class SecureStore {
       // Malformed store: start from an empty alias map.
     }
     return result;
+  }
+
+  /** 图片缓存的加密密钥。只放系统资产库，读不到就不落密文。 */
+  async loadOrCreateMediaKey(): Promise<string | undefined> {
+    const existing: string | undefined = await this.readSecretQuiet(ASSET_ALIAS_MEDIA_KEY);
+    if (existing !== undefined && existing.length > 0) {
+      return existing;
+    }
+    const created: string = toBase64Url(randomBytes(32));
+    const saved: boolean = await this.writeSecretVerified(ASSET_ALIAS_MEDIA_KEY, created);
+    return saved ? created : undefined;
   }
 
   async saveDeviceAliases(aliases: Record<string, string>): Promise<void> {

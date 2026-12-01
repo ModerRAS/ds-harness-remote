@@ -183,14 +183,28 @@ export class TypertGatewaySwitch {
   /** Keep the selected authority after transport loss; only explicit exit returns local. */
   disconnectRemote(): void {
     if (this.remoteInvoke === undefined) return
+    const previous = this.remoteTarget
     const error = () => Object.assign(new Error('The Remote connection was lost. Reconnect to continue.'), {
       isDSHRemoteError: true as const,
       code: 'remote/disconnected',
       details: {},
     })
+    const disconnected = { ok: false as const, error: { code: 'remote/disconnected', message: error().message, details: {} } }
+    // Official DSH asks for images by their durable id. Keep that one read on
+    // the gateway that still holds the bytes; every other call stays failed.
     this.remoteTarget = {
-      invoke: async () => { throw error() },
-      dispatch: async () => ({ ok: false, error: { code: 'remote/disconnected', message: error().message, details: {} } }),
+      invoke: async request => {
+        if (previous !== undefined && `${request.namespace}/${request.method}` === 'session/attachment') {
+          return previous.invoke(request)
+        }
+        throw error()
+      },
+      dispatch: async (endpoint, payload, signal) => {
+        if (previous !== undefined && endpoint === 'session/attachment') {
+          return previous.dispatch(endpoint, payload, signal)
+        }
+        return disconnected
+      },
       open: async () => { throw error() },
     }
     this.remoteInvoke = this.remoteTarget.invoke

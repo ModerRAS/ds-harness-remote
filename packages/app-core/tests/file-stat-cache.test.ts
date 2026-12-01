@@ -35,6 +35,21 @@ describe('FileStatCache', () => {
     expect(fetcher).toHaveBeenCalledTimes(1)
   })
 
+  it('keeps a successful size across connection generations and retries a transport failure', async () => {
+    const cache = new FileStatCache()
+    const fetcher = vi.fn(async () => ({ absolutePath: '/ws/a.pdf', version: 'v1', bytes: 9 }))
+    expect(await cache.lookup(1, 's1', 'a.pdf', fetcher)).toEqual({ status: 'ok', bytes: 9 })
+    expect(await cache.lookup(2, 's1', 'a.pdf', fetcher)).toEqual({ status: 'ok', bytes: 9 })
+    expect(fetcher).toHaveBeenCalledTimes(1)
+
+    const failing = vi.fn(async () => {
+      throw Object.assign(new Error('closed'), { code: 'TRANSPORT_CLOSED' })
+    })
+    expect(await cache.lookup(2, 's1', 'b.pdf', failing)).toEqual({ status: 'missing' })
+    expect(await cache.lookup(2, 's1', 'b.pdf', failing)).toEqual({ status: 'missing' })
+    expect(failing).toHaveBeenCalledTimes(2)
+  })
+
   it('bounds concurrent stat calls to 3 and resolves queued entries cleanly on clear()', async () => {
     const cache = new FileStatCache()
     let active = 0

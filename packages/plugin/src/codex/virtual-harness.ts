@@ -813,6 +813,12 @@ export class CodexVirtualHarness implements RemoteTypertGatewayTarget {
     return success({ accepted: true })
   }
 
+  private cachedImage(request: JsonRecord, cached: JsonRecord, data: string): unknown {
+    const requested = record(request.attachment)
+    const attachment = string(requested.attachmentId) === string(cached.attachmentId) ? requested : cached
+    return success({ attachment, data })
+  }
+
   private async attachment(request: JsonRecord, signal: AbortSignal): Promise<unknown> {
     const sessionId = requiredString(request.sessionId, 'sessionId')
     // 0.2.2 sends the full ImageAttachmentRef; older clients send only its id.
@@ -825,12 +831,12 @@ export class CodexVirtualHarness implements RemoteTypertGatewayTarget {
     }
     nativeThreadId(sessionId)
     const cached = this.imageAttachments.get(attachmentId)
-    if (cached?.sessionId === sessionId) return success({ attachment: cached.attachment, data: cached.data })
+    if (cached?.sessionId === sessionId) return this.cachedImage(request, cached.attachment, cached.data)
 
     await this.hydrateImageAttachments(sessionId, signal)
     const hydrated = this.imageAttachments.get(attachmentId)
     return hydrated?.sessionId === sessionId
-      ? success({ attachment: hydrated.attachment, data: hydrated.data })
+      ? this.cachedImage(request, hydrated.attachment, hydrated.data)
       : failure('attachment-error', 'The CodeX image is not available in this virtual Session.', { reason: 'not-referenced' })
   }
 

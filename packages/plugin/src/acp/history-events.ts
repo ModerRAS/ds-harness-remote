@@ -1,5 +1,6 @@
 import { Buffer } from 'node:buffer'
 import type { CursorAcpInbound } from './adapters/cursor-process.js'
+import { acpImageAttachmentId } from '../image-attachment-id.js'
 import { acpImageContent, parseAcpImage } from './image-content.js'
 import { piToolResult } from './pi-tool-result.js'
 
@@ -115,8 +116,7 @@ export class AcpHistoryAccumulator {
       if (isImage) {
         try {
           const parsed = parseAcpImage(content)
-          const ext = parsed.mimeType === 'image/jpeg' ? 'jpg' : parsed.mimeType.slice(6)
-          const attachmentId = `agy-image:history-${this.sessionId}-${this.emittedCount}-${this.pending.content.length}.${ext}`
+          const attachmentId = acpImageAttachmentId(parsed.mimeType, parsed.data)
           const block = {
             ...acpImageContent(parsed, attachmentId),
             mimeType: parsed.mimeType,

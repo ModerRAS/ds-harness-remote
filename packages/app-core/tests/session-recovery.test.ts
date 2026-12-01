@@ -2626,6 +2626,8 @@ describe('Issue #468 remaining fixes (image loader, cursor blank session, ACP re
 
     transport.hasAntigravity.mockReturnValue(false)
     await expect(agyLoader({ attachmentId: 'agy-image:1', mediaType: 'image/png' }, new AbortController().signal))
+      .resolves.toBe(expectedUri)
+    await expect(agyLoader({ attachmentId: 'agy-image:missing', mediaType: 'image/png' }, new AbortController().signal))
       .rejects.toThrow('Image attachment unavailable')
 
     // Concurrent multi-image load in one session deduplicates dsh/sessionHistory to a single RPC

@@ -22,7 +22,8 @@ import { HarnessAlphaClient, HarnessClientFrame, HarnessHistoryEntry, HarnessRem
   HarnessWorkspaceSnapshot, HistoryPage, PromptImagePart, WorkspaceTextPage, WorkspaceGitStatus, WorkspaceGitDiff } from '../net/HarnessClient';
 import { DeviceIdentity, TokenPair, RemoteHostDevice, AuthorizedPeerDevice, AccountLoginResult } from '../model/Types';
 import { asArray, asBool, asNum, asRecord, asStr, jsonStr, jsonNum } from '../protocol/Types';
-import { randomId } from '../crypto/Bytes';
+import { fromBase64Url, randomId, utf8Decode } from '../crypto/Bytes';
+import { HarmonyMediaCache } from './MediaCache';
 import { logInfo, logWarn, logError } from '../util/Log';
 import { isVisibleSession } from '../util/SessionVisibility';
 import { setEnglish, resolveEnglish, systemEnglish, english, t } from './I18n';
@@ -151,8 +152,12 @@ export class AppRuntime {
   keepAliveDeviceId: string = '';
   /** 这次连接最终用的数据面：'' | 'relay' | 'lan' | 'p2p' | 'turn'。 */
   transportLabel: string = '';
-  /** 历史图片字节缓存：attachmentId -> base64（'' 表示取失败，别反复打主机）。 */
-  private attachmentCache: Map<string, string> = new Map<string, string>();
+  /** 历史图片字节。成功结果跨断线保留，并加密写入沙箱。失败不写入。 */
+  private media: HarmonyMediaCache = new HarmonyMediaCache();
+  private mediaKey: Uint8Array | undefined = undefined;
+  private mediaTimer: number = -1;
+  /** 这批成功字节属于哪台主机。换主机才整表丢掉。 */
+  private mediaHostId: string = '';
   /** 已经尝试补过的附件，避免 hydrate 死循环。 */
   private fetchedAttachments: Map<string, string> = new Map<string, string>();
   /** 历史图片补水已排程（历史是异步帧回来的，不能在 openSession 里只跑一次）。 */
@@ -603,6 +608,7 @@ export class AppRuntime {
       this.favoriteSessions = meta['favorites'] !== undefined ? meta['favorites'] : [];
       this.recentSessions = meta['recents'] !== undefined ? meta['recents'] : [];
       this.applyLanguage();
+      await this.loadMediaCache();
     } catch (error) {
       const text: string = errorMessage(error);
       this.errorMsg = text;
@@ -1076,6 +1082,11 @@ export class AppRuntime {
       // Enter the chat as soon as the secure harness channel is live: the session
       // list is loaded afterwards so a slow host never keeps the user locked out.
       this.connectedHostName = host.name.length > 0 ? host.name : '远程主机';
+      if (this.media.useHost(host.deviceId)) {
+        this.scheduleMediaFlush();
+      }
+      this.mediaHostId = host.deviceId;
+      this.fetchedAttachments.clear();
       this.connectedDeviceId = host.deviceId;
       this.transportLabel = this.transportLabelFor(relay);
       LinkLog.write('conn', '已连接 · ' + this.transportLabel);
@@ -2699,6 +2710,77 @@ export class AppRuntime {
     }
   }
 
+  private async loadMediaCache(): Promise<void> {
+    if (this.filesDir.length === 0) {
+      return;
+    }
+    const encoded: string | undefined = await this.store.loadOrCreateMediaKey();
+    if (encoded === undefined || encoded.length === 0) {
+      return;
+    }
+    let key: Uint8Array;
+    try {
+      key = fromBase64Url(encoded);
+    } catch (error) {
+      return;
+    }
+    if (key.length !== 32) {
+      return;
+    }
+    this.mediaKey = key;
+    const path: string = this.filesDir + '/remote-media.enc';
+    try {
+      const stat = fileIo.statSync(path);
+      const size: number = stat.size;
+      if (size <= 0 || size > 80 * 1024 * 1024) {
+        return;
+      }
+      const buffer = new ArrayBuffer(size);
+      const file = fileIo.openSync(path, fileIo.OpenMode.READ_ONLY);
+      try {
+        fileIo.readSync(file.fd, buffer);
+      } finally {
+        fileIo.closeSync(file);
+      }
+      if (!this.media.importSealed(key, utf8Decode(new Uint8Array(buffer)))) {
+        fileIo.unlinkSync(path);
+        return;
+      }
+      this.mediaHostId = this.media.hostId;
+    } catch (error) {
+      // 没有缓存文件时直接从主机读。
+    }
+  }
+
+  private scheduleMediaFlush(): void {
+    if (this.mediaTimer !== -1) {
+      clearTimeout(this.mediaTimer);
+    }
+    this.mediaTimer = setTimeout(() => {
+      this.mediaTimer = -1;
+      this.flushMediaCache();
+    }, 600);
+  }
+
+  private flushMediaCache(): void {
+    const key: Uint8Array | undefined = this.mediaKey;
+    if (key === undefined || this.filesDir.length === 0) {
+      return;
+    }
+    try {
+      const payload: string = this.media.exportSealed(key);
+      const path: string = this.filesDir + '/remote-media.enc';
+      const file = fileIo.openSync(path, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
+      try {
+        fileIo.writeSync(file.fd, payload);
+      } finally {
+        fileIo.closeSync(file);
+      }
+    } catch (error) {
+      logWarn('media cache write failed');
+    }
+  }
+
   /**
    * 取某张历史图片的字节（base64）；没拉到时返回空串。
    *
@@ -2706,8 +2788,7 @@ export class AppRuntime {
    * 就被冲掉，界面上只剩一条空消息。改成「消息只记 attachmentId，渲染时查缓存」。
    */
   imageFor(attachmentId: string): string {
-    const cached: string | undefined = this.attachmentCache.get(attachmentId);
-    return cached !== undefined ? cached : '';
+    return this.media.read(this.currentSessionId, attachmentId);
   }
 
   /** 读一次 `/permission`（不带参数）：回执带当前值与可选项，用来把面板铺对。 */
@@ -2923,13 +3004,15 @@ export class AppRuntime {
       }
       this.fetchedAttachments.set(attachmentId, '');
       let body: string = '';
-      const cached: string | undefined = this.attachmentCache.get(attachmentId);
-      if (cached !== undefined) {
+      const cached: string = this.media.read(sessionId, attachmentId);
+      if (cached.length > 0) {
         body = cached;
       } else {
         try {
           body = await harness.sessionAttachment(sessionId, attachmentId, attachmentRef);
-          this.attachmentCache.set(attachmentId, body);
+          if (body.length > 0 && this.media.remember(this.mediaHostId, sessionId, attachmentId, body)) {
+            this.scheduleMediaFlush();
+          }
         } catch (error) {
           const text: string = errorMessage(error);
           logWarn('history image fetch failed');
@@ -2937,7 +3020,6 @@ export class AppRuntime {
           if (text.toLowerCase().indexOf('attachment') >= 0) {
             this.pushLinkEvent('图片附件读取失败（可能是 Host 版本要求完整引用）');
           }
-          this.attachmentCache.set(attachmentId, '');
         }
       }
       if (body.length === 0) {
@@ -3960,6 +4042,7 @@ export class AppRuntime {
     this.currentSessionTitle = '';
     this.sessions = [];
     this.messages = [];
+    this.fetchedAttachments.clear();
     this.generating = false;
     if (harness !== undefined) {
       const closing: Promise<void> = harness.close(false);

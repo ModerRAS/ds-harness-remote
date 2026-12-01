@@ -6,6 +6,7 @@ import {
   acpCwdWorkspaceId,
   type AcpClientLike,
 } from '../src/acp/virtual-harness.js'
+import { acpImageAttachmentId } from '../src/image-attachment-id.js'
 import { AcpSessionHistoryCache } from '../src/session-history-cache.js'
 import { utf8JsonByteLength, VIRTUAL_HISTORY_MAX_BYTES, VIRTUAL_HISTORY_MAX_MESSAGES } from '../src/virtual-history-pagination.js'
 import {
@@ -363,7 +364,7 @@ describe('AcpVirtualHarness', () => {
       expect(client.prompt).toHaveBeenCalledWith('acp_1', '', signal, [{ type: 'image', mimeType: 'image/png', data }], 'antigravity')
       const history = await target.dispatch('session/history', { args: { request: { sessionId: 'acp:acp_1' } } }, signal) as any
       const image = history.value.records.find((entry: any) => entry.event.type === 'user/message').event.data.content[0]
-      expect(image).toMatchObject({ type: 'image', attachment: { mediaType: 'image/png', width: 1, height: 1 } })
+      expect(image).toMatchObject({ type: 'image', attachment: { attachmentId: acpImageAttachmentId('image/png', data), mediaType: 'image/png', width: 1, height: 1 } })
       expect(await target.dispatch('session/attachment', { args: { request: { sessionId: 'acp:acp_1', attachmentId: image.attachment.attachmentId } } }, signal)).toMatchObject({ ok: true, value: { data } })
       // 0.2.2 clients send the full image reference instead of the bare id.
       expect(await target.dispatch('session/attachment', { args: { request: { sessionId: 'acp:acp_1', attachment: image.attachment } } }, signal)).toMatchObject({ ok: true, value: { data } })

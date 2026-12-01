@@ -425,7 +425,7 @@ export class AndroidRemoteConnection {
     // Typert versions may preserve the official business Result inside the carrier result.
     if (typeof value === 'object' && value !== null && 'ok' in value) {
       if (value.ok === true && 'value' in value) return value.value
-      throw new Error(strings.common.unavailable)
+      throw Object.assign(new Error(strings.common.unavailable), { code: 'IMAGE_REJECTED' })
     }
     return value
   }

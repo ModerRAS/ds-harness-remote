@@ -1,7 +1,8 @@
+import { codexImageAttachmentId } from '../image-attachment-id.js'
+
 type JsonRecord = Record<string, unknown>
 
 const CODEX_IMAGE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
-const CODEX_IMAGE_ATTACHMENT_PREFIX = 'codex-image:'
 const MAX_CODEX_IMAGE_BASE64 = 288 * 1024 * 1024
 const DATA_IMAGE_URL = /^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/]+={0,2})$/u
 
@@ -58,14 +59,14 @@ export function contentBlocks(value: unknown, attachmentSeed: string): JsonRecor
   return blocks
 }
 
-function imageContentBlock(block: JsonRecord, attachmentSeed: string, index: number): JsonRecord | undefined {
+function imageContentBlock(block: JsonRecord, _attachmentSeed: string, _index: number): JsonRecord | undefined {
   if (!isImageContent(block)) return undefined
   const image = parseImageBlock(block)
   if (image === undefined) return undefined
   const dimensions = imageDimensions(image.mediaType, image.data)
   const name = string(block.name)
   const attachment = {
-    attachmentId: `${CODEX_IMAGE_ATTACHMENT_PREFIX}${hashString(`${attachmentSeed}:${index}`)}:${index}`,
+    attachmentId: codexImageAttachmentId(image.data),
     mediaType: image.mediaType,
     bytes: base64ByteLength(image.data),
     width: dimensions.width,
@@ -278,11 +279,3 @@ export function isCanonicalBase64(value: string): boolean {
   return !/[^A-Za-z0-9+/]/u.test(value.slice(0, value.length - padding))
 }
 
-function hashString(value: string): string {
-  let hash = 2166136261
-  for (let index = 0; index < value.length; index += 1) {
-    hash ^= value.charCodeAt(index)
-    hash = Math.imul(hash, 16777619)
-  }
-  return (hash >>> 0).toString(16).padStart(8, '0')
-}

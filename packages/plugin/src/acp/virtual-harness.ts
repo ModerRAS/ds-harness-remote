@@ -12,6 +12,7 @@ import {
   type VirtualHistoryTurnWindow,
 } from '../virtual-history-pagination.js'
 import type { AcpImage } from './image-content.js'
+import { acpImageAttachmentId } from '../image-attachment-id.js'
 import { acpImageContent, acpImageLimits, parseAcpImage } from './image-content.js'
 import type { AcpCatalogBackend, AcpModelSelection, AcpVirtualWorkspaceView } from './virtual-catalog.js'
 import { acpBackendLabel, createAcpWorkspaceView, modelCatalog, nativeWorkspace, recreateWorkspaceFromId } from './virtual-catalog.js'
@@ -694,7 +695,7 @@ export class AcpVirtualHarness implements RemoteTypertGatewayTarget {
       if (images.length > 4 || (images.length > 0 && this.backend !== 'antigravity' && this.backend !== 'hermes' && this.backend !== 'kimi') || array(request.content).some(part => !['text', 'image'].includes(String(record(part).type)))) throw new Error('Unsupported ACP content.')
     } catch { return failure('attachment-error', 'Invalid or unsupported image attachment.') }
     if (text === undefined && images.length === 0) return failure('attachment-error', 'A prompt or image is required.')
-    const imageBlocks = images.map(image => acpImageContent(image, `agy-image:${crypto.randomUUID()}.${image.mimeType === 'image/jpeg' ? 'jpg' : image.mimeType.slice(6)}`))
+    const imageBlocks = images.map(image => acpImageContent(image, acpImageAttachmentId(image.mimeType, image.data)))
     const hadFollow = [...this.follows].some(f => f.sessionId === sessionId)
     const prevEventsLen = session.events.length
     const prevBlank = session.blank
@@ -840,7 +841,10 @@ export class AcpVirtualHarness implements RemoteTypertGatewayTarget {
     if ((this.backend !== 'antigravity' && this.backend !== 'hermes' && this.backend !== 'kimi') || session === undefined || !attachmentId?.startsWith('agy-image:')) return failure('attachment-error', 'The image is not referenced by this Session.')
     await this.hydrateSession(session)
     const cached = this.imageAttachments.get(attachmentId)
-    return cached?.sessionId === session.sessionId ? success({ attachment: cached.attachment, data: cached.data }) : failure('attachment-error', 'The image attachment is unavailable or expired.')
+    if (cached?.sessionId !== session.sessionId) return failure('attachment-error', 'The image attachment is unavailable or expired.')
+    const requested = record(request.attachment)
+    const attachment = string(requested.attachmentId) === attachmentId ? requested : cached.attachment
+    return success({ attachment, data: cached.data })
   }
 
   private async hydrateSession(session: AcpSessionState): Promise<void> {

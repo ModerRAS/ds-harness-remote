@@ -2,6 +2,7 @@ import { promises as fs, realpathSync, constants } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, basename } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
+import { acpImageAttachmentId } from '../../../image-attachment-id.js'
 import { acpImageContent, parseAcpImage, imageByteLength, type AcpImage } from '../../image-content.js'
 
 const EXTENSIONS: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif' }
@@ -96,7 +97,7 @@ export async function readAgyImage(sessionId: string, path: string, root = AGY_I
       if (current.ino !== info.ino || current.dev !== info.dev || current.size !== info.size) return undefined
       const mediaType = Object.entries(EXTENSIONS).find(([, ext]) => name.endsWith(`.${ext}`))?.[0]
       const image = parseAcpImage({ type: 'image', mimeType: mediaType, data: (await file.readFile()).toString('base64') })
-      return acpImageContent(image, `agy-image:${name}`)
+      return acpImageContent(image, acpImageAttachmentId(image.mimeType, image.data))
     } finally { await file.close() }
   } catch { return undefined }
 }
