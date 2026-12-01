@@ -1,5 +1,6 @@
 import type { ChatImage } from '../types'
 import { imagePreviewMetadata } from './image-preview-metadata'
+import { sessionMediaCache, type MediaKind } from './media-cache'
 import { MAX_PREVIEW_BYTES } from './workspace-file-preview'
 
 export type ChatImageLoader = (image: ChatImage, signal: AbortSignal) => Promise<string>
@@ -24,20 +25,30 @@ export function chatImageAttachmentReference(image: ChatImage): Record<string, u
   }
 }
 
-/** All Host reads stay on the captured authenticated connection. No URL fetching or disk cache. */
+/** All Host reads stay on the captured authenticated connection. Successful bytes also live in the media cache. */
 export function createChatImageLoader(sources: {
   sessionId: string
   assertCurrent: () => void
   attachment: (sessionId: string, attachment: ChatImage, signal: AbortSignal) => Promise<unknown>
   workspace: (path: string, signal: AbortSignal) => Promise<{ data: string; mimeType: string }>
+  cacheGet?: (image: ChatImage) => string | undefined
+  cachePut?: (image: ChatImage, uri: string) => void
+  cacheForget?: (image: ChatImage) => void
 }): ChatImageLoader {
   return async (image, signal) => {
     const active = () => {
       if (signal.aborted) throw Object.assign(new Error('Image loading cancelled'), { code: 'RPC_ABORTED' })
       sources.assertCurrent()
     }
-    active()
+    const cached = sources.cacheGet?.(image)
+    try {
+      active()
+    } catch (error) {
+      if (signal.aborted || cached === undefined) throw error
+      return cached
+    }
     let uri: string
+    try {
     if (image.uri?.startsWith('data:')) {
       uri = validatedImageDataUri(image.uri)
     } else if (image.attachmentId !== undefined) {
@@ -64,7 +75,16 @@ export function createChatImageLoader(sources: {
       active()
       uri = validatedImageDataUri(`data:${result.mimeType};base64,${result.data}`)
     }
+    } catch (error) {
+      if (isDefinitiveImageMiss(error)) {
+        sources.cacheForget?.(image)
+        throw error
+      }
+      if (cached !== undefined) return cached
+      throw error
+    }
     active()
+    sources.cachePut?.(image, uri)
     return uri
   }
 }
@@ -125,4 +145,56 @@ function record(value: unknown): value is Record<string, unknown> {
 }
 function invalidImage(): Error {
   return Object.assign(new Error('Image unavailable or outside preview limits'), { code: 'INVALID_IMAGE' })
+}
+
+export function isDefinitiveImageMiss(error: unknown): boolean {
+  if (error === null || typeof error !== 'object' || !('code' in error)) return false
+  return error.code === 'INVALID_IMAGE' || error.code === 'IMAGE_REJECTED'
+}
+
+function imageKind(image: ChatImage): { kind: MediaKind; id: string } | undefined {
+  if (image.attachmentId !== undefined) {
+    return { kind: image.attachmentId.startsWith('sha256:') ? 'message-file' : 'attachment', id: image.attachmentId }
+  }
+  const path = chatImageWorkspacePath(image.uri ?? '')
+  return path === undefined ? undefined : { kind: 'workspace', id: path }
+}
+
+export function cachedChatImageUri(scope: string, image: ChatImage): string | undefined {
+  const sessionId = image.sessionId
+  const located = imageKind(image)
+  if (scope.length === 0 || sessionId === undefined || located === undefined) return undefined
+  const hit = located.kind === 'workspace'
+    ? sessionMediaCache.latestWorkspace(scope, sessionId, located.id)
+    : sessionMediaCache.get(scope, sessionId, located.kind, located.id)
+  return hit === undefined ? undefined : `data:${hit.mediaType};base64,${hit.data}`
+}
+
+export function rememberChatImage(scope: string, image: ChatImage, uri: string): void {
+  const sessionId = image.sessionId
+  const located = imageKind(image)
+  const match = /^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/]+={0,2})$/u.exec(uri)
+  if (scope.length === 0 || sessionId === undefined || located === undefined || match === null) return
+  const data = match[2]!
+  const padding = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0
+  const bytes = Math.max(0, Math.floor(data.length * 3 / 4) - padding)
+  sessionMediaCache.put({
+    scope,
+    sessionId,
+    kind: located.kind,
+    id: located.id,
+    mediaType: match[1]!,
+    data,
+    bytes,
+    ...(image.width !== undefined ? { width: image.width } : {}),
+    ...(image.height !== undefined ? { height: image.height } : {}),
+    storedAt: Date.now(),
+  })
+}
+
+export function forgetChatImage(scope: string, image: ChatImage): void {
+  const sessionId = image.sessionId
+  const located = imageKind(image)
+  if (scope.length === 0 || sessionId === undefined || located === undefined) return
+  sessionMediaCache.forget(scope, sessionId, located.kind, located.id)
 }

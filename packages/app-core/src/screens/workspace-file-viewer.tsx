@@ -19,7 +19,10 @@ import { File as LocalFile, FileMode, Paths } from 'expo-file-system'
 import * as FileSystem from 'expo-file-system/legacy'
 import { ChevronLeft, Copy, Download, ExternalLink, MoreHorizontal, RefreshCw, Share as ShareIcon, X } from 'lucide-react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
+import { isRecoverableTransportError } from '../lib/errors'
 import { strings as t } from '../locales/i18n'
+import { browseScope } from '../services/browse-memory'
+import { sessionMediaCache } from '../services/media-cache'
 import { isMessageFilePath, formatSubmittedFileSize } from './chat/submitted-files'
 import { sessionToolsError } from './session-tools-error'
 import { PdfPreview } from './pdf-preview'
@@ -35,7 +38,7 @@ import {
 } from '../services/workspace-file-preview'
 
 export { safeOpenMimeType, sanitizeOpenFileName }
-import { requireSessionTools } from '../state/store'
+import { requireSessionTools, useAppStore } from '../state/store'
 import { Alert } from '../ui/alert'
 import { BlurHeaderFrame, Button, IconButton, TopBar } from '../ui/components'
 import { DshFileTypeIcon } from '../ui/dsh-icons'
@@ -102,6 +105,8 @@ export function WorkspaceFileViewer({
   railOpen?: boolean
   onRailOpenChange?: (open: boolean) => void
 }) {
+  const phase = useAppStore(state => state.connection.phase)
+  const scope = useAppStore(state => browseScope(state))
   const { colors } = useTheme()
   const insets = useSafeAreaInsets()
   const { width: windowWidth } = useWindowDimensions()
@@ -182,23 +187,76 @@ export function WorkspaceFileViewer({
     }
   }, [sessionId, file, setMenuOpen, setRailOpen])
 
+  const shownPreview = useRef('')
+  const previewIdentity = `${sessionId}\0${file}\0${kind}`
+  const requestIdentity = `${previewIdentity}\0${offset}`
+
   useEffect(() => {
-    const controller = new AbortController()
-    setLoading(true)
-    setError(undefined)
+    shownPreview.current = ''
     setPage(undefined)
     setBinary(undefined)
+    setError(undefined)
+    setLoading(true)
+  }, [sessionId, file, kind])
+
+  useEffect(() => {
+    const controller = new AbortController()
+    const showCachedBinary = () => {
+      if (kind !== 'image' && kind !== 'pdf' && kind !== 'office') return false
+      const cached = sessionMediaCache.latestWorkspace(scope, sessionId, file)
+      if (cached === undefined) return false
+      setBinary({ data: cached.data, mimeType: cached.mediaType, missingFonts: [] })
+      setError(undefined)
+      setLoading(false)
+      shownPreview.current = requestIdentity
+      return true
+    }
     const run = async () => {
+      if (phase !== 'connected') {
+        showCachedBinary()
+        return
+      }
+      const hadCache = showCachedBinary()
+      if (!hadCache) setLoading(true)
       const tools = requireSessionTools(sessionId)
       if (kind === 'text') {
         const result = await tools.readFile(sessionId, file, offset, controller.signal)
         if (!controller.signal.aborted) {
           setPage(result)
+          setError(undefined)
+          shownPreview.current = requestIdentity
           preview.current?.scrollTo({ y: 0, animated: false })
         }
       } else if (kind === 'image' || kind === 'pdf' || kind === 'office') {
+        const cached = sessionMediaCache.latestWorkspace(scope, sessionId, file)
+        const stat = await tools.statFile(sessionId, file, controller.signal)
+        const mtimeMs = typeof (stat as unknown as { mtimeMs?: unknown }).mtimeMs === 'number'
+          ? (stat as unknown as { mtimeMs: number }).mtimeMs
+          : undefined
+        const sameIdentity = cached !== undefined
+          && stat.bytes === cached.bytes
+          && (cached.mtimeMs === undefined || mtimeMs === cached.mtimeMs)
+          && (cached.version === undefined || cached.version === stat.version)
+        if (sameIdentity) return
         const result = await loadWorkspacePreview(tools, sessionId, file, kind, controller.signal)
-        if (!controller.signal.aborted) setBinary(result)
+        if (controller.signal.aborted) return
+        setBinary(result)
+        setError(undefined)
+        shownPreview.current = requestIdentity
+        const padding = result.data.endsWith('==') ? 2 : result.data.endsWith('=') ? 1 : 0
+        const bytes = Math.max(0, Math.floor(result.data.length * 3 / 4) - padding)
+        sessionMediaCache.put({
+          scope,
+          sessionId,
+          kind: 'workspace',
+          id: file,
+          mediaType: result.mimeType,
+          data: result.data,
+          bytes,
+          ...(mtimeMs !== undefined ? { mtimeMs } : {}),
+          version: stat.version,
+          storedAt: Date.now(),
+        })
       } else if (kind === 'unsupported' && onOpenDirectoryRef.current !== undefined) {
         // Linked paths can be folders; the stat endpoint does not report the
         // type, so an unclassifiable path checks directory listing first.
@@ -214,13 +272,20 @@ export function WorkspaceFileViewer({
     }
     void run()
       .catch(e => {
-        if (!controller.signal.aborted) setError(sessionToolsError(e))
+        if (controller.signal.aborted) return
+        if (isRecoverableTransportError(e) && shownPreview.current === requestIdentity) return
+        if (kind === 'image' || kind === 'pdf' || kind === 'office') {
+          sessionMediaCache.forget(scope, sessionId, 'workspace', file)
+          setBinary(undefined)
+          shownPreview.current = ''
+        }
+        setError(sessionToolsError(e))
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoading(false)
       })
     return () => controller.abort()
-  }, [sessionId, file, kind, offset, revision])
+  }, [sessionId, file, kind, offset, revision, phase, scope, previewIdentity, requestIdentity])
 
   useEffect(() => {
     const controller = new AbortController()

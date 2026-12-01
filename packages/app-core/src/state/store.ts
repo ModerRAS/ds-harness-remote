@@ -1,5 +1,6 @@
 import { isAcpManagedBackend } from '../lib/workspace-key'
-import { chatImageAttachmentReference, createChatImageLoader } from '../services/chat-image-loader'
+import { browseScope } from '../services/browse-memory'
+import { cachedChatImageUri, chatImageAttachmentReference, createChatImageLoader, forgetChatImage, rememberChatImage } from '../services/chat-image-loader'
 import { cursorNativeId, foldAcpHistory, readAcpHistory } from '../services/cursor'
 import { loadWorkspacePreview } from '../services/workspace-file-preview'
 import type { ChatImage, RemoteSession } from '../types'
@@ -155,8 +156,12 @@ export function sessionChatImageLoader(session: RemoteSession) {
     acpAttachmentsPromise = pending
     return pending
   }
+  const scope = () => browseScope(useAppStore.getState())
   return createChatImageLoader({
     sessionId: session.sessionId,
+    cacheGet: image => cachedChatImageUri(scope(), { ...image, sessionId: image.sessionId ?? session.sessionId }),
+    cachePut: (image, uri) => rememberChatImage(scope(), { ...image, sessionId: image.sessionId ?? session.sessionId }, uri),
+    cacheForget: image => forgetChatImage(scope(), { ...image, sessionId: image.sessionId ?? session.sessionId }),
     assertCurrent: () => {
       const state = useAppStore.getState()
       if (runtime.connectionGeneration !== generation || state.connection.phase !== 'connected'

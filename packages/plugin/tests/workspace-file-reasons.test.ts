@@ -133,9 +133,17 @@ describe('native message attachment preview authorization', () => {
     const stored = join(outside, attachment.name)
     await writeFile(stored, 'report')
     const path = `.dsh-remote-message-file/${attachment.attachmentId}/${attachment.name}`
-    const record = { type: 'event', event: { type: 'user/message', data: { role: 'user', content: [{ type: 'file', attachment }] } } }
+    const mismatch = { attachmentId: `sha256:${'c'.repeat(64)}`, name: 'mismatch.txt', bytes: 99 }
+    const record = { type: 'event', event: { type: 'user/message', data: { role: 'user', content: [{ type: 'file', attachment }, { type: 'file', attachment: mismatch }] } } }
+    const sessionOf = (payload: unknown): string | undefined => {
+      const args = (payload as { args?: { request?: { address?: { sessionId?: string } } } }).args
+      return args?.request?.address?.sessionId
+    }
     const dispatch = vi.fn<LocalTypertGateway['dispatch']>(async (endpoint, payload) => {
-      if (endpoint === 'session/page') return { ok: true, value: { records: [record] } }
+      if (endpoint === 'session/events') return { ok: true, value: { records: [] } }
+      if (endpoint === 'session/page') {
+        return { ok: true, value: { records: sessionOf(payload) === 's1' ? [record] : [], hasMore: false } }
+      }
       if (endpoint === 'workspaceFiles/readBytes') {
         const { args } = payload as { args: { path: string; options: { range: { offset: number; length: number } } } }
         const { offset, length } = args.options.range
@@ -153,13 +161,15 @@ describe('native message attachment preview authorization', () => {
     })()
     const publish = vi.fn(async () => undefined)
     const bridge = new HarnessRemoteBridge(host, publish, undefined, undefined,
-      undefined, undefined, async () => root, undefined, undefined, ref => ref.name === attachment.name ? stored : undefined)
+      undefined, undefined, async () => root, undefined, undefined, ref => ref.name === mismatch.name || ref.name === attachment.name ? stored : undefined)
     const call = (endpoint: string, args: Record<string, unknown>) => bridge.call({ endpoint, payload: { args } })
     const args = { workspaceFileScopeId: 's1', path }
 
-    await expect(call('workspaceFiles/stat', args)).rejects.toMatchObject({ code: 'WORKSPACE_PATH_DENIED' })
-    await expect(call('officeKit/render', { ...args, priority: 'foreground' })).rejects.toMatchObject({ code: 'WORKSPACE_PATH_DENIED' })
-    expect(dispatch).not.toHaveBeenCalled()
+    await expect(call('workspaceFiles/stat', args)).resolves.toMatchObject({ ok: true })
+    await expect(call('workspaceFiles/stat', {
+      workspaceFileScopeId: 's1',
+      path: `.dsh-remote-message-file/${mismatch.attachmentId}/${mismatch.name}`,
+    })).rejects.toMatchObject({ code: 'WORKSPACE_PATH_DENIED' })
     await call('session/page', { request: { address: { kind: 'session', sessionId: 's1' }, throughSeq: 12 } })
     await expect(call('workspaceFiles/stat', args)).resolves.toMatchObject({ ok: true })
     const resolvedStored = await realpath(stored)
@@ -173,9 +183,9 @@ describe('native message attachment preview authorization', () => {
       { ...args, path: join(outside, 'secret.txt') },
       { ...args, options: { baseFile: join(outside, 'secret.txt') } },
     ]) {
-      const before = dispatch.mock.calls.length
+      const before = dispatch.mock.calls.filter(entry => String(entry[0]).startsWith('workspaceFiles/')).length
       await expect(call('workspaceFiles/readBytes', attempt)).rejects.toMatchObject({ code: 'WORKSPACE_PATH_DENIED' })
-      expect(dispatch.mock.calls.length).toBe(before)
+      expect(dispatch.mock.calls.filter(entry => String(entry[0]).startsWith('workspaceFiles/')).length).toBe(before)
     }
     await bridge.openStream({
       streamId: 'live-session', endpoint: 'session/follow',
@@ -196,7 +206,7 @@ describe('native message attachment preview authorization', () => {
       streamId: 'attachment-watch', endpoint: 'workspaceFiles/changes', payload: { args },
     })).resolves.toEqual({ opened: true, streamId: 'attachment-watch' })
     await bridge.closeAll()
-    await expect(call('workspaceFiles/stat', args)).rejects.toMatchObject({ code: 'WORKSPACE_PATH_DENIED' })
-    await expect(call('officeKit/render', { ...args, priority: 'foreground' })).rejects.toMatchObject({ code: 'WORKSPACE_PATH_DENIED' })
+    await expect(call('workspaceFiles/stat', args)).rejects.toBe('peer-disconnected')
+    await expect(call('officeKit/render', { ...args, priority: 'foreground' })).rejects.toBe('peer-disconnected')
   })
 })

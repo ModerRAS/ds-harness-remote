@@ -16,7 +16,9 @@ interface Waiter {
 
 /**
  * Bounded in-memory LRU + deduplicated queue for lazy `workspaceFiles/stat`
- * byte lookups on historical `@path` user file cards. Cleared on disconnect.
+ * byte lookups on historical `@path` user file cards. The key is the session
+ * and path, so the same Host can reconnect without forgetting a successful
+ * size. Cleared when the user leaves the Host. Transport failures are not stored.
  */
 export class FileStatCache {
   private readonly cache = new Map<string, StatLookupOutcome>()
@@ -25,8 +27,8 @@ export class FileStatCache {
   private activeCount = 0
   private generation = 0
 
-  private key(generation: number, sessionId: string, path: string): string {
-    return `${generation}\u0000${sessionId}\u0000${path}`
+  private key(_generation: number, sessionId: string, path: string): string {
+    return `${sessionId}\u0000${path}`
   }
 
   get(generation: number, sessionId: string, path: string): StatLookupOutcome | undefined {
@@ -92,9 +94,9 @@ export class FileStatCache {
               }
               resolve(outcome)
             },
-            () => {
+            (error: unknown) => {
               const outcome: StatLookupOutcome = { status: 'missing' }
-              if (epoch === this.generation) {
+              if (epoch === this.generation && !isTransientStatError(error)) {
                 this.set(generation, sessionId, path, outcome)
               }
               resolve(outcome)
@@ -128,6 +130,18 @@ export class FileStatCache {
       next?.run()
     }
   }
+}
+
+function isTransientStatError(error: unknown): boolean {
+  if (error === null || typeof error !== 'object' || !('code' in error)) return false
+  const code = error.code
+  return code === 'TRANSPORT_CLOSED'
+    || code === 'CLIENT_CLOSED'
+    || code === 'REMOTE_NOT_CONNECTED'
+    || code === 'remote/disconnected'
+    || code === 'RPC_TIMEOUT'
+    || code === 'RPC_ABORTED'
+    || code === 'STREAM_TIMEOUT'
 }
 
 export const sessionFileStatCache = new FileStatCache()

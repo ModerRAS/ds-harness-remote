@@ -173,6 +173,8 @@ describe('TypertGatewaySwitch', () => {
     expect(target.status()).toMatchObject({ mode: 'remote', target: { deviceId: 'agy' } })
     await expect(gateway.invoke({ namespace: 'session', method: 'create', args: {} })).rejects.toMatchObject({ code: 'remote/disconnected' })
     await expect(gateway.dispatchRpc('session/create', {}, new AbortController().signal)).resolves.toMatchObject({ ok: false, error: { code: 'remote/disconnected' } })
+    await expect(gateway.dispatchRpc('session/attachment', { args: { request: { sessionId: 's1', attachmentId: 'att-1' } } }, new AbortController().signal)).resolves.toEqual({ ok: true, value: 'remote' })
+    expect(remote.dispatch).toHaveBeenCalledWith('session/attachment', { args: { request: { sessionId: 's1', attachmentId: 'att-1' } } }, expect.any(AbortSignal))
     await expect(gateway.openWireStream('session/follow', {}, new AbortController().signal)).rejects.toMatchObject({ code: 'remote/disconnected' })
     expect(localInvoke).not.toHaveBeenCalled()
     expect(localDispatch).not.toHaveBeenCalled()

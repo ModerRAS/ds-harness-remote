@@ -93,6 +93,14 @@ codex-image:sha256:<64位小写十六进制>
 - 客户端：同一键在代次变化后命中；传输失败不落盘；明确拒绝可被重试清掉；另一浏览范围不命中；超限不写入；损坏密文当作未命中。
 - 文件大小：同一主机重连保留成功结果；传输失败不记成缺失。
 
+## DSH 桌面
+
+官方渲染器不在本仓库里。它通过插件换上的 Gateway 读 `session/attachment`，通过 `fileviewer.*` 读文件。缓存放在 `ClientModeRuntime` 里，按 `deviceId` 分开，和历史快照缓存一起活过 `RemoteClientCore` 替换。
+
+`disconnectRemote()` 之后，只有 `session/attachment` 仍转给断开前的 Gateway。Gateway 先向主机读；传输失败就交回缓存；主机明确拒绝才删缓存。`session/page`、`session/history` 和 `session/follow` 里带正文的图片顺便写入同一缓存，这样官方界面第一次只靠内联字节看过图，重连后再按编号来取也能命中。
+
+文件预览按路径记住 `stat` 和分片。新的 `stat` 若字节数或修改时间变了，丢掉旧分片。`clearClientAuthorization()` 和运行时关闭会清空，重连不会。
+
 ## 不改的部分
 
 `session/attachment` 与工作区读取的请求和响应不增字段。官方 Harness 已经持久化的图片编号保持原样，客户端直接拿它当键。预览体积上限、允许的媒体类型、会话归属检查都不放宽。

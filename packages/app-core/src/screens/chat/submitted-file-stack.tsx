@@ -22,7 +22,7 @@ export const SubmittedFileStack = memo(function SubmittedFileStack({
 
   useEffect(() => {
     setResolvedBytes({})
-  }, [sessionId, connected])
+  }, [sessionId])
 
   useEffect(() => {
     if (!connected || files.length === 0) return

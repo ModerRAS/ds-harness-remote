@@ -47,6 +47,7 @@ import type { HostIdentity, IdentityStore } from './identity-store.js'
 import { uuidV7 } from './ids.js'
 import type { SafeLogger } from './logging.js'
 import { LoopbackPreview } from './loopback-preview.js'
+import { cachedFileViewer, isTransportMediaFailure, rememberFileViewer, RemoteMediaCache } from './remote-media-cache.js'
 import { RemoteTypertGateway } from './remote-typert-gateway.js'
 import {
   AcpSessionHistoryCache,
@@ -108,6 +109,8 @@ export class ClientModeRuntime {
   private readonly acpOpenedSessions = new Map<string, string>()
   private acpVirtualBackend = 'cursor'
   private readonly remoteHistoryCaches = new Map<string, RemoteSessionHistoryCache>()
+  private readonly remoteMediaCaches = new Map<string, RemoteMediaCache>()
+  private mediaDeviceId?: string
   private readonly codexHistoryCaches = new Map<string, CodexSessionHistoryCache>()
   private readonly acpHistoryCaches = new Map<string, AcpSessionHistoryCache>()
   private readonly gatewaySwitch: TypertGatewaySwitch
@@ -891,13 +894,26 @@ export class ClientModeRuntime {
     signal?: AbortSignal,
   ): Promise<unknown> {
     const remote = this.connected
+    const cache = this.mediaDeviceId === undefined ? undefined : this.remoteMediaCaches.get(this.mediaDeviceId)
     if (remote === undefined || this.status().mode !== 'remote') {
+      const cached = cache === undefined ? undefined : cachedFileViewer(cache, endpoint, payload)
+      if (cached !== undefined) return cached
       throw new ClientModeError('REMOTE_NOT_CONNECTED', 'No Remote Host is selected.', true)
     }
     if (!remote.features.fileViewer) {
       throw new ClientModeError('FEATURE_NOT_SUPPORTED', 'The selected Remote Host does not support remote file viewing.')
     }
-    return remote.client.rpc('fileviewer.call', { endpoint, payload }, signal)
+    try {
+      const value = await remote.client.rpc('fileviewer.call', { endpoint, payload }, signal)
+      rememberFileViewer(this.remoteMediaCache(remote.target.deviceId), endpoint, payload, value)
+      return value
+    } catch (error) {
+      if (isTransportMediaFailure(error)) {
+        const cached = cachedFileViewer(this.remoteMediaCache(remote.target.deviceId), endpoint, payload)
+        if (cached !== undefined) return cached
+      }
+      throw error
+    }
   }
 
   private async pluginRoute(route: string, body: unknown, signal: AbortSignal): Promise<PluginRouteCallResult> {
@@ -987,6 +1003,7 @@ export class ClientModeRuntime {
         endpoint === 'session/prompt' ? await uploadLocalMentions(payload, gateway, signal) : payload, signal),
       open: (endpoint: string, payload: unknown, signal: AbortSignal) => gateway.open(endpoint, payload, signal),
     }
+    this.mediaDeviceId = remote.target.deviceId
     this.gatewaySwitch.selectRemote(selected, undefined, target)
     this.recoverable = remote
   }
@@ -999,6 +1016,7 @@ export class ClientModeRuntime {
       remote.harnessVersion,
       true,
       this.remoteHistoryCache(remote.target.deviceId),
+      this.remoteMediaCache(remote.target.deviceId),
     )
   }
 
@@ -1015,6 +1033,20 @@ export class ClientModeRuntime {
       if (oldest === undefined) break
       this.remoteHistoryCaches.get(oldest)?.clear()
       this.remoteHistoryCaches.delete(oldest)
+    }
+    return cache
+  }
+
+  private remoteMediaCache(deviceId: string): RemoteMediaCache {
+    let cache = this.remoteMediaCaches.get(deviceId)
+    if (cache === undefined) cache = new RemoteMediaCache()
+    else this.remoteMediaCaches.delete(deviceId)
+    this.remoteMediaCaches.set(deviceId, cache)
+    while (this.remoteMediaCaches.size > 16) {
+      const oldest = this.remoteMediaCaches.keys().next().value
+      if (oldest === undefined) break
+      this.remoteMediaCaches.get(oldest)?.clear()
+      this.remoteMediaCaches.delete(oldest)
     }
     return cache
   }
@@ -1061,6 +1093,9 @@ export class ClientModeRuntime {
     this.remoteHistoryCaches.clear()
     this.codexHistoryCaches.clear()
     this.acpHistoryCaches.clear()
+    for (const cache of this.remoteMediaCaches.values()) cache.clear()
+    this.remoteMediaCaches.clear()
+    this.mediaDeviceId = undefined
   }
 
   private selectCodexTarget(virtual: CodexVirtualHarness, remote: ConnectedRemote): void {

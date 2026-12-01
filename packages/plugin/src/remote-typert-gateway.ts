@@ -20,6 +20,12 @@ import {
   normalizeLegacySessionGatewayValue,
   type SessionFormatCompatibility,
 } from './session-format-compat.js'
+import {
+  isDefinitiveAttachmentMiss,
+  isTransportMediaFailure,
+  RemoteMediaCache,
+  sessionAttachmentAddress,
+} from './remote-media-cache.js'
 import type {
   RemoteTypertGatewayTarget,
   TypertGatewayRequest,
@@ -49,6 +55,7 @@ export class RemoteTypertGateway implements RemoteTypertGatewayTarget {
     // carrier is reset by subscribeRemoteRecovery only after reauthentication.
     private readonly deferStreamDisconnect = false,
     private readonly historyCache: RemoteSessionHistoryCache = new RemoteSessionHistoryCache(),
+    private readonly mediaCache?: RemoteMediaCache,
   ) {}
 
   async invoke(request: TypertGatewayRequest): Promise<unknown> {
@@ -90,6 +97,9 @@ export class RemoteTypertGateway implements RemoteTypertGatewayTarget {
               const result = await this.dispatchRemote(endpoint, payload, sharedSignal)
               if (result.ok) {
                 this.historyCache.setUnary(this.client, sessionId, key, result.value, readEpoch)
+                if (endpoint === 'session/page' || endpoint === 'session/history') {
+                  this.mediaCache?.rememberImages(sessionId, result.value)
+                }
               }
               return result
             } catch (error) {
@@ -103,12 +113,37 @@ export class RemoteTypertGateway implements RemoteTypertGatewayTarget {
         )
       }
     }
+    if (endpoint === 'session/attachment') return this.dispatchAttachment(payload, signal)
     const result = await this.dispatchRemote(endpoint, payload, signal)
     if (isSessionMutationEndpoint(endpoint)) {
       const mutatedSessionId = extractSessionIdFromGatewayPayload(payload)
       if (mutatedSessionId !== undefined) this.historyCache.invalidateSession(mutatedSessionId)
     }
     return result
+  }
+
+  private async dispatchAttachment(payload: unknown, signal: AbortSignal): Promise<TypertRpcResult> {
+    const address = sessionAttachmentAddress(payload)
+    try {
+      const result = await this.dispatchRemote('session/attachment', payload, signal)
+      if (address === undefined || this.mediaCache === undefined) return result
+      if (result.ok) {
+        this.mediaCache.rememberAttachment(address.sessionId, address.attachmentId, result.value)
+        return result
+      }
+      if (isDefinitiveAttachmentMiss(result.error.code)) {
+        this.mediaCache.forgetAttachment(address.sessionId, address.attachmentId)
+        return result
+      }
+      const cached = this.mediaCache.readAttachment(address.sessionId, address.attachmentId)
+      return cached === undefined ? result : { ok: true, value: cached }
+    } catch (error) {
+      if (address !== undefined && !signal.aborted && isTransportMediaFailure(error)) {
+        const cached = this.mediaCache?.readAttachment(address.sessionId, address.attachmentId)
+        if (cached !== undefined) return { ok: true, value: cached }
+      }
+      throw error
+    }
   }
 
   private async dispatchRemote(
@@ -489,8 +524,10 @@ export class RemoteTypertGateway implements RemoteTypertGatewayTarget {
               resolvedSessionId = normalized.header.id
             }
             this.historyCache.recordFollowSnapshot(this.client, resolvedSessionId, normalized)
+            this.mediaCache?.rememberImages(resolvedSessionId, normalized)
           } else {
             this.historyCache.recordFollowFrame(this.client, resolvedSessionId, normalized)
+            this.mediaCache?.rememberImages(resolvedSessionId, normalized)
           }
         }
         yield normalized

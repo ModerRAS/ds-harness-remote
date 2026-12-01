@@ -38,6 +38,7 @@ import { RpcError } from './rpc-router.js'
 import { workspaceFileFailure, workspaceFileFailureReason } from './safe-error.js'
 import type { LocalTypertGateway, TypertRpcResult } from './typert-gateway-contract.js'
 import { isMessageFilePath, MessageFileAttachments, type MessageFileAttachment } from './message-file-attachment.js'
+import { MessageFileJournal } from './message-file-journal.js'
 import { CodexWorkspaceBridge } from './codex-workspace-bridge.js'
 import { BOT_REMOTE_OPERATION_SET, sanitizeBotRequestBody, sanitizeBotResponseJson } from './plugin-route-bridge.js'
 import { HarnessSessionCatalog, isFullSessionListPayload } from './session-list-cache.js'
@@ -348,6 +349,7 @@ export class HarnessRemoteBridge {
   private readonly incomingTransfers = new Map<string, IncomingTransfer>()
   private readonly outgoingTransfers = new Map<string, OutgoingTransfer>()
   private readonly messageFiles = new MessageFileAttachments()
+  private messageJournal?: MessageFileJournal
   private readonly outlineRecords = new OutlineRecordCache()
   private warnedMissingRemoteEvents = false
 
@@ -875,7 +877,8 @@ export class HarnessRemoteBridge {
     this.streams.clear()
     this.incomingTransfers.clear()
     this.outgoingTransfers.clear()
-    this.messageFiles.clear()
+    this.messageJournal?.clear()
+    if (this.messageJournal === undefined) this.messageFiles.clear()
     for (const [, stream] of streams) stream.controller.abort(reason)
     await Promise.all([this.gateway.dispose?.(), this.codexWorkspace?.closeAll()])
   }
@@ -1055,13 +1058,25 @@ export class HarnessRemoteBridge {
     }
   }
 
+  private messageFileIndex(): MessageFileJournal {
+    this.messageJournal ??= new MessageFileJournal(
+      this.messageFiles,
+      (endpoint, payload, signal) => this.gateway.dispatch(endpoint, payload, signal),
+    )
+    return this.messageJournal
+  }
+
+  private messageFileReference(sessionId: string, path: string, signal: AbortSignal): Promise<MessageFileAttachment | undefined> {
+    return this.messageFileIndex().reference(sessionId, path, signal)
+  }
+
   private async resolveMessageFilePayload(payload: unknown, endpoint: string, signal: AbortSignal): Promise<unknown> {
     const deny = () => workspaceFileFailure('WORKSPACE_PATH_DENIED', 'The message attachment is unavailable.', 'outside-root')
     if (!isRecord(payload) || !isRecord(payload.args)) throw deny()
     const args = payload.args
     const sessionId = args.workspaceFileScopeId
     if (typeof sessionId !== 'string' || !isMessageFilePath(args.path)) throw deny()
-    const reference = this.messageFiles.get(sessionId, args.path)
+    const reference = await this.messageFileReference(sessionId, args.path, signal)
     if (reference === undefined || this.attachmentHostPath === undefined) throw deny()
     signal.throwIfAborted()
 

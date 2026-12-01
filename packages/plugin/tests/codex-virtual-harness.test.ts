@@ -510,7 +510,7 @@ describe('CodexVirtualHarness', () => {
     expect(attachment).toMatchObject({
       ok: true,
       value: {
-        attachment: { attachmentId, mediaType: 'image/png', name: 'screen.png' },
+        attachment: { attachmentId, mediaType: 'image/png' },
         data: imageData,
       },
     })

@@ -1,4 +1,5 @@
 import { hydrateBrowseMemory, useBrowseMemory, browseKey, browsePreference, browseScope, saveHostMode } from './src/services/browse-memory'
+import { hydrateMediaCache } from './src/services/media-cache'
 import { startBrowseTracking } from './src/services/browse-tracking'
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { selectKnownMember } from './src/state/store-state'
@@ -313,6 +314,7 @@ function AppNavigator() {
   useEffect(() => {
     let active = true
     void hydrateBrowseMemory()
+    void hydrateMediaCache()
     // bootPhase becomes ready before bootstrap's account wrapper finishes
     // refreshing the device directory. Restore only after that refresh settles.
     void bootstrap().then(() => { if (active) setBootstrapComplete(true) })
