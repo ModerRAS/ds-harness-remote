@@ -10,7 +10,7 @@ import { useTheme } from '../../ui/theme-context'
 import { useThemedStyles } from '../../ui/use-themed-styles'
 import { ExpandCornerIcon } from '../../ui/composer-expand-icons'
 import { triggerLightHaptic } from '../../ui/haptics'
-import { nextStackedOverflowLength, shouldShowExpandCorner, shouldUseStackedComposer } from './composer-gate'
+import { composerActionLayout, nextStackedOverflowLength, shouldShowExpandCorner, shouldUseStackedComposer } from './composer-gate'
 import { createStyles } from './styles'
 
 type BackendChatTextKeys = Record<
@@ -33,6 +33,31 @@ export const BACKEND_CHAT_TEXT_KEYS: Partial<Record<string, BackendChatTextKeys>
 
 /** Soft hint threshold; the composer accepts longer input instead of silently truncating. */
 const LONG_DRAFT_HINT = 12_000
+
+/** Labeled stop control. It sits outside the send button's row. */
+export function ComposerStopControl({ stopping, onStop }: { stopping: boolean; onStop: () => void }) {
+  const { colors } = useTheme()
+  const styles = useThemedStyles(createStyles)
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={strings.chat.stop}
+      accessibilityState={{ disabled: stopping, busy: stopping }}
+      disabled={stopping}
+      onPress={() => {
+        triggerLightHaptic()
+        onStop()
+      }}
+      hitSlop={{ top: 6, bottom: 0, left: 6, right: 6 }}
+      style={({ pressed }) => [styles.stopRowButton, pressed && !stopping && styles.stopRowPressed, stopping && styles.stopRowBusy]}
+    >
+      {stopping
+        ? <ActivityIndicator size="small" color={colors.ink} />
+        : <CircleStop size={16} color={colors.ink} />}
+      <Text numberOfLines={1} style={styles.stopRowLabel}>{strings.chat.stop}</Text>
+    </Pressable>
+  )
+}
 
 /** Shared input adapter so both Agent chat and DS-Bot reuse the same composer shell. */
 export type ComposerInputBridge = {
@@ -117,16 +142,19 @@ export function ChatComposer({ backend, draft, quotes, onRemoveQuote, headerSlot
     draft,
     contentHeight: effectiveContentHeight,
   })
-  const showStopAndSend = (replyActive || commandRunning) && hasComposerContent
-  const showPromptsButton = onOpenPrompts !== undefined && !showStopAndSend
+  const actions = composerActionLayout({ replyActive, commandRunning })
+  const showPromptsButton = onOpenPrompts !== undefined
   const hasHeaderSlot = headerSlot !== undefined && headerSlot !== null && headerSlot !== false
-  const rightInlineReserve = 40
-    + (showPromptsButton ? 40 : 0)
-    + (showStopAndSend ? 40 : 0)
+  const rightInlineReserve = 40 + (showPromptsButton ? 40 : 0)
   return <>
     <View style={{ position: 'relative', zIndex: 20 }}>
       {mentionType !== null && (
         <MentionPopover groups={mentionGroups} onDismiss={closeMention} emptyText={strings.mention.noMatches} />
+      )}
+      {actions.stopRow && (
+        <View style={styles.stopRow}>
+          <ComposerStopControl stopping={stopping} onStop={onStop} />
+        </View>
       )}
       <View style={[styles.composerCard, (hasQuotes || hasHeaderSlot) && styles.composerCardWithQuotes]}>
         {(hasHeaderSlot || hasQuotes) && (
@@ -230,60 +258,22 @@ export function ChatComposer({ backend, draft, quotes, onRemoveQuote, headerSlot
                   <Zap size={19} color={!composerDisabled ? colors.ink : colors.disabled} />
                 </Pressable>
               )}
-              {(replyActive || commandRunning) && !hasComposerContent
-                ? <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={strings.chat.stop}
-                  accessibilityState={{ disabled: stopping, busy: stopping }}
-                  disabled={stopping}
-                  onPress={() => {
-                    triggerLightHaptic()
-                    onStop()
-                  }}
-                  hitSlop={6}
-                  style={({ pressed }) => [styles.stopButton, pressed && !stopping && styles.stopPressed, stopping && styles.sendDisabled]}
-                >
-                  {stopping
-                    ? <ActivityIndicator size="small" color={colors.onInverse} />
-                    : <CircleStop size={18} color={colors.onInverse} />}
-                </Pressable>
-                : <>
-                  {/* With text in the composer the primary action is the send
-                    (queueing) button — tapping where Send lives must never stop
-                    the running task (official InputBar behaviour). Stop stays
-                    available as its own secondary button. */}
-                  {(replyActive || commandRunning) && (
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={strings.chat.stop}
-                      accessibilityState={{ disabled: stopping, busy: stopping }}
-                      disabled={stopping}
-                      onPress={() => {
-                        triggerLightHaptic()
-                        onStop()
-                      }}
-                      hitSlop={6}
-                      style={({ pressed }) => [styles.stopButtonSmall, pressed && !stopping && styles.stopPressed, stopping && styles.sendDisabled]}
-                    >
-                      {stopping
-                        ? <ActivityIndicator size="small" color={colors.onInverse} />
-                        : <CircleStop size={16} color={colors.onInverse} />}
-                    </Pressable>
-                  )}
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={strings.chat.send}
-                    accessibilityState={{ disabled: sendDisabled, busy: sending }}
-                    disabled={sendDisabled}
-                    onPress={onSubmit}
-                    hitSlop={6}
-                    style={({ pressed }) => [styles.sendButton, pressed && styles.sendPressed, !sending && sendDisabled && styles.sendDisabled]}
-                  >
-                    {sending
-                      ? <ActivityIndicator size="small" color={colors.onInverse ?? colors.white} />
-                      : <ArrowUp size={18} color={sendDisabled ? colors.subtle : (colors.onInverse ?? colors.white)} strokeWidth={2.4} />}
-                  </Pressable>
-                </>}
+              {/* Trailing slot stays Send, including after the draft clears.
+                  Stop lives on the row above the card, so a second tap here
+                  cannot cancel the reply. */}
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={strings.chat.send}
+                accessibilityState={{ disabled: sendDisabled, busy: sending }}
+                disabled={sendDisabled}
+                onPress={onSubmit}
+                hitSlop={6}
+                style={({ pressed }) => [styles.sendButton, pressed && styles.sendPressed, !sending && sendDisabled && styles.sendDisabled]}
+              >
+                {sending
+                  ? <ActivityIndicator size="small" color={colors.onInverse ?? colors.white} />
+                  : <ArrowUp size={18} color={sendDisabled ? colors.subtle : (colors.onInverse ?? colors.white)} strokeWidth={2.4} />}
+              </Pressable>
             </View>
           </View>
           {showExpand && (

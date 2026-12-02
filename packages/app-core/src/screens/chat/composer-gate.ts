@@ -74,6 +74,25 @@ export function resolveHarnessSendMode(input: {
   return input.running ? input.preferredMode : 'queue'
 }
 
+/** The trailing composer control. Stop never takes this slot. */
+export type ComposerTrailingAction = 'send'
+
+/**
+ * Sending clears the draft and used to swap the trailing circle into Stop,
+ * so a second tap on the same coordinate cancelled the reply. The trailing
+ * control stays Send in every state. Stop is a separate row above the card
+ * while a reply or a tracked host command is running.
+ */
+export function composerActionLayout(input: {
+  replyActive: boolean
+  commandRunning?: boolean
+}): { trailing: ComposerTrailingAction; stopRow: boolean } {
+  return {
+    trailing: 'send',
+    stopRow: input.replyActive || input.commandRunning === true,
+  }
+}
+
 /**
  * Track whether the composer should promote from inline single-row mode
  * (`[+] [Input] [⚡] [↑]`) to the two-row stacked layout (`[Input]` above
