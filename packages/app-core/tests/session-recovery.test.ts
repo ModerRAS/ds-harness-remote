@@ -1545,6 +1545,56 @@ describe('session restore state machine', () => {
 
 })
 
+describe('session creation workspace', () => {
+  it('sends the workspace that already contains the current session when new chat omits an id', async () => {
+    useAppStore.setState({
+      workspaces: [{ workspaceId: 'workspace-a', title: 'A', path: '/a', createdAt: '', updatedAt: '', sessionIds: ['s1'] }],
+    })
+    const created = { ...session, sessionId: 'new', blank: true }
+    proxy.sessionCreate.mockResolvedValue({ sessionId: 'new' })
+    proxy.sessionList.mockResolvedValue([session, created])
+    expect(await useAppStore.getState().createSession()).toBe(true)
+    expect(proxy.sessionCreate).toHaveBeenCalledWith('workspace-a')
+    expect(useAppStore.getState().workspaces.find(item => item.workspaceId === 'workspace-a')?.sessionIds).toContain('new')
+  })
+
+  it('sends the longest workspace path that contains the current cwd', async () => {
+    const current = { ...session, cwd: '/repo/src/lib' }
+    useAppStore.setState({
+      selectedSession: current,
+      sessions: [current],
+      workspaces: [
+        { workspaceId: 'repo', title: 'repo', path: '/repo', createdAt: '', updatedAt: '', sessionIds: [] },
+        { workspaceId: 'src', title: 'src', path: '/repo/src', createdAt: '', updatedAt: '', sessionIds: [] },
+      ],
+    })
+    const created = { ...current, sessionId: 'new', blank: true }
+    proxy.sessionCreate.mockResolvedValue({ sessionId: 'new' })
+    proxy.sessionList.mockResolvedValue([current, created])
+    expect(await useAppStore.getState().createSession()).toBe(true)
+    expect(proxy.sessionCreate).toHaveBeenCalledWith('src')
+  })
+
+  it('keeps the new session in that workspace when the following catalog baseline has not attached it', async () => {
+    const workspace = { workspaceId: 'workspace-a', title: 'A', path: '/a', createdAt: '', updatedAt: '', sessionIds: ['s1'] }
+    useAppStore.setState({ workspaces: [workspace] })
+    const created = { ...session, sessionId: 'new', blank: true }
+    proxy.sessionCreate.mockResolvedValue({ sessionId: 'new' })
+    proxy.sessionList.mockResolvedValue([session, created])
+    proxy.workspaceList.mockResolvedValue({ items: [{ ...workspace }], archivedSessionIds: [], pinnedSessionIds: [] })
+    expect(await useAppStore.getState().createSession('workspace-a')).toBe(true)
+    await useAppStore.getState().syncHarnessCatalog()
+    expect(useAppStore.getState().workspaces.find(item => item.workspaceId === 'workspace-a')?.sessionIds).toContain('new')
+    proxy.workspaceList.mockResolvedValue({
+      items: [{ ...workspace, sessionIds: ['s1', 'new'] }],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    })
+    await useAppStore.getState().syncHarnessCatalog()
+    expect(useAppStore.getState().pendingWorkspaceMembership).toEqual({})
+  })
+})
+
 describe('session creation single flight', () => {
   it('reuses the newest idle blank in the same workspace and backend on repeated new-chat requests', async () => {
     const older = { ...session, sessionId: 'older', blank: true }

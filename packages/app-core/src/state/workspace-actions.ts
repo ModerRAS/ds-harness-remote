@@ -36,6 +36,7 @@ import type { AndroidRemoteRuntime } from '../services/remote-runtime'
 import { saveFavoriteWorkspaces, saveRecentWorkspaces } from '../services/storage'
 import type { RemoteSession, WorkspaceView } from '../types'
 import { acpClientForBackend } from './acp-backend-helpers'
+import { applyPendingWorkspaceMembership } from './pending-workspace-membership'
 import { loadSavedCodexPermissions, withBestCodexPermission } from './codex-session-state'
 import type { AppState, StoreAccess } from './store-state'
 
@@ -257,6 +258,13 @@ export function createWorkspaceActions({ set, get, connection, getConnectionGene
             : archivedSessionIds !== undefined
               ? currentPinned.filter(id => !archivedSet.has(id))
               : undefined
+          const merged = applyPendingWorkspaceMembership({
+            pending: state.pendingWorkspaceMembership,
+            backend,
+            workspaces: [...state.workspaces.filter(item => (item.backend ?? 'harness') !== backend), ...catalog.workspaces],
+            sessions: [...state.sessions.filter(item => (item.backend ?? 'harness') !== backend), ...catalog.sessions],
+            archivedSessionIds: nextArchived,
+          })
           return {
             hostWorkspaceGit: connection.hasWorkspaceGit?.() ?? false,
             codexAvailable: connection.hasCodex(),
@@ -268,11 +276,12 @@ export function createWorkspaceActions({ set, get, connection, getConnectionGene
             hermesAvailable: connection.hasHermes(),
             kimiAvailable: connection.hasKimi(),
             customAcpBackends: connection.customAcpBackends?.() ?? [],
-            workspaces: [...state.workspaces.filter(item => (item.backend ?? 'harness') !== backend), ...catalog.workspaces],
-            sessions: [...state.sessions.filter(item => (item.backend ?? 'harness') !== backend), ...catalog.sessions],
+            workspaces: merged.workspaces,
+            sessions: merged.sessions,
+            pendingWorkspaceMembership: merged.pending,
             ...(archivedSessionIds === undefined ? {} : { archivedSessionIds }),
             ...(nextPinnedSessionIds === undefined ? {} : { pinnedSessionIds: nextPinnedSessionIds }),
-            selectedSession: catalog.sessions.find(item => item.sessionId === state.selectedSession?.sessionId) ?? state.selectedSession,
+            selectedSession: merged.sessions.find(item => item.sessionId === state.selectedSession?.sessionId) ?? state.selectedSession,
             workspaceCatalog: { backend, loading: false },
           }
         })

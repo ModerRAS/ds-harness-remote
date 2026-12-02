@@ -27,6 +27,15 @@ export function codexProjectWorkspaceId(projectId: string): string {
   return `${CODEX_WORKSPACE_PREFIX}project:${projectId}`
 }
 
+const CODEX_PROJECT_WORKSPACE_PREFIX = `${CODEX_WORKSPACE_PREFIX}project:`
+
+/** Recover the CodeX project id stored in a virtual workspace id. */
+export function codexProjectIdFromWorkspaceId(workspaceId: string): string | undefined {
+  if (!workspaceId.startsWith(CODEX_PROJECT_WORKSPACE_PREFIX)) return undefined
+  const projectId = workspaceId.slice(CODEX_PROJECT_WORKSPACE_PREFIX.length)
+  return projectId.length > 0 ? projectId : undefined
+}
+
 interface CodexProjectRoot {
   path: string
 }
@@ -107,8 +116,16 @@ export async function loadCatalog(
   if (pendingThreads !== undefined) {
     const listedIds = new Set(threads.map(thread => string(thread.id)).filter((id): id is string => id !== undefined))
     for (const [threadId, thread] of pendingThreads) {
-      if (listedIds.has(threadId)) pendingThreads.delete(threadId)
-      else threads.unshift(thread)
+      if (listedIds.has(threadId)) {
+        // thread/start cannot carry a project id. Keep the workspace that
+        // created the thread once the App Server lists it without one.
+        const listed = threads.find(item => string(item.id) === threadId)
+        const pendingProjectId = string(thread.projectId)
+        if (listed !== undefined && pendingProjectId !== undefined && string(listed.projectId) === undefined) {
+          listed.projectId = pendingProjectId
+        }
+        pendingThreads.delete(threadId)
+      } else threads.unshift(thread)
     }
   }
   if (projects.length === 0) {

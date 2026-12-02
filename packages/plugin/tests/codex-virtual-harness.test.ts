@@ -1124,6 +1124,52 @@ describe('CodexVirtualHarness', () => {
     ])
   }, 10000)
 
+  it('publishes a new CodeX thread into the requested workspace before the thread is listed', async () => {
+    const client = fakeCodex()
+    const originalRequest = client.request.getMockImplementation() as
+      | ((method: string, params?: Record<string, unknown>, signal?: AbortSignal) => Promise<unknown>)
+      | undefined
+    client.request.mockImplementation(async (method: string, params?: Record<string, unknown>, signal?: AbortSignal) => {
+      if (method === 'thread/start') {
+        return {
+          thread: {
+            id: 'hidden_1',
+            cwd: '/elsewhere',
+            createdAt: 5,
+            updatedAt: 5,
+            status: { type: 'idle' },
+            turns: [],
+          },
+        }
+      }
+      return originalRequest?.(method, params, signal)
+    })
+    const target = new CodexVirtualHarness(client, { deviceId: 'host-1', name: 'Host' })
+    const signal = new AbortController().signal
+    await target.selectWorkspace('codex-workspace:project:repo-project', signal)
+    const follow = (await target.open('workspace/follow', { args: {} }, signal))[Symbol.asyncIterator]()
+    expect((await follow.next()).value).toMatchObject({ type: 'baseline' })
+    const created = await target.dispatch('session/create', {
+      args: { request: { workspaceId: 'codex-workspace:project:repo-project' } },
+    }, signal)
+    expect(created).toMatchObject({ ok: true, value: { sessionId: 'codex:hidden_1' } })
+    const frames: unknown[] = []
+    for (let index = 0; index < 6; index += 1) {
+      const frame = await follow.next()
+      frames.push(frame.value)
+      if (JSON.stringify(frame.value).includes('codex:hidden_1')) break
+    }
+    expect(JSON.stringify(frames)).toContain('codex:hidden_1')
+    const listed = await target.dispatch('workspace/list', { args: {} }, signal)
+    const items = (listed as { ok: true; value: { items: Array<{ workspaceId: string; sessionIds: string[] }> } }).value.items
+    expect(items.find(item => item.workspaceId === 'codex-workspace:project:repo-project')?.sessionIds).toContain('codex:hidden_1')
+    const start = client.request.mock.calls.find(call => call[0] === 'thread/start')
+    expect(start?.[1]).toMatchObject({ cwd: '/workspace/repo' })
+    expect(start?.[1]).not.toHaveProperty('projectId')
+    await follow.return?.()
+    await target.close()
+  })
+
   it('starts the first turn in a freshly created CodeX Thread without resuming it first', async () => {
     const client = fakeCodex()
     const target = new CodexVirtualHarness(client, { deviceId: 'host-1', name: 'Host' })

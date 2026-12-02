@@ -564,7 +564,8 @@ export class AcpVirtualHarness implements RemoteTypertGatewayTarget {
     const session = this.registerSession(forked.sessionId, source.cwd, source.title ? `${source.title} (fork)` : undefined, Date.now(), Date.now(), source.blank)
     if (source.modes !== undefined) session.modes = { ...source.modes }
     if (source.agentPreset !== undefined) session.agentPreset = source.agentPreset
-    this.attachSessionToWorkspace(source.cwd, session.sessionId)
+    const ownerId = [...this.workspaceById.values()].find(item => item.sessionIds.includes(source.sessionId))?.workspaceId
+    this.attachSessionToWorkspace(source.cwd, session.sessionId, ownerId)
     this.publishWorkspaceBaseline()
     const summarySeq = this.nextProjectionSeq(session.sessionId)
     this.events.emitRemoteEvent('api-session/added', [this.sessionSummary(session, summarySeq)])
@@ -664,7 +665,7 @@ export class AcpVirtualHarness implements RemoteTypertGatewayTarget {
       return failure('session-already-exists', 'The backend returned an existing conversation for a new Session.')
     }
     const session = this.registerSession(created.sessionId, cwd, workspace?.title)
-    this.attachSessionToWorkspace(cwd, session.sessionId)
+    this.attachSessionToWorkspace(cwd, session.sessionId, workspace?.workspaceId)
     this.publishWorkspaceBaseline()
     const summarySeq = this.nextProjectionSeq(session.sessionId)
     this.events.emitRemoteEvent('api-session/added', [this.sessionSummary(session, summarySeq)])
@@ -1178,9 +1179,11 @@ export class AcpVirtualHarness implements RemoteTypertGatewayTarget {
     }
   }
 
-  private attachSessionToWorkspace(cwd: string, sessionId: string): void {
-    const workspace = [...this.workspaceById.values()].find(item => item.path === cwd)
-      ?? createAcpWorkspaceView(cwd, this.backend)
+  private attachSessionToWorkspace(cwd: string, sessionId: string, workspaceId?: string): void {
+    const requested = workspaceId === undefined ? undefined : this.workspaceById.get(workspaceId)
+    const normalized = normalizeAcpPath(cwd)
+    const byPath = [...this.workspaceById.values()].find(item => normalizeAcpPath(item.path) === normalized)
+    const workspace = requested ?? byPath ?? createAcpWorkspaceView(cwd, this.backend)
     const sessionIds = [sessionId, ...workspace.sessionIds.filter(id => id !== sessionId)]
     const next = {
       ...workspace,
@@ -1198,7 +1201,7 @@ export class AcpVirtualHarness implements RemoteTypertGatewayTarget {
     const sessionId = created.sessionId
     const title = this.backend === 'antigravity' ? 'Antigravity' : this.backend === 'opencode' ? 'OpenCode' : workspace.title
     const session = this.registerSession(sessionId, cwd, title)
-    this.attachSessionToWorkspace(cwd, session.sessionId)
+    this.attachSessionToWorkspace(cwd, session.sessionId, workspace.workspaceId)
     const summarySeq = this.nextProjectionSeq(session.sessionId)
     this.events.emitRemoteEvent('api-session/added', [this.sessionSummary(session, summarySeq)])
     this.events.publishProjection(session.sessionId, 'title', session.title ?? this.backendLabel(), this.nextProjectionSeq(session.sessionId))
@@ -1490,6 +1493,11 @@ const ALLOWED_HOST_CARRIER_DISPATCH_EXACT = new Set([
   'speech/configure',
   'speech/cancelPreparation',
 ])
+
+function normalizeAcpPath(path: string): string {
+  const unified = path.replace(/\\/g, '/').replace(/\/+$/u, '')
+  return unified.length === 0 ? '/' : unified
+}
 
 function isAllowedHostCarrierDispatch(endpoint: string): boolean {
   return ALLOWED_HOST_CARRIER_DISPATCH_EXACT.has(endpoint)

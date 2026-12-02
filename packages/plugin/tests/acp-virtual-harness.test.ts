@@ -349,6 +349,30 @@ describe('AcpVirtualHarness', () => {
     await target.close()
   })
 
+  it('attaches a new session to the requested workspace when the cwd spelling differs', async () => {
+    const client = fakeAcp()
+    let createdCount = 0
+    client.createSession.mockImplementation(async (cwd: string) => {
+      createdCount += 1
+      return { sessionId: createdCount === 1 ? 'initial' : 'fresh', cwd }
+    })
+    const target = new AcpVirtualHarness(client, { deviceId: 'host', name: 'Host' }, 'cursor')
+    const signal = new AbortController().signal
+    const workspace = await target.selectOrCreateWorkspace('/test')
+    const created = await target.dispatch('session/create', {
+      args: { request: { workspaceId: workspace.workspaceId, cwd: '/test/' } },
+    }, signal)
+    expect(created.ok).toBe(true)
+    if (!created.ok) throw new Error('create failed')
+    const sessionId = (created.value as { sessionId: string }).sessionId
+    const listed = await target.dispatch('workspace/list', { args: {} }, signal)
+    expect(listed.ok).toBe(true)
+    if (!listed.ok) throw new Error('list failed')
+    const items = (listed.value as { items: Array<{ workspaceId: string; path: string; sessionIds: string[] }> }).items
+    expect(items.filter(item => item.sessionIds.includes(sessionId)).map(item => item.workspaceId)).toEqual([workspace.workspaceId])
+    await target.close()
+  })
+
   it('passes AGY images and exposes attachments only in their own Session', async () => {
     const data = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII='
     let onFrame: ((frame: AgentAcpFrameData) => void) | undefined

@@ -83310,7 +83310,8 @@ var AcpVirtualHarness = class _AcpVirtualHarness {
     const session2 = this.registerSession(forked.sessionId, source.cwd, source.title ? `${source.title} (fork)` : void 0, Date.now(), Date.now(), source.blank);
     if (source.modes !== void 0) session2.modes = { ...source.modes };
     if (source.agentPreset !== void 0) session2.agentPreset = source.agentPreset;
-    this.attachSessionToWorkspace(source.cwd, session2.sessionId);
+    const ownerId = [...this.workspaceById.values()].find((item) => item.sessionIds.includes(source.sessionId))?.workspaceId;
+    this.attachSessionToWorkspace(source.cwd, session2.sessionId, ownerId);
     this.publishWorkspaceBaseline();
     const summarySeq = this.nextProjectionSeq(session2.sessionId);
     this.events.emitRemoteEvent("api-session/added", [this.sessionSummary(session2, summarySeq)]);
@@ -83402,7 +83403,7 @@ var AcpVirtualHarness = class _AcpVirtualHarness {
       return failure2("session-already-exists", "The backend returned an existing conversation for a new Session.");
     }
     const session2 = this.registerSession(created.sessionId, cwd2, workspace2?.title);
-    this.attachSessionToWorkspace(cwd2, session2.sessionId);
+    this.attachSessionToWorkspace(cwd2, session2.sessionId, workspace2?.workspaceId);
     this.publishWorkspaceBaseline();
     const summarySeq = this.nextProjectionSeq(session2.sessionId);
     this.events.emitRemoteEvent("api-session/added", [this.sessionSummary(session2, summarySeq)]);
@@ -83866,8 +83867,11 @@ var AcpVirtualHarness = class _AcpVirtualHarness {
       if (this.backend === "pi" || this.backend === "claude" || this.backend === "hermes" || this.backend === "kimi") throw error62;
     }
   }
-  attachSessionToWorkspace(cwd2, sessionId) {
-    const workspace2 = [...this.workspaceById.values()].find((item) => item.path === cwd2) ?? createAcpWorkspaceView(cwd2, this.backend);
+  attachSessionToWorkspace(cwd2, sessionId, workspaceId) {
+    const requested = workspaceId === void 0 ? void 0 : this.workspaceById.get(workspaceId);
+    const normalized = normalizeAcpPath(cwd2);
+    const byPath = [...this.workspaceById.values()].find((item) => normalizeAcpPath(item.path) === normalized);
+    const workspace2 = requested ?? byPath ?? createAcpWorkspaceView(cwd2, this.backend);
     const sessionIds = [sessionId, ...workspace2.sessionIds.filter((id7) => id7 !== sessionId)];
     const next = {
       ...workspace2,
@@ -83884,7 +83888,7 @@ var AcpVirtualHarness = class _AcpVirtualHarness {
     const sessionId = created.sessionId;
     const title = this.backend === "antigravity" ? "Antigravity" : this.backend === "opencode" ? "OpenCode" : workspace2.title;
     const session2 = this.registerSession(sessionId, cwd2, title);
-    this.attachSessionToWorkspace(cwd2, session2.sessionId);
+    this.attachSessionToWorkspace(cwd2, session2.sessionId, workspace2.workspaceId);
     const summarySeq = this.nextProjectionSeq(session2.sessionId);
     this.events.emitRemoteEvent("api-session/added", [this.sessionSummary(session2, summarySeq)]);
     this.events.publishProjection(session2.sessionId, "title", session2.title ?? this.backendLabel(), this.nextProjectionSeq(session2.sessionId));
@@ -84146,6 +84150,10 @@ var ALLOWED_HOST_CARRIER_DISPATCH_EXACT = /* @__PURE__ */ new Set([
   "speech/configure",
   "speech/cancelPreparation"
 ]);
+function normalizeAcpPath(path) {
+  const unified = path.replace(/\\/g, "/").replace(/\/+$/u, "");
+  return unified.length === 0 ? "/" : unified;
+}
 function isAllowedHostCarrierDispatch(endpoint) {
   return ALLOWED_HOST_CARRIER_DISPATCH_EXACT.has(endpoint) || ALLOWED_HOST_CARRIER_DISPATCH_PREFIXES.some((prefix) => endpoint.startsWith(prefix));
 }
@@ -86513,6 +86521,12 @@ var MAX_CODEX_PAGES = 32;
 function codexProjectWorkspaceId(projectId) {
   return `${CODEX_WORKSPACE_PREFIX}project:${projectId}`;
 }
+var CODEX_PROJECT_WORKSPACE_PREFIX = `${CODEX_WORKSPACE_PREFIX}project:`;
+function codexProjectIdFromWorkspaceId(workspaceId) {
+  if (!workspaceId.startsWith(CODEX_PROJECT_WORKSPACE_PREFIX)) return void 0;
+  const projectId = workspaceId.slice(CODEX_PROJECT_WORKSPACE_PREFIX.length);
+  return projectId.length > 0 ? projectId : void 0;
+}
 async function discoverCodexVirtualWorkspaces(client, signal) {
   return (await loadCatalog(client, signal)).workspaces;
 }
@@ -86525,8 +86539,14 @@ async function loadCatalog(client, signal, pendingThreads) {
   if (pendingThreads !== void 0) {
     const listedIds = new Set(threads.map((thread) => string5(thread.id)).filter((id7) => id7 !== void 0));
     for (const [threadId, thread] of pendingThreads) {
-      if (listedIds.has(threadId)) pendingThreads.delete(threadId);
-      else threads.unshift(thread);
+      if (listedIds.has(threadId)) {
+        const listed = threads.find((item) => string5(item.id) === threadId);
+        const pendingProjectId = string5(thread.projectId);
+        if (listed !== void 0 && pendingProjectId !== void 0 && string5(listed.projectId) === void 0) {
+          listed.projectId = pendingProjectId;
+        }
+        pendingThreads.delete(threadId);
+      } else threads.unshift(thread);
     }
   }
   if (projects.length === 0) {
@@ -87182,7 +87202,6 @@ var CodexEventCarrier = class {
   }
   async workspaceFollow(signal) {
     const queue = new AsyncValueQueue2(signal);
-    this.context.workspaceStreams.add(queue);
     const catalog = await this.context.refreshCatalog(signal);
     queue.push({
       type: "baseline",
@@ -87192,6 +87211,7 @@ var CodexEventCarrier = class {
         pinnedSessionIds: []
       }
     });
+    this.context.workspaceStreams.add(queue);
     return queue.iterate(() => this.context.workspaceStreams.delete(queue));
   }
   async sessionControl(signal) {
@@ -88935,13 +88955,22 @@ var CodexVirtualHarness = class _CodexVirtualHarness {
       permissionPreset: requestedPreset
     }, signal));
     const permissionPreset2 = codexPermissionPresetFromResponse(result) ?? requestedPreset;
-    const thread = { ...record5(result.thread), cwd: cwd2, turns: array3(record5(result.thread).turns) };
+    const sourceThread = record5(result.thread);
+    const projectId = workspace2 === void 0 ? void 0 : codexProjectIdFromWorkspaceId(workspace2.workspaceId);
+    const thread = {
+      ...sourceThread,
+      cwd: cwd2,
+      ...projectId === void 0 || string5(sourceThread.projectId) !== void 0 ? {} : { projectId },
+      turns: array3(sourceThread.turns)
+    };
     const projected = projectCodexThread(thread);
     if (projected === void 0) return failure3("internal", "CodeX returned an invalid Thread.");
     this.pendingThreads.set(projected.nativeId, thread);
     this.blankThreads.add(projected.nativeId);
     this.selectedModels.set(projected.id, selection);
     this.selectedPermissions.set(projected.id, permissionPreset2);
+    this.placePendingSession(catalog, workspace2?.workspaceId, projected.id);
+    this.publishWorkspaceBaseline(catalog);
     void this.refreshAndPublishWorkspaces(true).catch(() => void 0);
     const seq = this.nextProjectionSeq();
     this.events.emitRemoteEvent("api-session/added", [this.sessionSummary(projected, {
@@ -89275,6 +89304,13 @@ var CodexVirtualHarness = class _CodexVirtualHarness {
         }
       }
     });
+  }
+  placePendingSession(catalog, workspaceId, sessionId) {
+    if (workspaceId === void 0) return;
+    const workspace2 = catalog.workspaces.find((item) => item.workspaceId === workspaceId);
+    if (workspace2 === void 0 || workspace2.sessionIds.includes(sessionId)) return;
+    workspace2.sessionIds.unshift(sessionId);
+    workspace2.sessionCount = workspace2.sessionIds.length;
   }
   async refreshAndPublishWorkspaces(force = false) {
     const catalog = await this.refreshCatalog(void 0, force).catch(() => void 0);
