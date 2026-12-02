@@ -7,6 +7,7 @@ import {
   isQuickPromptActionMode,
   nextStackedOverflowLength,
   policyHintVisible,
+  composerActionLayout,
   resolveHarnessSendMode,
   shouldShowExpandCorner,
   shouldUseStackedComposer,
@@ -280,5 +281,13 @@ describe('Compact composer footer policy hint and moved controls localization', 
     expect(resolveHarnessSendMode({ running: false, preferredMode: 'steer' })).toBe('queue')
     expect(resolveHarnessSendMode({ running: true, preferredMode: 'queue' })).toBe('queue')
     expect(resolveHarnessSendMode({ running: true, preferredMode: 'steer' })).toBe('steer')
+  })
+
+  it('keeps the trailing composer slot on send and lifts stop onto its own row', () => {
+    expect(composerActionLayout({ replyActive: false })).toEqual({ trailing: 'send', stopRow: false })
+    expect(composerActionLayout({ replyActive: false, commandRunning: false })).toEqual({ trailing: 'send', stopRow: false })
+    expect(composerActionLayout({ replyActive: true })).toEqual({ trailing: 'send', stopRow: true })
+    expect(composerActionLayout({ replyActive: false, commandRunning: true })).toEqual({ trailing: 'send', stopRow: true })
+    expect(composerActionLayout({ replyActive: true, commandRunning: true })).toEqual({ trailing: 'send', stopRow: true })
   })
 })

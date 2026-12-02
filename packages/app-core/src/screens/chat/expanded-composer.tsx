@@ -1,11 +1,10 @@
-import { ArrowUp, CircleStop, X } from 'lucide-react-native'
+import { ArrowUp, X } from 'lucide-react-native'
 import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { ActivityIndicator, Animated, Easing, Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { strings } from '../../locales/i18n'
 import type { RemoteSession } from '../../types'
 import { CollapseCornerIcon } from '../../ui/composer-expand-icons'
-import { triggerLightHaptic } from '../../ui/haptics'
 import { splitDraftSegments } from '../../ui/mention-popover'
 import { formatQuoteDraftSnippet } from '../../ui/quote-helpers'
 import { QuoteMarkIcon } from '../../ui/quote-preview'
@@ -14,7 +13,8 @@ import { useTheme } from '../../ui/theme-context'
 import { useThemedStyles } from '../../ui/use-themed-styles'
 import { easingCurve } from '../../ui/motion'
 import { useReduceMotion } from '../../ui/use-reduce-motion'
-import { type ComposerInputBridge } from './composer'
+import { ComposerStopControl, type ComposerInputBridge } from './composer'
+import { composerActionLayout } from './composer-gate'
 import { createStyles } from './styles'
 
 type BackendChatTextKeys = Record<
@@ -41,12 +41,13 @@ export type ExpandedComposerProps = {
   draft: string
   quotes?: string[]
   onRemoveQuote?: (index: number) => void
-  hasAttachments?: boolean
   input: Pick<ComposerInputBridge, 'selection' | 'onChangeText' | 'onSelectionChange'>
   accessibilityLabel?: string
   placeholder?: string
   highlightMentionTokens?: boolean
   replyActive: boolean
+  /** A tracked Host command (for example `/compact`) is running. */
+  commandRunning?: boolean
   stopping: boolean
   sending?: boolean
   sendDisabled: boolean
@@ -71,12 +72,12 @@ function ExpandedComposerContent({
   draft,
   quotes,
   onRemoveQuote,
-  hasAttachments,
   input,
   accessibilityLabel,
   placeholder,
   highlightMentionTokens = true,
   replyActive,
+  commandRunning,
   stopping,
   sending = false,
   sendDisabled,
@@ -86,7 +87,7 @@ function ExpandedComposerContent({
   const { colors } = useTheme()
   const styles = useThemedStyles(createStyles)
   const insets = useSafeAreaInsets()
-  const hasContent = draft.trim().length > 0 || (quotes?.length ?? 0) > 0 || Boolean(hasAttachments)
+  const actions = composerActionLayout({ replyActive, commandRunning })
   const { selection, onChangeText, onSelectionChange } = input
   const showTokenHighlight = highlightMentionTokens !== false
   const draftSegments = useMemo(() => (showTokenHighlight ? splitDraftSegments(draft) : []), [draft, showTokenHighlight])
@@ -218,44 +219,25 @@ function ExpandedComposerContent({
           </TextInput>
         </View>
 
-        <View style={styles.expandedFooter}>
-          {replyActive && !hasContent ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={strings.chat.stop}
-              accessibilityState={{ disabled: stopping, busy: stopping }}
-              disabled={stopping}
-              onPress={() => {
-                triggerLightHaptic()
-                onStop()
-              }}
-              style={({ pressed }) => [styles.stopButton, pressed && !stopping && styles.stopPressed, stopping && styles.sendDisabled]}
-            >
-              {stopping ? (
-                <ActivityIndicator size="small" color={colors.onInverse} />
-              ) : (
-                <CircleStop size={20} color={colors.onInverse} />
-              )}
-            </Pressable>
-          ) : (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={strings.chat.send}
-              accessibilityState={{ disabled: sendDisabled, busy: sending }}
-              disabled={sendDisabled}
-              onPress={() => {
-                onSubmit()
-                onClose()
-              }}
-              style={({ pressed }) => [styles.sendButton, pressed && styles.sendPressed, !sending && sendDisabled && styles.sendDisabled]}
-            >
-              {sending ? (
-                <ActivityIndicator size="small" color={colors.onInverse ?? colors.white} />
-              ) : (
-                <ArrowUp size={20} color={sendDisabled ? colors.subtle : (colors.onInverse ?? colors.white)} strokeWidth={2.4} />
-              )}
-            </Pressable>
-          )}
+        <View style={[styles.expandedFooter, actions.stopRow && styles.expandedFooterSplit]}>
+          {actions.stopRow ? <ComposerStopControl stopping={stopping} onStop={onStop} /> : null}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={strings.chat.send}
+            accessibilityState={{ disabled: sendDisabled, busy: sending }}
+            disabled={sendDisabled}
+            onPress={() => {
+              onSubmit()
+              onClose()
+            }}
+            style={({ pressed }) => [styles.sendButton, pressed && styles.sendPressed, !sending && sendDisabled && styles.sendDisabled]}
+          >
+            {sending ? (
+              <ActivityIndicator size="small" color={colors.onInverse ?? colors.white} />
+            ) : (
+              <ArrowUp size={20} color={sendDisabled ? colors.subtle : (colors.onInverse ?? colors.white)} strokeWidth={2.4} />
+            )}
+          </Pressable>
         </View>
       </Animated.View>
     </View>

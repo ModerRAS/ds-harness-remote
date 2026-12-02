@@ -2251,9 +2251,9 @@ const ChatConversationPane = memo(function ChatConversationPane({
         draft={draft}
         quotes={quotes}
         onRemoveQuote={index => setQuotes(current => current.filter((_, i) => i !== index))}
-        hasAttachments={images.length > 0 || stagedFiles.length > 0 || stagedReferences.length > 0 || pendingHandoff !== undefined}
         input={mentionInput}
         replyActive={replyActive && !acpReadOnly}
+        commandRunning={commandRunning}
         stopping={stopping}
         sendDisabled={sendDisabled}
         onSubmit={() => void submit()}
