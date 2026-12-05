@@ -6,6 +6,13 @@ import type { LocalTypertGateway, TypertRpcResult } from './typert-gateway-contr
  * The fill uses this object's lifetime, not the remote connection that asked
  * for the list. A dropped phone or the bridge's 60s RPC timeout ends that
  * caller's wait and leaves the DSH read running.
+ *
+ * A `interactions: 'none'` peer cannot subscribe to `$events`, so a snapshot
+ * taken at startup would hide every session created afterwards. Membership
+ * refresh comes from this peer's own `session/control` stream and from
+ * control frames already being forwarded to a phone, plus catalogue mutations
+ * such as `session/create`. Those signals drop the snapshot and read the
+ * official list again instead of serving the stale rows.
  */
 export class HarnessSessionCatalog {
   private readonly lifetime = new AbortController()
@@ -14,11 +21,18 @@ export class HarnessSessionCatalog {
   private peerAttempted = false
   private stopped = false
   private loop: Promise<void> | undefined
+  private controlLoop: Promise<void> | undefined
   private generation = 0
   private eventsReady = false
   private published = false
   /** Official Gateway rejects `$events` on `interactions: 'none'`. The list still publishes. */
   private eventsBlocked = false
+  /** A newer catalogue read was requested while a fill was already running. */
+  private refreshAgain = false
+  /** The in-flight fill missed a control-plane session id and may re-read once. */
+  private controlFollowUp = false
+  private readonly pendingControlIds = new Set<string>()
+  private readonly ignoredControlIds = new Set<string>()
   private rows: Record<string, unknown>[] = []
   private shape: ListShape = { kind: 'items', extras: {} }
   private buffer: SessionPatch[] = []
@@ -40,6 +54,7 @@ export class HarnessSessionCatalog {
     if (this.stopped || this.loop !== undefined) return
     if (this.ensurePeer() === undefined) return
     this.loop = this.runLoop()
+    this.controlLoop = this.runControlLoop()
   }
 
   async stop(): Promise<void> {
@@ -47,8 +62,9 @@ export class HarnessSessionCatalog {
     this.stopped = true
     this.invalidate()
     this.lifetime.abort()
-    await this.loop?.catch(() => undefined)
+    await Promise.all([this.loop, this.controlLoop].map(task => task?.catch(() => undefined)))
     this.loop = undefined
+    this.controlLoop = undefined
     const peer = this.peer
     this.peer = undefined
     await peer?.dispose?.().catch(() => undefined)
@@ -61,8 +77,17 @@ export class HarnessSessionCatalog {
     }
     this.start()
     if (this.published) return presentList(this.shape, this.rows)
-    const fill = this.fill ?? this.beginFill()
-    return waitForCaller(fill, caller)
+    let current = this.fill ?? this.beginFill()
+    let result = await waitForCaller(current, caller)
+    // A create or a control-plane hint can replace the fill while this caller waits.
+    for (let hop = 0; hop < 2 && !this.published; hop += 1) {
+      const next = this.fill
+      if (next === undefined || next === current) break
+      current = next
+      result = await waitForCaller(current, caller)
+    }
+    if (this.published) return presentList(this.shape, this.rows)
+    return result
   }
 
   /**
@@ -75,10 +100,43 @@ export class HarnessSessionCatalog {
     if (patch !== undefined) this.ingest(patch)
   }
 
+  /**
+   * A `session/control` baseline or projection names a live session. When that
+   * session is missing from the published snapshot, the snapshot is stale.
+   */
+  noteControlFrame(frame: unknown): void {
+    if (this.stopped) return
+    const ids = controlSessionIds(frame)
+    if (ids.length === 0) return
+    let missing = false
+    for (const id of ids) {
+      if (this.ignoredControlIds.has(id) || this.hasSession(id)) continue
+      this.pendingControlIds.add(id)
+      missing = true
+    }
+    if (!missing || !this.published) return
+    this.queueRefresh()
+  }
+
+  /**
+   * `session/create` and `session/fork` commit on the connection Peer before
+   * the phone reads `session/list`. Drop the snapshot first so that read waits
+   * for a list that contains the new session.
+   */
+  noteMembershipChanged(): void {
+    if (this.stopped || !this.serves()) return
+    this.queueRefresh()
+  }
+
   private beginFill(): Promise<TypertRpcResult> {
     const generation = this.generation
     const promise = this.executeFill(generation).finally(() => {
       if (this.fill === promise) this.fill = undefined
+      if (this.refreshAgain && !this.stopped && this.fill === undefined) {
+        this.refreshAgain = false
+        if (this.published) this.dropSnapshot()
+        void this.beginFill()
+      }
     })
     this.fill = promise
     return promise
@@ -100,15 +158,30 @@ export class HarnessSessionCatalog {
     if (!result.ok) return result
     const captured = captureList(result)
     if (captured === undefined) return result
-    const publishable = this.canPublish(generation)
-    if (!publishable) return presentList(captured.shape, captured.rows)
+    // A superseded fill must leave buffered `$events` patches for the next read.
+    if (!this.canPublish(generation) || this.refreshAgain) return presentList(captured.shape, captured.rows)
     let next = captured.rows
     const buffered = this.buffer.splice(0)
     for (const patch of buffered) next = applyPatch(next, patch)
-    if (!this.canPublish(generation)) return presentList(captured.shape, next)
+    if (!this.canPublish(generation) || this.refreshAgain) {
+      // The next fill still needs patches that arrived while this read was in flight.
+      this.buffer = [...buffered, ...this.buffer]
+      return presentList(captured.shape, next)
+    }
     this.rows = next
     this.shape = captured.shape
     this.published = true
+    this.reconcileControlIds()
+    if (this.pendingControlIds.size > 0 && !this.controlFollowUp) {
+      this.dropSnapshot()
+      this.controlFollowUp = true
+      return this.executeFill(this.generation)
+    }
+    if (this.pendingControlIds.size > 0) {
+      for (const id of this.pendingControlIds) this.rememberIgnoredControlId(id)
+      this.pendingControlIds.clear()
+    }
+    this.controlFollowUp = false
     return presentList(this.shape, this.rows)
   }
 
@@ -137,6 +210,83 @@ export class HarnessSessionCatalog {
       await this.pauseBeforeRetry(attempt)
       if (this.stopped) return
     }
+  }
+
+  private async runControlLoop(): Promise<void> {
+    let attempt = 0
+    while (!this.stopped) {
+      const peer = this.ensurePeer()
+      if (peer === undefined) return
+      let failed = false
+      try {
+        await this.consumeControl(peer)
+      } catch (error) {
+        if (this.stopped || this.lifetime.signal.aborted) return
+        // `session/control` is the passive membership feed. A Gateway that
+        // cannot serve it must not spin, and must not drop a list `$events`
+        // is still patching.
+        if (isTerminalControlError(error)) return
+        failed = true
+      }
+      if (this.stopped) return
+      attempt = failed ? attempt + 1 : 1
+      await this.pauseBeforeRetry(attempt)
+    }
+  }
+
+  private async consumeControl(peer: LocalTypertGateway): Promise<void> {
+    const controller = new AbortController()
+    const onStop = () => controller.abort()
+    if (this.lifetime.signal.aborted) return
+    this.lifetime.signal.addEventListener('abort', onStop, { once: true })
+    let iterator: AsyncIterator<unknown> | undefined
+    try {
+      const source = await peer.open('session/control', { args: {} }, controller.signal)
+      iterator = source[Symbol.asyncIterator]()
+      while (!this.stopped) {
+        const next = await nextFrame(iterator, this.lifetime.signal)
+        if (next.done || this.stopped) return
+        this.noteControlFrame(next.value)
+      }
+    } finally {
+      this.lifetime.signal.removeEventListener('abort', onStop)
+      await iterator?.return?.().catch(() => undefined)
+    }
+  }
+
+  private queueRefresh(): void {
+    if (this.stopped || !this.serves()) return
+    if (this.fill !== undefined) {
+      this.refreshAgain = true
+      this.dropSnapshot()
+      return
+    }
+    this.dropSnapshot()
+    void this.beginFill()
+  }
+
+  private hasSession(sessionId: string): boolean {
+    return this.rows.some(row => row.sessionId === sessionId)
+  }
+
+  private reconcileControlIds(): void {
+    if (this.pendingControlIds.size === 0) return
+    for (const id of this.pendingControlIds) {
+      if (this.hasSession(id)) this.pendingControlIds.delete(id)
+    }
+  }
+
+  private rememberIgnoredControlId(id: string): void {
+    this.ignoredControlIds.add(id)
+    if (this.ignoredControlIds.size > 1024) this.ignoredControlIds.clear()
+  }
+
+  /** Drop the published rows without forgetting that `$events` is still attached. */
+  private dropSnapshot(): void {
+    this.generation += 1
+    this.published = false
+    this.rows = []
+    this.controlFollowUp = false
   }
 
   private async consumeOnce(peer: LocalTypertGateway): Promise<void> {
@@ -183,6 +333,8 @@ export class HarnessSessionCatalog {
     this.published = false
     this.rows = []
     this.buffer = []
+    this.controlFollowUp = false
+    this.refreshAgain = false
   }
 
   private async pauseBeforeRetry(attempt: number): Promise<void> {
@@ -343,6 +495,26 @@ function rowsFrom(items: readonly unknown[]): Record<string, unknown>[] {
 
 function isInteractionsForbidden(error: unknown): boolean {
   return isRecord(error) && error.code === 'gateway/interactions-forbidden'
+}
+
+function isTerminalControlError(error: unknown): boolean {
+  return isRecord(error) && (
+    error.code === 'gateway/interactions-forbidden'
+    || error.code === 'gateway/invocation-unavailable'
+    || error.code === 'gateway/not-found'
+  )
+}
+
+function controlSessionIds(frame: unknown): string[] {
+  if (!isRecord(frame)) return []
+  if (frame.type === 'baseline' && isRecord(frame.value) && isRecord(frame.value.projections)) {
+    return Object.keys(frame.value.projections).filter(id =>
+      id.length > 0 && id !== '__proto__' && id !== 'prototype' && id !== 'constructor')
+  }
+  if (frame.type === 'projection' && typeof frame.sessionId === 'string' && frame.sessionId.length > 0) {
+    return [frame.sessionId]
+  }
+  return []
 }
 
 function copyRows(rows: readonly Record<string, unknown>[]): Record<string, unknown>[] {
