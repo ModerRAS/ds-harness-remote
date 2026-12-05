@@ -23,8 +23,10 @@ export class CodexEventCarrier {
 
   async workspaceFollow(signal: AbortSignal): Promise<AsyncIterable<unknown>> {
     const queue = new AsyncValueQueue(signal)
-    this.context.workspaceStreams.add(queue)
     const catalog = await this.context.refreshCatalog(signal)
+    // The opening frame must be the baseline. Registering the queue first lets
+    // a concurrent workspace upsert arrive before it and permanently closes
+    // the client's snapshot stream, after which every new session looks ungrouped.
     queue.push({
       type: 'baseline',
       value: {
@@ -33,6 +35,7 @@ export class CodexEventCarrier {
         pinnedSessionIds: [],
       },
     })
+    this.context.workspaceStreams.add(queue)
     return queue.iterate(() => this.context.workspaceStreams.delete(queue))
   }
 

@@ -23,6 +23,7 @@ import {
   containsPath,
   displayTitle,
   isCodexDirectoryListing,
+  codexProjectIdFromWorkspaceId,
   loadCatalog,
   loadModelDirectory,
   modelCatalog,
@@ -707,13 +708,25 @@ export class CodexVirtualHarness implements RemoteTypertGatewayTarget {
       permissionPreset: requestedPreset,
     }, signal))
     const permissionPreset = codexPermissionPresetFromResponse(result) ?? requestedPreset
-    const thread = { ...record(result.thread), cwd, turns: array(record(result.thread).turns) }
+    const sourceThread = record(result.thread)
+    const projectId = workspace === undefined ? undefined : codexProjectIdFromWorkspaceId(workspace.workspaceId)
+    const thread = {
+      ...sourceThread,
+      cwd,
+      ...(projectId === undefined || string(sourceThread.projectId) !== undefined ? {} : { projectId }),
+      turns: array(sourceThread.turns),
+    }
     const projected = projectCodexThread(thread)
     if (projected === undefined) return failure('internal', 'CodeX returned an invalid Thread.')
     this.pendingThreads.set(projected.nativeId, thread)
     this.blankThreads.add(projected.nativeId)
     this.selectedModels.set(projected.id, selection)
     this.selectedPermissions.set(projected.id, permissionPreset)
+    // thread/start has no project parameter. Stamp the requested project on
+    // the local thread and publish its workspace membership before the
+    // session appears, so the sidebar does not file it under Ungrouped.
+    this.placePendingSession(catalog, workspace?.workspaceId, projected.id)
+    this.publishWorkspaceBaseline(catalog)
     // A new Thread is not materialized in the upstream index until its first
     // user message. Do not make the create response wait for a full
     // project/thread rescan that cannot observe the new Thread yet. The
@@ -1083,6 +1096,14 @@ export class CodexVirtualHarness implements RemoteTypertGatewayTarget {
         },
       }),
     })
+  }
+
+  private placePendingSession(catalog: CatalogState, workspaceId: string | undefined, sessionId: string): void {
+    if (workspaceId === undefined) return
+    const workspace = catalog.workspaces.find(item => item.workspaceId === workspaceId)
+    if (workspace === undefined || workspace.sessionIds.includes(sessionId)) return
+    workspace.sessionIds.unshift(sessionId)
+    workspace.sessionCount = workspace.sessionIds.length
   }
 
   private async refreshAndPublishWorkspaces(force = false): Promise<void> {

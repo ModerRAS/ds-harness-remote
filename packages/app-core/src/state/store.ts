@@ -69,6 +69,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   customAcpBackends: [],
   workspaceCatalog: undefined,
   workspaces: [],
+  pendingWorkspaceMembership: {},
   favoriteWorkspaces: [],
   recentWorkspaces: [],
   archivedSessionIds: [],

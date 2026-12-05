@@ -60,6 +60,7 @@ vi.mock('../src/services/cursor', async importOriginal => ({
   mergeAcpHistoryAndLive: vi.fn(() => []),
 }))
 
+import { pendingWorkspaceMembershipKey, rememberPendingWorkspaceMembership } from '../src/state/pending-workspace-membership'
 import { initialData } from '../src/state/store-state'
 import { SessionRuntime } from '../src/state/session-runtime'
 import { createSessionEventActions } from '../src/state/session-event-actions'
@@ -218,5 +219,36 @@ describe('session catalog event sync', () => {
     expect(get().archivedSessionIds).toEqual(['arch-1'])
     expect(get().pinnedSessionIds).toEqual(['h2'])
     expect(get().sessionLifecycles.h1).toMatchObject({ running: false, finished: 'completed' })
+  })
+
+  it('restores a new harness session into the workspace that created it when the baseline is stale', async () => {
+    const created = session('new', { blank: true })
+    const { access, runtime, get } = setupStore({
+      workspaces: [workspace('w1', ['h1'])],
+      sessions: [session('h1'), created],
+      pendingWorkspaceMembership: rememberPendingWorkspaceMembership(undefined, created, 'w1'),
+    })
+    const proxy = {
+      workspaceList: vi.fn(async () => ({
+        items: [workspace('w1', ['h1'])],
+        archivedSessionIds: [],
+        pinnedSessionIds: [],
+      })),
+      sessionList: vi.fn(async () => [session('h1'), created]),
+    }
+    vi.spyOn(runtime.connection, 'requireProxy').mockReturnValue(proxy as never)
+    const actions = createSessionActions({ ...access, runtime })
+    await actions.syncHarnessCatalog()
+    expect(get().workspaces.find(item => item.workspaceId === 'w1')?.sessionIds).toEqual(['new', 'h1'])
+    expect(get().pendingWorkspaceMembership[pendingWorkspaceMembershipKey('harness', 'new')]).toBeDefined()
+
+    proxy.workspaceList.mockResolvedValue({
+      items: [workspace('w1', ['h1', 'new'])],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    })
+    await actions.syncHarnessCatalog()
+    expect(get().workspaces.find(item => item.workspaceId === 'w1')?.sessionIds).toEqual(['h1', 'new'])
+    expect(get().pendingWorkspaceMembership[pendingWorkspaceMembershipKey('harness', 'new')]).toBeUndefined()
   })
 })

@@ -47,11 +47,23 @@ import { browseKey, browseScope, getCachedSessionMessages, getFollowResume, reco
 import { beginOutlineFill, patchOutlineBodies } from '../services/outline-fill'
 import type { AgentBackend, ChatItem, RemoteSession, WorkspaceView } from '../types'
 import { loadSavedCodexPermissions, withBestCodexPermission, withCodexPermissionState } from './codex-session-state'
+import { applyPendingWorkspaceMembership, rememberPendingWorkspaceMembership, workspaceIdForCurrentSession } from './pending-workspace-membership'
 import { foldHistory, settleTurnItems } from './event-reducer'
 import { inboxRpcIds, mergeHistoryAndLive, oldestSeq, prependHistory, reconcileDeliveryStates, reconcileUserQuestionsProjection, reuseUnchangedChatItems } from './message-helpers'
 import type { SessionAccess } from './session-runtime'
 import { applyFeedback, latestHistoryLifecycle, record, withActiveCodexTurn } from './session-state'
 import type { AppState, HandoffSessionResult } from './store-state'
+
+function membershipHold(
+  state: AppState,
+  session: RemoteSession | undefined,
+  workspaceId: string | undefined,
+): { pendingWorkspaceMembership?: AppState['pendingWorkspaceMembership'] } {
+  if (session === undefined || workspaceId === undefined || workspaceId.length === 0) return {}
+  return {
+    pendingWorkspaceMembership: rememberPendingWorkspaceMembership(state.pendingWorkspaceMembership, session, workspaceId),
+  }
+}
 
 const ACP_PAGE_SIZE = 60
 const acpOlderHistory = new Map<string, import('../types').ChatItem[]>()
@@ -194,6 +206,7 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
     }
     set({ busyAction: 'create-session', error: undefined })
     try {
+      const requestedWorkspaceId = workspaceId ?? workspace?.workspaceId
       const backend = targetBackend ?? workspace?.backend ?? 'harness'
       // Only an explicitly blank, idle conversation in this workspace is
       // reusable. Titles are not evidence that a conversation is empty.
@@ -256,6 +269,7 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
               ? { ...item, sessionIds: [created.sessionId, ...item.sessionIds.filter(id => id !== created.sessionId)] }
               : item),
           }),
+          ...membershipHold(currentState, created, requestedWorkspaceId),
           busyAction: undefined,
         }))
         return await openOnSameHost(created)
@@ -282,12 +296,13 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
               }
               : item),
           }),
+          ...membershipHold(currentState, session, requestedWorkspaceId),
           busyAction: undefined,
         }))
         return await openOnSameHost(session)
       }
       const proxy = runtime.connection.requireProxy()
-      const { sessionId } = await proxy.sessionCreate(workspaceId ?? workspace?.workspaceId)
+      const { sessionId } = await proxy.sessionCreate(requestedWorkspaceId)
       if (generation !== runtime.connectionGeneration) return { ok: false }
       if (defaultPermission !== 'default') {
         await proxy.sessionSelectPermission(sessionId, defaultPermission)
@@ -313,6 +328,7 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
             ? { ...item, sessionIds: [sessionId, ...item.sessionIds.filter(id => id !== sessionId)] }
             : item),
         }),
+        ...membershipHold(currentState, created, requestedWorkspaceId),
       }))
       if (created === undefined) return { ok: false }
       return await openOnSameHost(created)
@@ -435,10 +451,18 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
                 workspaces.pinnedSessionIds.filter(id => !archivedSet.has(id)),
               )
             : currentPinned.filter(id => !archivedSet.has(id))
-          return {
-            sessionLifecycles: marks,
+          const merged = applyPendingWorkspaceMembership({
+            pending: state.pendingWorkspaceMembership,
+            backend: 'harness',
             workspaces: [...nonHarnessWorkspaces, ...workspaces.items],
             sessions: [...nonHarnessSessions, ...rows],
+            archivedSessionIds: workspaces.archivedSessionIds,
+          })
+          return {
+            sessionLifecycles: marks,
+            workspaces: merged.workspaces,
+            sessions: merged.sessions,
+            pendingWorkspaceMembership: merged.pending,
             archivedSessionIds: workspaces.archivedSessionIds,
             pinnedSessionIds: nextPinnedSessionIds,
             ...(selectedFresh === undefined ? {} : { selectedSession: selectedFresh }),
@@ -1201,8 +1225,18 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
       if (runtime.createSessionFlight !== undefined || get().busyAction === 'create-session') return false
       const task = (async () => {
         const generation = runtime.connectionGeneration
-        const workspace = workspaceId === undefined ? undefined : get().workspaces.find(item => item.workspaceId === workspaceId)
-        const outcome = await createOrReuseWorkspaceSession({ workspaceId, workspace, targetBackend, generation })
+        const state = get()
+        const resolvedWorkspaceId = workspaceId ?? workspaceIdForCurrentSession(state, targetBackend)
+        const workspace = resolvedWorkspaceId === undefined
+          ? undefined
+          : state.workspaces.find(item => item.workspaceId === resolvedWorkspaceId
+            && (targetBackend === undefined || (item.backend ?? 'harness') === targetBackend))
+        const outcome = await createOrReuseWorkspaceSession({
+          workspaceId: resolvedWorkspaceId,
+          workspace,
+          targetBackend,
+          generation,
+        })
         return outcome.ok
       })()
       runtime.createSessionFlight = task
