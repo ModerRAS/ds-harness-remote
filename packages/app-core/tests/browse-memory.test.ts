@@ -132,8 +132,14 @@ it('migrates repeated cached identities and workspace membership while retaining
 it('rejects tampered browsing-state ciphertext and leaves online history independent', async () => {
   const a = await load(); a.updateBrowseEntry('host','s',{draft:'secret'}); await a.flushBrowseMemory()
   const name='file:///app/remote-browse.enc', frame=JSON.parse(files.get(name)!)
-  frame.ciphertext=frame.ciphertext.slice(0,-3)+'abc'; files.set(name,JSON.stringify(frame))
-  const b=await load(); expect(b.useBrowseMemory.getState().error).toBeTruthy(); expect(b.useBrowseMemory.getState().entries).toEqual({})
+  frame.ciphertext=(frame.ciphertext[0]==='A'?'B':'A')+frame.ciphertext.slice(1)
+  files.set(name,JSON.stringify(frame))
+  const b = await load()
+  // resetModules can return the store that is already ready and skip the restore.
+  b.useBrowseMemory.setState({ready:false, entries:{}, error:undefined})
+  await b.hydrateBrowseMemory()
+  expect(b.useBrowseMemory.getState().error).toBeTruthy()
+  expect(b.useBrowseMemory.getState().entries).toEqual({})
 })
 
 it('defaults autoConnectHost to enabled, persists toggles and restores legacy snapshots', async () => {
