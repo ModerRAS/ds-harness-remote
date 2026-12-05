@@ -476,6 +476,15 @@ export class HarnessRemoteBridge {
         : this.terminalCarrier !== undefined && (params.endpoint === 'terminal/write' || params.endpoint === 'terminal/resize')
           ? await this.terminalCarrier.call(params.endpoint, nativePayload, signal)
           : await this.readSessionList(params.endpoint, nativePayload, signal)
+      if (nativeResult.ok && (params.endpoint === 'session/create' || params.endpoint === 'session/fork')) {
+        try {
+          // The phone lists sessions as soon as create returns. Refresh first so
+          // that list cannot be answered from the snapshot taken before the commit.
+          this.sessionCatalog?.noteMembershipChanged()
+        } catch {
+          // Catalogue maintenance must not fail a session that was already created.
+        }
+      }
       if (validatedDsBotBody !== undefined && nativeResult.ok) {
         nativeResult = {
           ...nativeResult,
@@ -816,6 +825,7 @@ export class HarnessRemoteBridge {
       params.endpoint === '$events',
       sessionId,
       follow?.resume,
+      params.endpoint === 'session/control',
     )
     return { opened: true, streamId: params.streamId }
   }
@@ -950,6 +960,7 @@ export class HarnessRemoteBridge {
     forwardedEvents = false,
     sessionId?: string,
     resume?: FollowResume,
+    observeCatalogControl = false,
   ): Promise<void> {
     let reason: HarnessRemoteStreamClosedData['reason'] = 'completed'
     let failure: HarnessRemoteStreamClosedData['failure']
@@ -976,6 +987,15 @@ export class HarnessRemoteBridge {
       for await (const value of source) {
         if (signal.aborted) break
         if (sessionId !== undefined) this.messageFiles.observe(sessionId, value)
+        if (observeCatalogControl) {
+          try {
+            // Refresh before the frame reaches the phone, so its follow-up
+            // session/list waits on the new official read instead of the stale snapshot.
+            this.sessionCatalog?.noteControlFrame(value)
+          } catch {
+            // Catalogue maintenance must not break the forwarded control stream.
+          }
+        }
         if (forwardedEvents && this.forwardedEventsObserver !== undefined) {
           try {
             this.forwardedEventsObserver.onFrame(value)

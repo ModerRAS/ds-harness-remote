@@ -116207,11 +116207,18 @@ var HarnessSessionCatalog = class {
   peerAttempted = false;
   stopped = false;
   loop;
+  controlLoop;
   generation = 0;
   eventsReady = false;
   published = false;
   /** Official Gateway rejects `$events` on `interactions: 'none'`. The list still publishes. */
   eventsBlocked = false;
+  /** A newer catalogue read was requested while a fill was already running. */
+  refreshAgain = false;
+  /** The in-flight fill missed a control-plane session id and may re-read once. */
+  controlFollowUp = false;
+  pendingControlIds = /* @__PURE__ */ new Set();
+  ignoredControlIds = /* @__PURE__ */ new Set();
   rows = [];
   shape = { kind: "items", extras: {} };
   buffer = [];
@@ -116224,14 +116231,16 @@ var HarnessSessionCatalog = class {
     if (this.stopped || this.loop !== void 0) return;
     if (this.ensurePeer() === void 0) return;
     this.loop = this.runLoop();
+    this.controlLoop = this.runControlLoop();
   }
   async stop() {
     if (this.stopped) return;
     this.stopped = true;
     this.invalidate();
     this.lifetime.abort();
-    await this.loop?.catch(() => void 0);
+    await Promise.all([this.loop, this.controlLoop].map((task) => task?.catch(() => void 0)));
     this.loop = void 0;
+    this.controlLoop = void 0;
     const peer = this.peer;
     this.peer = void 0;
     await peer?.dispose?.().catch(() => void 0);
@@ -116243,8 +116252,16 @@ var HarnessSessionCatalog = class {
     }
     this.start();
     if (this.published) return presentList(this.shape, this.rows);
-    const fill = this.fill ?? this.beginFill();
-    return waitForCaller(fill, caller);
+    let current = this.fill ?? this.beginFill();
+    let result = await waitForCaller(current, caller);
+    for (let hop = 0; hop < 2 && !this.published; hop += 1) {
+      const next = this.fill;
+      if (next === void 0 || next === current) break;
+      current = next;
+      result = await waitForCaller(current, caller);
+    }
+    if (this.published) return presentList(this.shape, this.rows);
+    return result;
   }
   /**
    * Apply one `$events` frame already forwarded to an authenticated client.
@@ -116255,10 +116272,41 @@ var HarnessSessionCatalog = class {
     const patch = parseSessionPatch(frame);
     if (patch !== void 0) this.ingest(patch);
   }
+  /**
+   * A `session/control` baseline or projection names a live session. When that
+   * session is missing from the published snapshot, the snapshot is stale.
+   */
+  noteControlFrame(frame) {
+    if (this.stopped) return;
+    const ids = controlSessionIds(frame);
+    if (ids.length === 0) return;
+    let missing = false;
+    for (const id7 of ids) {
+      if (this.ignoredControlIds.has(id7) || this.hasSession(id7)) continue;
+      this.pendingControlIds.add(id7);
+      missing = true;
+    }
+    if (!missing || !this.published) return;
+    this.queueRefresh();
+  }
+  /**
+   * `session/create` and `session/fork` commit on the connection Peer before
+   * the phone reads `session/list`. Drop the snapshot first so that read waits
+   * for a list that contains the new session.
+   */
+  noteMembershipChanged() {
+    if (this.stopped || !this.serves()) return;
+    this.queueRefresh();
+  }
   beginFill() {
     const generation = this.generation;
     const promise2 = this.executeFill(generation).finally(() => {
       if (this.fill === promise2) this.fill = void 0;
+      if (this.refreshAgain && !this.stopped && this.fill === void 0) {
+        this.refreshAgain = false;
+        if (this.published) this.dropSnapshot();
+        this.beginFill();
+      }
     });
     this.fill = promise2;
     return promise2;
@@ -116279,15 +116327,28 @@ var HarnessSessionCatalog = class {
     if (!result.ok) return result;
     const captured = captureList(result);
     if (captured === void 0) return result;
-    const publishable = this.canPublish(generation);
-    if (!publishable) return presentList(captured.shape, captured.rows);
+    if (!this.canPublish(generation) || this.refreshAgain) return presentList(captured.shape, captured.rows);
     let next = captured.rows;
     const buffered = this.buffer.splice(0);
     for (const patch of buffered) next = applyPatch(next, patch);
-    if (!this.canPublish(generation)) return presentList(captured.shape, next);
+    if (!this.canPublish(generation) || this.refreshAgain) {
+      this.buffer = [...buffered, ...this.buffer];
+      return presentList(captured.shape, next);
+    }
     this.rows = next;
     this.shape = captured.shape;
     this.published = true;
+    this.reconcileControlIds();
+    if (this.pendingControlIds.size > 0 && !this.controlFollowUp) {
+      this.dropSnapshot();
+      this.controlFollowUp = true;
+      return this.executeFill(this.generation);
+    }
+    if (this.pendingControlIds.size > 0) {
+      for (const id7 of this.pendingControlIds) this.rememberIgnoredControlId(id7);
+      this.pendingControlIds.clear();
+    }
+    this.controlFollowUp = false;
     return presentList(this.shape, this.rows);
   }
   canPublish(generation) {
@@ -116312,6 +116373,73 @@ var HarnessSessionCatalog = class {
       await this.pauseBeforeRetry(attempt);
       if (this.stopped) return;
     }
+  }
+  async runControlLoop() {
+    let attempt = 0;
+    while (!this.stopped) {
+      const peer = this.ensurePeer();
+      if (peer === void 0) return;
+      let failed = false;
+      try {
+        await this.consumeControl(peer);
+      } catch (error62) {
+        if (this.stopped || this.lifetime.signal.aborted) return;
+        if (isTerminalControlError(error62)) return;
+        failed = true;
+      }
+      if (this.stopped) return;
+      attempt = failed ? attempt + 1 : 1;
+      await this.pauseBeforeRetry(attempt);
+    }
+  }
+  async consumeControl(peer) {
+    const controller = new AbortController();
+    const onStop = () => controller.abort();
+    if (this.lifetime.signal.aborted) return;
+    this.lifetime.signal.addEventListener("abort", onStop, { once: true });
+    let iterator;
+    try {
+      const source = await peer.open("session/control", { args: {} }, controller.signal);
+      iterator = source[Symbol.asyncIterator]();
+      while (!this.stopped) {
+        const next = await nextFrame(iterator, this.lifetime.signal);
+        if (next.done || this.stopped) return;
+        this.noteControlFrame(next.value);
+      }
+    } finally {
+      this.lifetime.signal.removeEventListener("abort", onStop);
+      await iterator?.return?.().catch(() => void 0);
+    }
+  }
+  queueRefresh() {
+    if (this.stopped || !this.serves()) return;
+    if (this.fill !== void 0) {
+      this.refreshAgain = true;
+      this.dropSnapshot();
+      return;
+    }
+    this.dropSnapshot();
+    this.beginFill();
+  }
+  hasSession(sessionId) {
+    return this.rows.some((row) => row.sessionId === sessionId);
+  }
+  reconcileControlIds() {
+    if (this.pendingControlIds.size === 0) return;
+    for (const id7 of this.pendingControlIds) {
+      if (this.hasSession(id7)) this.pendingControlIds.delete(id7);
+    }
+  }
+  rememberIgnoredControlId(id7) {
+    this.ignoredControlIds.add(id7);
+    if (this.ignoredControlIds.size > 1024) this.ignoredControlIds.clear();
+  }
+  /** Drop the published rows without forgetting that `$events` is still attached. */
+  dropSnapshot() {
+    this.generation += 1;
+    this.published = false;
+    this.rows = [];
+    this.controlFollowUp = false;
   }
   async consumeOnce(peer) {
     const controller = new AbortController();
@@ -116355,6 +116483,8 @@ var HarnessSessionCatalog = class {
     this.published = false;
     this.rows = [];
     this.buffer = [];
+    this.controlFollowUp = false;
+    this.refreshAgain = false;
   }
   async pauseBeforeRetry(attempt) {
     if (this.retryDelay !== void 0) {
@@ -116490,6 +116620,19 @@ function rowsFrom(items) {
 }
 function isInteractionsForbidden(error62) {
   return isRecord29(error62) && error62.code === "gateway/interactions-forbidden";
+}
+function isTerminalControlError(error62) {
+  return isRecord29(error62) && (error62.code === "gateway/interactions-forbidden" || error62.code === "gateway/invocation-unavailable" || error62.code === "gateway/not-found");
+}
+function controlSessionIds(frame) {
+  if (!isRecord29(frame)) return [];
+  if (frame.type === "baseline" && isRecord29(frame.value) && isRecord29(frame.value.projections)) {
+    return Object.keys(frame.value.projections).filter((id7) => id7.length > 0 && id7 !== "__proto__" && id7 !== "prototype" && id7 !== "constructor");
+  }
+  if (frame.type === "projection" && typeof frame.sessionId === "string" && frame.sessionId.length > 0) {
+    return [frame.sessionId];
+  }
+  return [];
 }
 function copyRows(rows) {
   return rows.map((row) => ({ ...row }));
@@ -116958,6 +117101,12 @@ var HarnessRemoteBridge = class {
         nativePayload = await this.assertNativeWorkspaceFileCall(params.endpoint, nativePayload, signal);
       }
       let nativeResult = params.endpoint === "commands/execute" ? await dispatchCommandForHost(this.gateway, params.payload, signal, this.harnessVersion) : this.terminalCarrier !== void 0 && (params.endpoint === "terminal/write" || params.endpoint === "terminal/resize") ? await this.terminalCarrier.call(params.endpoint, nativePayload, signal) : await this.readSessionList(params.endpoint, nativePayload, signal);
+      if (nativeResult.ok && (params.endpoint === "session/create" || params.endpoint === "session/fork")) {
+        try {
+          this.sessionCatalog?.noteMembershipChanged();
+        } catch {
+        }
+      }
       if (validatedDsBotBody !== void 0 && nativeResult.ok) {
         nativeResult = {
           ...nativeResult,
@@ -117268,7 +117417,8 @@ var HarnessRemoteBridge = class {
       params.transferFrames,
       params.endpoint === "$events",
       sessionId,
-      follow?.resume
+      follow?.resume,
+      params.endpoint === "session/control"
     );
     return { opened: true, streamId: params.streamId };
   }
@@ -117383,7 +117533,7 @@ var HarnessRemoteBridge = class {
       throw new RpcError("FEATURE_NOT_SUPPORTED", "This Harness version does not support Remote event transport.");
     }
   }
-  async pump(streamId, source, signal, historyFollow = false, transferFrames = false, forwardedEvents = false, sessionId, resume) {
+  async pump(streamId, source, signal, historyFollow = false, transferFrames = false, forwardedEvents = false, sessionId, resume, observeCatalogControl = false) {
     let reason = "completed";
     let failure5;
     let closedNotified = false;
@@ -117407,6 +117557,12 @@ var HarnessRemoteBridge = class {
       for await (const value of source) {
         if (signal.aborted) break;
         if (sessionId !== void 0) this.messageFiles.observe(sessionId, value);
+        if (observeCatalogControl) {
+          try {
+            this.sessionCatalog?.noteControlFrame(value);
+          } catch {
+          }
+        }
         if (forwardedEvents && this.forwardedEventsObserver !== void 0) {
           try {
             this.forwardedEventsObserver.onFrame(value);
@@ -118869,7 +119025,7 @@ var HostPluginRuntime = class {
   localAcpPublish = async () => void 0;
   warnedMissingHostApi = false;
   sessionCatalog;
-  /** Client `$events` frames keep the catalogue current. A none-Peer cannot subscribe itself. */
+  /** Client `$events` frames patch the catalogue. A none-Peer cannot subscribe itself. */
   forwardedSessionEvents() {
     const events = this.attention.createHarnessBridgeObserver();
     return {
