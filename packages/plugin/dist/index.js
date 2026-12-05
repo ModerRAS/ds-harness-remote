@@ -119025,7 +119025,7 @@ var HostPluginRuntime = class {
   localAcpPublish = async () => void 0;
   warnedMissingHostApi = false;
   sessionCatalog;
-  /** Client `$events` frames patch the catalogue. A none-Peer cannot subscribe itself. */
+  /** Client `$events` frames keep the catalogue current. A none-Peer cannot subscribe itself. */
   forwardedSessionEvents() {
     const events = this.attention.createHarnessBridgeObserver();
     return {
