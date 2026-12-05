@@ -135,7 +135,7 @@ export class HarnessSessionCatalog {
       if (this.refreshAgain && !this.stopped && this.fill === undefined) {
         this.refreshAgain = false
         if (this.published) this.dropSnapshot()
-        this.beginFill()
+        void this.beginFill()
       }
     })
     this.fill = promise
@@ -262,7 +262,7 @@ export class HarnessSessionCatalog {
       return
     }
     this.dropSnapshot()
-    this.beginFill()
+    void this.beginFill()
   }
 
   private hasSession(sessionId: string): boolean {

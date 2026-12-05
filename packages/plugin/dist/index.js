@@ -116305,7 +116305,7 @@ var HarnessSessionCatalog = class {
       if (this.refreshAgain && !this.stopped && this.fill === void 0) {
         this.refreshAgain = false;
         if (this.published) this.dropSnapshot();
-        this.beginFill();
+        void this.beginFill();
       }
     });
     this.fill = promise2;
@@ -116419,7 +116419,7 @@ var HarnessSessionCatalog = class {
       return;
     }
     this.dropSnapshot();
-    this.beginFill();
+    void this.beginFill();
   }
   hasSession(sessionId) {
     return this.rows.some((row) => row.sessionId === sessionId);
