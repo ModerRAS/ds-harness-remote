@@ -79,7 +79,7 @@
   "scripts": {
     "build": "node scripts/verify-version-sync.mjs && tsc --noEmit -p tsconfig.json && node scripts/build-bundles.mjs",
     "check": "node scripts/verify-version-sync.mjs && tsc -p tsconfig.test.json",
-    "test": "node scripts/verify-version-sync.mjs && vitest run"
+    "test": "node scripts/verify-version-sync.mjs && vitest run && node --test ../../.github/scripts/fork-auto-release.test.mjs"
   },
   "dependencies": {
     "@deepseek-ai/schemastery": "3.20.0-alpha.2",
