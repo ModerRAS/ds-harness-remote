@@ -765,12 +765,16 @@ export class Gateway {
             clientVersion: safeText(peer.version),
             capabilities: peer.capabilities.filter(capability => typeof capability === 'string' && SAFE_TEXT.test(capability)).slice(0, 8),
           })
-          const offeredWebRtc = peer.capabilities.some(capability =>
+          // `webrtcEnabled: false` means every client may use Relay only.
+          // Missing TURN must not set that flag: LAN and P2P still connect
+          // from host candidates. `transport.turn` is already removed from
+          // the negotiated set when TURN is not configured, and the shorter
+          // direct-only budget keeps that attempt from waiting on TURN.
+          const webrtcEnabled = peer.capabilities.some(capability =>
             capability === 'transport.lan' || capability === 'transport.p2p' || capability === 'transport.turn')
-          const webrtcEnabled = this.turnEnabled && offeredWebRtc
-          const webrtcFallbackTimeoutMs = this.turnEnabled
-            ? WEBRTC_FALLBACK_TIMEOUT_MS
-            : DIRECT_ONLY_WEBRTC_FALLBACK_TIMEOUT_MS
+          const webrtcFallbackTimeoutMs = webrtcEnabled && !this.turnEnabled
+            ? DIRECT_ONLY_WEBRTC_FALLBACK_TIMEOUT_MS
+            : WEBRTC_FALLBACK_TIMEOUT_MS
           this.send(peer, createControlFrame('hello.ack', {
             protocol: 1,
             serverVersion: 'self-hosted/0.1.0',
