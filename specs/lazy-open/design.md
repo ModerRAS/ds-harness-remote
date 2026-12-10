@@ -13,7 +13,7 @@ sequenceDiagram
   participant Plugin
   Phone->>Server: WebSocket 字节（hello 尚未完成）
   Server->>Server: 从这次收包重计 hello 截止，硬顶为接受后 60 秒
-  Server->>Phone: hello.ack（未配置 TURN 时 webrtcEnabled=false）
+  Server->>Phone: hello.ack（未配置 TURN 时仍允许 LAN/P2P，回退时间缩短）
   Phone->>Plugin: session/outline（只要框架，可带 resume）
   Plugin->>Plugin: 向本地 Harness 读完整历史，只把框架发回
   Plugin->>Phone: 框架快照或 unchanged
@@ -26,7 +26,7 @@ sequenceDiagram
 
 | 层 | 改什么 |
 | --- | --- |
-| `apps/server` | hello 续期；没配 TURN 时关闭 WebRTC |
+| `apps/server` | hello 续期；没配 TURN 时不广告 TURN，LAN/P2P 仍开启 |
 | `packages/plugin` | 新增 `session/outline` 与 `session/bodies`。本地 Harness 仍走现有读历史接口 |
 | `packages/client-core` | 新客户端用 `session/outline` 打开页面，再用 `session/bodies` 补正文 |
 | `packages/app-core` | 框架先上屏、补齐队列、展开插队、后台写入现有缓存 |
@@ -34,7 +34,7 @@ sequenceDiagram
 
 中继服务器只转发密文。摘要和正文不改 relay2 帧格式。
 
-## 需求 1：慢速 hello，以及没配 TURN 时跳过 ICE
+## 需求 1：慢速 hello，以及没配 TURN 时仍保留直连
 
 `gateway.ts` 里已有 `peerSocket(ws)`，可以读到底层 TCP 套接字。
 
@@ -42,7 +42,7 @@ sequenceDiagram
 
 hello 完成、状态离开 `awaiting_hello` 后拆掉这个收包监听。认证失败、主动关闭的清理路径保持现状。
 
-`hello.ack.webrtcEnabled`：仅当本机配置了 TURN，且对端声明了 `transport.lan`、`transport.p2p` 或 `transport.turn` 之一时为 true。没配 TURN 时为 false。客户端现有逻辑在 `webrtcEnabled === false` 时不发起 ICE。配了 TURN 时，回退等待仍用现在的 `WEBRTC_FALLBACK_TIMEOUT_MS`（12 秒）。心跳仍看积压和 `lastProgressAt`，这条不改。
+`hello.ack.webrtcEnabled`：协商结果里还有 `transport.lan`、`transport.p2p` 或 `transport.turn` 时为 true。没配 TURN 时 `transport.turn` 不会出现在协商集合里，但 LAN/P2P 仍为 true；客户端在 `webrtcEnabled === false` 时才会放弃 ICE、只走 Relay。没配 TURN 且仍有直连能力时，回退等待用 `DIRECT_ONLY_WEBRTC_FALLBACK_TIMEOUT_MS`（3 秒）。配了 TURN 时仍用 `WEBRTC_FALLBACK_TIMEOUT_MS`（12 秒）。心跳仍看积压和 `lastProgressAt`，这条不改。
 
 ## 需求 2 和 3：摘要快照，再按块补正文
 
@@ -87,7 +87,7 @@ Android 前台服务在连接期间本来就留着进程，重连计时也已经
 
 ## 接口
 
-`hello.ack` 字段不变，只改 `webrtcEnabled` 的取值。
+`hello.ack` 字段不变。`webrtcEnabled` 跟协商到的直连能力走，不跟 TURN 是否配置走。
 
 `session/outline` 是插件自己实现的一次调用：
 
@@ -127,7 +127,7 @@ response: {
 
 ## 测试
 
-- 服务器：收包后续期；满 60 秒返回可重试 `HELLO_TIMEOUT`；静默连接仍按配置超时；没配 TURN 时 `webrtcEnabled` 为 false；配了 TURN 时为 true 且回退仍是 12 秒。现有「无 TURN 但声明了 p2p 则 webrtcEnabled 为 true」的用例改成 false。
+- 服务器：收包后续期；满 60 秒返回可重试 `HELLO_TIMEOUT`；静默连接仍按配置超时；没配 TURN 但协商到 LAN 或 P2P 时 `webrtcEnabled` 为 true，回退 3 秒；只剩 relay 时为 false；配了 TURN 时为 true 且回退仍是 12 秒。
 - 插件：`session/follow` 与 `session/page` 的快照与现在一致；`session/outline` 只含框架，已结束思维链和工具正文为一行且不超过 120 字；哈希相同仍是 `unchanged`；`session/bodies` 只返回请求的正文。
 - 客户端：摘要上屏即离开加载态；队列从新到旧；展开插到下一组最前；失败留摘要；正文只替换那一行。
 - 后台：进入后台会 flush；断线后缓存文件还在；传输偏好值不变。

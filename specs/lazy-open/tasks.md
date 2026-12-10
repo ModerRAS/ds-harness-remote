@@ -10,10 +10,10 @@
 - 补服务器测试：收包后续期、60 秒硬顶、静默连接仍按配置超时。
 - _需求: 1.1，1.2，1.5
 
-- [x] 2. 没配 TURN 时在 hello.ack 关闭 WebRTC
-- `webrtcEnabled` 仅在配置了 TURN 且对端声明了 `transport.lan`、`transport.p2p` 或 `transport.turn` 时为 true。
+- [x] 2. 没配 TURN 时仍允许 LAN/P2P 直连
+- `webrtcEnabled` 在协商结果含有 `transport.lan`、`transport.p2p` 或 `transport.turn` 时为 true。没配 TURN 时不广告 `transport.turn`，但 LAN/P2P 保持 true，回退用 `DIRECT_ONLY_WEBRTC_FALLBACK_TIMEOUT_MS`（3 秒）。只剩 relay 时才为 false。
 - 配了 TURN 时回退等待保持 `WEBRTC_FALLBACK_TIMEOUT_MS`（12 秒）。
-- 改 `apps/server/tests/server.test.ts` 里「无 TURN 但声明了 p2p 则 webrtcEnabled 为 true」的期望，并补「配了 TURN 时仍为 true」的用例。
+- `apps/server/tests/server.test.ts` 断言：无 TURN 但声明了 p2p 或 lan 时 `webrtcEnabled` 为 true；只剩 relay 时为 false；配了 TURN 时仍为 true。
 - _需求: 1.3，1.4
 
 - [x] 3. 定 `session/outline` 与 `session/bodies` 的类型

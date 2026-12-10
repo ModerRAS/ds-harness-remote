@@ -121,8 +121,10 @@ async function connection(options: { hostCapabilities?: string[]; clientCapabili
   const client = await socket(c, options.clientCapabilities === undefined ? {} : { capabilities: options.clientCapabilities })
   const ack = await host.next('hello.ack')
   const offered = options.hostCapabilities ?? fullCapabilities
-  const offeredWebRtc = offered.some(capability => capability === 'transport.lan' || capability === 'transport.p2p' || capability === 'transport.turn')
-  expect(ack).toMatchObject({ webrtcEnabled: app.gateway.turnEnabled && offeredWebRtc })
+  const negotiatedWebRtc = offered.some(capability =>
+    capability === 'transport.lan' || capability === 'transport.p2p'
+    || (capability === 'transport.turn' && app.gateway.turnEnabled))
+  expect(ack).toMatchObject({ webrtcEnabled: negotiatedWebRtc })
   expect(ack.capabilities).toEqual(expect.arrayContaining(['transport.relay']))
   await client.next('hello.ack')
   client.send('connect.request', { hostDeviceId: h.deviceId, preferredTransports: options.preferredTransports ?? ['relay'] })
@@ -645,13 +647,19 @@ describe('webrtc signaling and TURN credentials', () => {
     const partial = await socket(await device(), { capabilities: ['transport.p2p', 'transport.relay'] })
     expect(await partial.next('hello.ack')).toMatchObject({
       capabilities: ['transport.p2p', 'transport.relay'],
-      webrtcEnabled: false,
+      webrtcEnabled: true,
       webrtcFallbackTimeoutMs: 3_000,
     })
     const withoutTurn = await socket(await device(), { capabilities: fullCapabilities })
     expect(await withoutTurn.next('hello.ack')).toMatchObject({
       capabilities: ['transport.lan', 'transport.p2p', 'transport.relay'],
-      webrtcEnabled: false,
+      webrtcEnabled: true,
+      webrtcFallbackTimeoutMs: 3_000,
+    })
+    const lanOnly = await socket(await device(), { capabilities: ['transport.lan', 'transport.relay'] })
+    expect(await lanOnly.next('hello.ack')).toMatchObject({
+      capabilities: ['transport.lan', 'transport.relay'],
+      webrtcEnabled: true,
       webrtcFallbackTimeoutMs: 3_000,
     })
     await app.close()
@@ -679,11 +687,6 @@ describe('webrtc signaling and TURN credentials', () => {
         capabilities: ['transport.relay'], webrtcEnabled: false,
       })
     }
-    const lan = await socket(await device(), { capabilities: ['transport.lan', 'transport.relay'] })
-    expect(await lan.next('hello.ack')).toMatchObject({
-      webrtcEnabled: false,
-      webrtcFallbackTimeoutMs: 3_000,
-    })
   })
 
   it('forwards ordered WebRTC signaling and transport selection', async () => {
