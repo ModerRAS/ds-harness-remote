@@ -129,6 +129,8 @@ const MAX_ACTIVE_TRANSFERS = MAX_ACTIVE_TRANSFERS_PER_DIRECTION
 const INLINE_TRANSFER_RESPONSE_BYTES = 2 * 1024 * 1024
 const DEFAULT_CALL_TIMEOUT_MS = 60_000
 const SPEECH_TRANSCRIBE_TIMEOUT_MS = 3 * 60_000
+/** The creating Peer's session index can lag the commit by one tick. */
+const CREATED_SESSION_LIST_RETRY_MS = 80
 
 /** Fixed Typert Remote subset exposed to authenticated peers. */
 export const HARNESS_REMOTE_ALLOWLIST = [
@@ -478,11 +480,14 @@ export class HarnessRemoteBridge {
           : await this.readSessionList(params.endpoint, nativePayload, signal)
       if (nativeResult.ok && (params.endpoint === 'session/create' || params.endpoint === 'session/fork')) {
         try {
-          // The phone lists sessions as soon as create returns. Refresh first so
-          // that list cannot be answered from the snapshot taken before the commit.
-          this.sessionCatalog?.noteMembershipChanged()
+          // The phone lists sessions as soon as create returns. Install the new
+          // row from this connection before that list can hit the previous snapshot.
+          const sessionId = createdSessionId(nativeResult)
+          if (sessionId === undefined) this.sessionCatalog?.noteMembershipChanged()
+          else await this.publishCreatedSession(sessionId, signal)
         } catch {
           // Catalogue maintenance must not fail a session that was already created.
+          this.sessionCatalog?.noteMembershipChanged()
         }
       }
       if (validatedDsBotBody !== undefined && nativeResult.ok) {
@@ -558,9 +563,35 @@ export class HarnessRemoteBridge {
   private async readSessionList(endpoint: string, nativePayload: unknown, signal: AbortSignal): Promise<TypertRpcResult> {
     if (endpoint === 'session/list' && this.sessionCatalog?.serves() === true && isFullSessionListPayload(nativePayload)) {
       const cached = await this.sessionCatalog.read(signal)
-      if (cached.ok) return cached
+      if (cached.ok && !this.sessionCatalog.missingRequired(cached)) return cached
+      const live = await this.dispatchWithOfficeFallback(endpoint, nativePayload, signal)
+      if (live.ok && this.sessionCatalog.pendingCreatedSession()) this.sessionCatalog.install(live)
+      return live
     }
     return this.dispatchWithOfficeFallback(endpoint, nativePayload, signal)
+  }
+
+  /**
+   * Read `session/list` on the Peer that just committed the session and publish
+   * it before `session/create` / `session/fork` returns. The catalogue Peer's
+   * own reread can still be the pre-commit index, and publishing that sticks
+   * until a later timer.
+   */
+  private async publishCreatedSession(sessionId: string, signal: AbortSignal): Promise<void> {
+    const catalog = this.sessionCatalog
+    if (catalog === undefined || !catalog.serves()) return
+    catalog.expectSession(sessionId)
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (signal.aborted) return
+      if (attempt > 0 && !await delayMs(CREATED_SESSION_LIST_RETRY_MS, signal)) return
+      let listed: TypertRpcResult
+      try {
+        listed = await this.gateway.dispatch('session/list', { args: { _request: {} } }, signal)
+      } catch {
+        continue
+      }
+      if (listed.ok && catalog.install(listed)) return
+    }
   }
 
   private async dispatchWithOfficeFallback(
@@ -1875,6 +1906,29 @@ function record(value: unknown): Record<string, unknown> {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function createdSessionId(result: TypertRpcResult): string | undefined {
+  if (!result.ok || !isRecord(result.value)) return undefined
+  if (typeof result.value.sessionId === 'string' && result.value.sessionId.length > 0) return result.value.sessionId
+  const nested = result.value.session
+  if (isRecord(nested) && typeof nested.sessionId === 'string' && nested.sessionId.length > 0) return nested.sessionId
+  return undefined
+}
+
+function delayMs(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false)
+  return new Promise(resolve => {
+    const finish = (ok: boolean) => {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', onAbort)
+      resolve(ok)
+    }
+    const onAbort = () => finish(false)
+    const timer = setTimeout(() => finish(true), ms)
+    timer.unref?.()
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
 }
 
 function takeFollowResume(payload: unknown): { payload: unknown; resume?: FollowResume } {

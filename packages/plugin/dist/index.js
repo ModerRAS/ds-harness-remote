@@ -77913,12 +77913,12 @@ var DirectPreferredRace = class {
       this.armDeadline(timeoutMs);
     }
   }
-  armDeadline(delayMs) {
+  armDeadline(delayMs2) {
     this.deadlineTimer = setTimeout(() => {
       this.windowExpired = true;
       if (!this.chooseStandby())
         this.finish(void 0, new Error("RTC race timed out"));
-    }, delayMs);
+    }, delayMs2);
   }
   startWindow() {
     if (this.settled || this.windowTimer !== void 0)
@@ -96183,9 +96183,9 @@ var HostAttentionTracker = class {
           await iterator?.return?.().catch(() => void 0);
         }
         if (this.closed || terminal) break;
-        const delayMs = this.observerBackoffMs[Math.min(attempt, this.observerBackoffMs.length - 1)] ?? 6e4;
+        const delayMs2 = this.observerBackoffMs[Math.min(attempt, this.observerBackoffMs.length - 1)] ?? 6e4;
         attempt += 1;
-        await this.waitBackoff(delayMs);
+        await this.waitBackoff(delayMs2);
       }
     } finally {
     }
@@ -96246,12 +96246,12 @@ var HostAttentionTracker = class {
         await iterator?.return?.().catch(() => void 0);
       }
       if (this.closed || terminal) break;
-      const delayMs = this.observerBackoffMs[Math.min(attempt, this.observerBackoffMs.length - 1)] ?? 6e4;
+      const delayMs2 = this.observerBackoffMs[Math.min(attempt, this.observerBackoffMs.length - 1)] ?? 6e4;
       attempt += 1;
-      await this.waitBotBackoff(delayMs);
+      await this.waitBotBackoff(delayMs2);
     }
   }
-  waitBotBackoff(delayMs) {
+  waitBotBackoff(delayMs2) {
     if (this.closed) return Promise.resolve();
     return new Promise((resolve11) => {
       const done = () => {
@@ -96265,7 +96265,7 @@ var HostAttentionTracker = class {
         resolve11();
       };
       this.botObserverRetryWake = done;
-      this.botObserverRetryTimer = setTimeout(done, delayMs);
+      this.botObserverRetryTimer = setTimeout(done, delayMs2);
       this.botObserverRetryTimer.unref?.();
     });
   }
@@ -96430,7 +96430,7 @@ var HostAttentionTracker = class {
     if (nextActiveIds.size === 0) this.projectedHarnessQuestionIds.delete(sessionId);
     else this.projectedHarnessQuestionIds.set(sessionId, nextActiveIds);
   }
-  waitBackoff(delayMs) {
+  waitBackoff(delayMs2) {
     if (this.closed) return Promise.resolve();
     return new Promise((resolve11) => {
       let settled = false;
@@ -96445,7 +96445,7 @@ var HostAttentionTracker = class {
         resolve11();
       };
       this.observerRetryWake = done;
-      this.observerRetryTimer = setTimeout(done, Math.max(0, delayMs));
+      this.observerRetryTimer = setTimeout(done, Math.max(0, delayMs2));
       this.observerRetryTimer.unref?.();
     });
   }
@@ -99203,15 +99203,15 @@ var CodexRemoteDomain = class {
       this.logger.warn("Codex App Server restart attempts exhausted", { attempts: this.restartAttempt });
       return;
     }
-    const delayMs = Math.max(0, this.restartDelaysMs[this.restartAttempt] ?? 0);
+    const delayMs2 = Math.max(0, this.restartDelaysMs[this.restartAttempt] ?? 0);
     this.restartAttempt += 1;
     this.state = "restarting";
     this.restartTimer = setTimeout(() => {
       this.restartTimer = void 0;
       void this.restartAfterFailure(generation);
-    }, delayMs);
+    }, delayMs2);
     this.restartTimer.unref?.();
-    this.logger.warn("Codex App Server restart scheduled", { attempt: this.restartAttempt, delayMs });
+    this.logger.warn("Codex App Server restart scheduled", { attempt: this.restartAttempt, delayMs: delayMs2 });
   }
   async restartAfterFailure(generation) {
     if (this.closed || generation !== this.lifecycleGeneration) return;
@@ -116200,9 +116200,11 @@ var HarnessSessionCatalog = class {
   constructor(gateway, options = {}) {
     this.gateway = gateway;
     this.retryDelay = options.retryDelay;
+    this.controlRetryDelay = options.controlRetryDelay;
   }
   lifetime = new AbortController();
   retryDelay;
+  controlRetryDelay;
   peer;
   peerAttempted = false;
   stopped = false;
@@ -116217,8 +116219,22 @@ var HarnessSessionCatalog = class {
   refreshAgain = false;
   /** The in-flight fill missed a control-plane session id and may re-read once. */
   controlFollowUp = false;
+  /** The in-flight fill missed a session created on the connection Peer and may re-read once. */
+  requiredFollowUp = false;
   pendingControlIds = /* @__PURE__ */ new Set();
-  ignoredControlIds = /* @__PURE__ */ new Set();
+  controlMisses = /* @__PURE__ */ new Map();
+  /** Control ids that stayed missing. The value is the timestamp when another frame may refresh. */
+  ignoredControlUntil = /* @__PURE__ */ new Map();
+  /** Session ids that must be in the next published snapshot. */
+  requiredSessionIds = /* @__PURE__ */ new Set();
+  /**
+   * Sessions published from the connection that created them. A later catalogue
+   * read can still be the pre-commit index; it must not replace these rows
+   * until a read actually contains them.
+   */
+  installedSessionIds = /* @__PURE__ */ new Set();
+  controlRetry;
+  controlRetryToken = 0;
   rows = [];
   shape = { kind: "items", extras: {} };
   buffer = [];
@@ -116254,10 +116270,19 @@ var HarnessSessionCatalog = class {
     if (this.published) return presentList(this.shape, this.rows);
     let current = this.fill ?? this.beginFill();
     let result = await waitForCaller(current, caller);
-    for (let hop = 0; hop < 2 && !this.published; hop += 1) {
+    for (let hop = 0; hop < 4 && !this.published; hop += 1) {
       const next = this.fill;
-      if (next === void 0 || next === current) break;
-      current = next;
+      if (next !== void 0 && next !== current) {
+        current = next;
+        result = await waitForCaller(current, caller);
+        continue;
+      }
+      const retry = this.controlRetry;
+      if (retry === void 0) break;
+      await waitForCaller(retry.then(() => ({ ok: true })), caller);
+      const retried = this.fill;
+      if (retried === void 0 || retried === current) break;
+      current = retried;
       result = await waitForCaller(current, caller);
     }
     if (this.published) return presentList(this.shape, this.rows);
@@ -116265,16 +116290,17 @@ var HarnessSessionCatalog = class {
   }
   /**
    * Apply one `$events` frame already forwarded to an authenticated client.
-   * A `interactions: 'none'` peer cannot open `$events` itself.
+   * A `interactions: 'none'` peer cannot open `$events` itself, and that
+   * peer's handshake must not drop an add the phone has already seen.
    */
   observe(frame) {
     if (this.stopped) return;
     const patch = parseSessionPatch(frame);
-    if (patch !== void 0) this.ingest(patch);
+    if (patch !== void 0) this.ingestForwarded(patch);
   }
   /**
    * A `session/control` baseline or projection names a live session. When that
-   * session is missing from the published snapshot, the snapshot is stale.
+   * session is missing from the snapshot, the snapshot is stale.
    */
   noteControlFrame(frame) {
     if (this.stopped) return;
@@ -116282,7 +116308,8 @@ var HarnessSessionCatalog = class {
     if (ids.length === 0) return;
     let missing = false;
     for (const id7 of ids) {
-      if (this.ignoredControlIds.has(id7) || this.hasSession(id7)) continue;
+      if (this.controlIgnored(id7) || this.hasSession(id7)) continue;
+      if (this.controlMisses.has(id7) && this.controlRetry !== void 0) continue;
       this.pendingControlIds.add(id7);
       missing = true;
     }
@@ -116290,9 +116317,60 @@ var HarnessSessionCatalog = class {
     this.queueRefresh();
   }
   /**
+   * `session/create` and `session/fork` commit on the connection Peer. Hold
+   * the snapshot so the next list cannot be the rows from before that commit.
+   * The connection Peer installs the list that contains `sessionId`; this
+   * does not start a catalogue-peer read, which can lag the commit.
+   */
+  expectSession(sessionId) {
+    if (this.stopped || sessionId.length === 0 || !this.serves()) return;
+    this.requiredSessionIds.add(sessionId);
+    this.holdSnapshot();
+  }
+  /**
+   * Merge an authoritative `session/list` into the snapshot. The list has to
+   * contain every session {@link expectSession} is waiting for. Rows already
+   * known stay, so one connection's visibility filter cannot wipe the catalogue.
+   */
+  install(result) {
+    if (this.stopped || !result.ok) return false;
+    const captured = captureList(result);
+    if (captured === void 0) return false;
+    if (this.missingIds(captured.rows, this.requiredSessionIds).length > 0) return false;
+    let merged = this.rows.slice();
+    for (const row of captured.rows) merged = applyPatch(merged, { kind: "upsert", row });
+    const buffered = this.buffer.splice(0);
+    for (const patch of buffered) merged = applyPatch(merged, patch);
+    this.generation += 1;
+    this.refreshAgain = false;
+    this.rows = merged;
+    this.shape = captured.shape;
+    this.published = true;
+    this.requiredFollowUp = false;
+    this.controlFollowUp = false;
+    for (const id7 of this.requiredSessionIds) {
+      if (this.hasSession(id7)) this.installedSessionIds.add(id7);
+    }
+    if (this.installedSessionIds.size > 256) this.installedSessionIds.clear();
+    this.settlePresentSessions();
+    return true;
+  }
+  /** True when `result` omits a session that was just created on a connection Peer. */
+  missingRequired(result) {
+    if (this.requiredSessionIds.size === 0) return false;
+    const captured = captureList(result);
+    if (captured === void 0) return true;
+    return this.missingIds(captured.rows, this.requiredSessionIds).length > 0;
+  }
+  /** True while a created session still has to appear before the snapshot may be served. */
+  pendingCreatedSession() {
+    return this.requiredSessionIds.size > 0;
+  }
+  /**
    * `session/create` and `session/fork` commit on the connection Peer before
-   * the phone reads `session/list`. Drop the snapshot first so that read waits
-   * for a list that contains the new session.
+   * the phone reads `session/list`. Drop the published bit so that read waits
+   * for a list that contains the new session. Callers that know the new id
+   * use {@link expectSession} instead of this catalogue-peer reread.
    */
   noteMembershipChanged() {
     if (this.stopped || !this.serves()) return;
@@ -116302,32 +116380,32 @@ var HarnessSessionCatalog = class {
     const generation = this.generation;
     const promise2 = this.executeFill(generation).finally(() => {
       if (this.fill === promise2) this.fill = void 0;
-      if (this.refreshAgain && !this.stopped && this.fill === void 0) {
+      if (!this.refreshAgain || this.stopped || this.fill !== void 0) return;
+      if (this.published && this.generation !== generation) {
         this.refreshAgain = false;
-        if (this.published) this.dropSnapshot();
-        void this.beginFill();
+        return;
       }
+      this.refreshAgain = false;
+      if (this.published) this.holdSnapshot();
+      void this.beginFill();
     });
     this.fill = promise2;
     return promise2;
   }
   async executeFill(generation) {
-    const peer = this.ensurePeer();
-    if (peer === void 0) {
-      return { ok: false, error: { code: "HARNESS_UNAVAILABLE", message: "The Host Harness gateway is unavailable.", details: {} } };
-    }
     let result;
     try {
-      result = await peer.dispatch("session/list", { args: { _request: {} } }, this.lifetime.signal);
+      result = await this.readOfficialList();
     } catch (error62) {
       if (this.lifetime.signal.aborted || this.stopped) throw error62;
-      const described = describeFailure(peer, error62);
-      return { ok: false, error: described };
+      return { ok: false, error: { code: "FAILED", message: "The session catalog read failed.", details: {} } };
     }
     if (!result.ok) return result;
     const captured = captureList(result);
     if (captured === void 0) return result;
-    if (!this.canPublish(generation) || this.refreshAgain) return presentList(captured.shape, captured.rows);
+    if (!this.canPublish(generation) || this.refreshAgain) {
+      return presentList(captured.shape, this.preview(captured.rows));
+    }
     let next = captured.rows;
     const buffered = this.buffer.splice(0);
     for (const patch of buffered) next = applyPatch(next, patch);
@@ -116335,21 +116413,87 @@ var HarnessSessionCatalog = class {
       this.buffer = [...buffered, ...this.buffer];
       return presentList(captured.shape, next);
     }
+    if (next.length === 0 && this.rows.length > 0 && this.seekingSession()) {
+      this.buffer = [...buffered, ...this.buffer];
+      return presentList(this.shape, this.preview(this.rows));
+    }
+    if (this.missingIds(next, this.requiredSessionIds).length > 0) {
+      this.buffer = [...buffered, ...this.buffer];
+      if (!this.requiredFollowUp) {
+        this.requiredFollowUp = true;
+        return this.executeFill(generation);
+      }
+      this.requiredFollowUp = false;
+      return presentList(captured.shape, next);
+    }
+    const omittedInstalled = [...this.installedSessionIds].filter((id7) => !next.some((row) => row.sessionId === id7));
+    if (omittedInstalled.length > 0) {
+      let merged = this.rows.slice();
+      for (const row of next) merged = applyPatch(merged, { kind: "upsert", row });
+      next = merged;
+    } else {
+      this.installedSessionIds.clear();
+    }
     this.rows = next;
     this.shape = captured.shape;
     this.published = true;
-    this.reconcileControlIds();
+    this.requiredFollowUp = false;
+    this.settlePresentSessions();
     if (this.pendingControlIds.size > 0 && !this.controlFollowUp) {
-      this.dropSnapshot();
+      this.holdSnapshot();
       this.controlFollowUp = true;
       return this.executeFill(this.generation);
     }
     if (this.pendingControlIds.size > 0) {
-      for (const id7 of this.pendingControlIds) this.rememberIgnoredControlId(id7);
+      const missed = [...this.pendingControlIds];
       this.pendingControlIds.clear();
+      this.controlFollowUp = false;
+      if (this.noteControlMisses(missed)) {
+        this.published = false;
+        this.generation += 1;
+        return presentList(captured.shape, next);
+      }
     }
     this.controlFollowUp = false;
     return presentList(this.shape, this.rows);
+  }
+  /** Read `session/list`. A hunt for a missing session uses a one-shot peer when the gateway can mint one. */
+  async readOfficialList() {
+    const live = this.ensurePeer();
+    if (live === void 0) {
+      return { ok: false, error: { code: "HARNESS_UNAVAILABLE", message: "The Host Harness gateway is unavailable.", details: {} } };
+    }
+    if (this.seekingSession()) {
+      const fresh = await this.readOnFreshPeer();
+      const captured = fresh?.ok === true ? captureList(fresh) : void 0;
+      if (fresh?.ok === true && captured !== void 0 && (captured.rows.length > 0 || this.rows.length === 0)) return fresh;
+    }
+    try {
+      return await live.dispatch("session/list", { args: { _request: {} } }, this.lifetime.signal);
+    } catch (error62) {
+      if (this.lifetime.signal.aborted || this.stopped) throw error62;
+      return { ok: false, error: describeFailure(live, error62) };
+    }
+  }
+  seekingSession() {
+    return this.requiredSessionIds.size > 0 || this.pendingControlIds.size > 0 || this.controlMisses.size > 0;
+  }
+  async readOnFreshPeer() {
+    let created;
+    try {
+      created = this.gateway?.createPeer?.({ interactions: "none" });
+    } catch {
+      return void 0;
+    }
+    if (created === void 0 || created === this.gateway || created === this.peer) return void 0;
+    try {
+      return await created.dispatch("session/list", { args: { _request: {} } }, this.lifetime.signal);
+    } catch (error62) {
+      if (this.lifetime.signal.aborted || this.stopped) throw error62;
+      return void 0;
+    } finally {
+      await created.dispose?.().catch(() => void 0);
+    }
   }
   canPublish(generation) {
     return generation === this.generation && !this.stopped && (this.eventsReady || this.eventsBlocked);
@@ -116415,31 +116559,85 @@ var HarnessSessionCatalog = class {
     if (this.stopped || !this.serves()) return;
     if (this.fill !== void 0) {
       this.refreshAgain = true;
-      this.dropSnapshot();
+      this.holdSnapshot();
       return;
     }
-    this.dropSnapshot();
+    this.holdSnapshot();
     void this.beginFill();
   }
   hasSession(sessionId) {
     return this.rows.some((row) => row.sessionId === sessionId);
   }
-  reconcileControlIds() {
-    if (this.pendingControlIds.size === 0) return;
+  missingIds(rows, ids) {
+    if (ids.size === 0) return [];
+    const present = new Set(rows.map((row) => row.sessionId));
+    return [...ids].filter((id7) => !present.has(id7));
+  }
+  settlePresentSessions() {
     for (const id7 of this.pendingControlIds) {
-      if (this.hasSession(id7)) this.pendingControlIds.delete(id7);
+      if (!this.hasSession(id7)) continue;
+      this.pendingControlIds.delete(id7);
+      this.controlMisses.delete(id7);
+      this.ignoredControlUntil.delete(id7);
+    }
+    for (const id7 of this.requiredSessionIds) {
+      if (this.hasSession(id7)) this.requiredSessionIds.delete(id7);
+    }
+    for (const id7 of this.controlMisses.keys()) {
+      if (!this.hasSession(id7)) continue;
+      this.controlMisses.delete(id7);
+      this.ignoredControlUntil.delete(id7);
     }
   }
-  rememberIgnoredControlId(id7) {
-    this.ignoredControlIds.add(id7);
-    if (this.ignoredControlIds.size > 1024) this.ignoredControlIds.clear();
+  controlIgnored(id7) {
+    const until = this.ignoredControlUntil.get(id7);
+    if (until === void 0) return false;
+    if (until <= Date.now()) {
+      this.ignoredControlUntil.delete(id7);
+      return false;
+    }
+    return true;
   }
-  /** Drop the published rows without forgetting that `$events` is still attached. */
-  dropSnapshot() {
+  /** @returns true when another read is still scheduled. */
+  noteControlMisses(ids) {
+    let waiting = false;
+    for (const id7 of ids) {
+      const count = (this.controlMisses.get(id7) ?? 0) + 1;
+      if (count >= 3) {
+        this.controlMisses.delete(id7);
+        this.ignoredControlUntil.set(id7, Date.now() + 5e3);
+        if (this.ignoredControlUntil.size > 1024) this.ignoredControlUntil.clear();
+        continue;
+      }
+      this.controlMisses.set(id7, count);
+      waiting = true;
+    }
+    if (waiting) this.scheduleControlRetry();
+    return waiting;
+  }
+  scheduleControlRetry() {
+    if (this.controlRetry !== void 0 || this.stopped) return;
+    const token = this.controlRetryToken;
+    const delay = this.controlRetryDelay ?? ((attempt) => this.pauseBeforeRetry(attempt));
+    this.controlRetry = delay(1).then(() => {
+      if (this.controlRetryToken === token) this.controlRetry = void 0;
+      if (this.stopped || token !== this.controlRetryToken || this.controlMisses.size === 0) return;
+      this.queueRefresh();
+    }, () => {
+      if (this.controlRetryToken === token) this.controlRetry = void 0;
+    });
+  }
+  /** Unpublish without forgetting rows the next authoritative list still needs to merge. */
+  holdSnapshot() {
     this.generation += 1;
     this.published = false;
-    this.rows = [];
     this.controlFollowUp = false;
+    this.requiredFollowUp = false;
+  }
+  preview(rows) {
+    let next = rows.map((row) => ({ ...row }));
+    for (const patch of this.buffer) next = applyPatch(next, patch);
+    return next;
   }
   async consumeOnce(peer) {
     const controller = new AbortController();
@@ -116471,11 +116669,17 @@ var HarnessSessionCatalog = class {
   }
   ingest(patch) {
     if (this.stopped || !this.eventsReady && !this.eventsBlocked) return;
+    this.ingestForwarded(patch);
+  }
+  ingestForwarded(patch) {
+    if (this.stopped) return;
+    if (patch.kind === "remove") this.installedSessionIds.delete(patch.sessionId);
     if (!this.published) {
       this.buffer.push(patch);
       return;
     }
     this.rows = applyPatch(this.rows, patch);
+    if (patch.kind === "upsert") this.settlePresentSessions();
   }
   invalidate() {
     this.generation += 1;
@@ -116484,7 +116688,12 @@ var HarnessSessionCatalog = class {
     this.rows = [];
     this.buffer = [];
     this.controlFollowUp = false;
+    this.requiredFollowUp = false;
     this.refreshAgain = false;
+    this.pendingControlIds.clear();
+    this.controlMisses.clear();
+    this.controlRetryToken += 1;
+    this.controlRetry = void 0;
   }
   async pauseBeforeRetry(attempt) {
     if (this.retryDelay !== void 0) {
@@ -116810,6 +117019,7 @@ var MAX_ACTIVE_TRANSFERS3 = MAX_ACTIVE_TRANSFERS_PER_DIRECTION;
 var INLINE_TRANSFER_RESPONSE_BYTES3 = 2 * 1024 * 1024;
 var DEFAULT_CALL_TIMEOUT_MS = 6e4;
 var SPEECH_TRANSCRIBE_TIMEOUT_MS3 = 3 * 6e4;
+var CREATED_SESSION_LIST_RETRY_MS = 80;
 var HARNESS_REMOTE_ALLOWLIST = [
   "$events",
   "$events/result",
@@ -117103,8 +117313,11 @@ var HarnessRemoteBridge = class {
       let nativeResult = params.endpoint === "commands/execute" ? await dispatchCommandForHost(this.gateway, params.payload, signal, this.harnessVersion) : this.terminalCarrier !== void 0 && (params.endpoint === "terminal/write" || params.endpoint === "terminal/resize") ? await this.terminalCarrier.call(params.endpoint, nativePayload, signal) : await this.readSessionList(params.endpoint, nativePayload, signal);
       if (nativeResult.ok && (params.endpoint === "session/create" || params.endpoint === "session/fork")) {
         try {
-          this.sessionCatalog?.noteMembershipChanged();
+          const sessionId = createdSessionId(nativeResult);
+          if (sessionId === void 0) this.sessionCatalog?.noteMembershipChanged();
+          else await this.publishCreatedSession(sessionId, signal);
         } catch {
+          this.sessionCatalog?.noteMembershipChanged();
         }
       }
       if (validatedDsBotBody !== void 0 && nativeResult.ok) {
@@ -117171,9 +117384,34 @@ var HarnessRemoteBridge = class {
   async readSessionList(endpoint, nativePayload, signal) {
     if (endpoint === "session/list" && this.sessionCatalog?.serves() === true && isFullSessionListPayload(nativePayload)) {
       const cached2 = await this.sessionCatalog.read(signal);
-      if (cached2.ok) return cached2;
+      if (cached2.ok && !this.sessionCatalog.missingRequired(cached2)) return cached2;
+      const live = await this.dispatchWithOfficeFallback(endpoint, nativePayload, signal);
+      if (live.ok && this.sessionCatalog.pendingCreatedSession()) this.sessionCatalog.install(live);
+      return live;
     }
     return this.dispatchWithOfficeFallback(endpoint, nativePayload, signal);
+  }
+  /**
+   * Read `session/list` on the Peer that just committed the session and publish
+   * it before `session/create` / `session/fork` returns. The catalogue Peer's
+   * own reread can still be the pre-commit index, and publishing that sticks
+   * until a later timer.
+   */
+  async publishCreatedSession(sessionId, signal) {
+    const catalog = this.sessionCatalog;
+    if (catalog === void 0 || !catalog.serves()) return;
+    catalog.expectSession(sessionId);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (signal.aborted) return;
+      if (attempt > 0 && !await delayMs(CREATED_SESSION_LIST_RETRY_MS, signal)) return;
+      let listed;
+      try {
+        listed = await this.gateway.dispatch("session/list", { args: { _request: {} } }, signal);
+      } catch {
+        continue;
+      }
+      if (listed.ok && catalog.install(listed)) return;
+    }
   }
   async dispatchWithOfficeFallback(endpoint, nativePayload, signal) {
     const fallbackEndpoint = OFFICE_FALLBACK_ENDPOINT.get(endpoint);
@@ -118252,6 +118490,27 @@ function record11(value) {
 }
 function isRecord30(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function createdSessionId(result) {
+  if (!result.ok || !isRecord30(result.value)) return void 0;
+  if (typeof result.value.sessionId === "string" && result.value.sessionId.length > 0) return result.value.sessionId;
+  const nested = result.value.session;
+  if (isRecord30(nested) && typeof nested.sessionId === "string" && nested.sessionId.length > 0) return nested.sessionId;
+  return void 0;
+}
+function delayMs(ms, signal) {
+  if (signal.aborted) return Promise.resolve(false);
+  return new Promise((resolve11) => {
+    const finish = (ok4) => {
+      clearTimeout(timer2);
+      signal.removeEventListener("abort", onAbort);
+      resolve11(ok4);
+    };
+    const onAbort = () => finish(false);
+    const timer2 = setTimeout(() => finish(true), ms);
+    timer2.unref?.();
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 function takeFollowResume(payload) {
   if (!isRecord30(payload) || !isRecord30(payload.args) || !isRecord30(payload.args.request) || !Object.hasOwn(payload.args.request, "resume")) {
