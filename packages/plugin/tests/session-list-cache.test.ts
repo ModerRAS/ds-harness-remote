@@ -50,7 +50,7 @@ interface CatalogHarness {
   setResult(result: TypertRpcResult | (() => never)): void
 }
 
-function catalogHarness(): CatalogHarness {
+function catalogHarness(options: { controlRetryDelay?: (attempt: number) => Promise<void> } = {}): CatalogHarness {
   const streams: FrameStream[] = []
   const signals: AbortSignal[] = []
   const payloads: unknown[] = []
@@ -101,7 +101,10 @@ function catalogHarness(): CatalogHarness {
     },
     disposeCount: () => disposed,
   }
-  state.catalog = new HarnessSessionCatalog(gateway as unknown as LocalTypertGateway, { retryDelay: async () => {} })
+  state.catalog = new HarnessSessionCatalog(gateway as unknown as LocalTypertGateway, {
+    retryDelay: async () => {},
+    controlRetryDelay: options.controlRetryDelay,
+  })
   return state
 }
 
@@ -409,15 +412,19 @@ describe('Harness session list cache', () => {
     await harness.catalog.stop()
   })
 
-  it('refreshes the catalogue after a remote session is created', async () => {
+  it('publishes a new session from the connection that created it', async () => {
     const harness = catalogHarness()
     await warm(harness)
     await harness.catalog.read()
-    harness.setResult({ ok: true, value: { items: [
-      { sessionId: 'a', cwd: '/work', title: 'A', updatedAt: 10 },
-      { sessionId: 'created', cwd: '/created', title: 'Created', updatedAt: 12 },
-    ] } })
-    const bridgeDispatch = vi.fn(async () => ({ ok: true as const, value: { sessionId: 'created' } }))
+    const bridgeDispatch = vi.fn(async (endpoint: string) => {
+      if (endpoint === 'session/list') {
+        return { ok: true as const, value: { items: [
+          { sessionId: 'a', cwd: '/work', title: 'A', updatedAt: 10 },
+          { sessionId: 'created', cwd: '/created', title: 'Created', updatedAt: 12 },
+        ] } }
+      }
+      return { ok: true as const, value: { sessionId: 'created' } }
+    })
     const bridge = new HarnessRemoteBridge(
       { supportsCarrier: true, dispatch: bridgeDispatch, failure: () => ({ code: 'FAILED', message: '', details: {} }) } as unknown as LocalTypertGateway,
       vi.fn(async () => undefined),
@@ -426,10 +433,144 @@ describe('Harness session list cache', () => {
     )
     await bridge.call({ endpoint: 'session/create', payload: { args: { request: { workspaceId: 'w' } } } })
     expect(itemsOf(await harness.catalog.read()).map(row => row.sessionId)).toEqual(['a', 'created'])
-    expect(harness.dispatches).toBe(2)
-    expect(bridgeDispatch).toHaveBeenCalledOnce()
+    expect(harness.dispatches).toBe(1)
+    expect(bridgeDispatch).toHaveBeenCalledTimes(2)
     await bridge.call({ endpoint: 'session/list', payload: { args: { _request: {} } } })
+    expect(harness.dispatches).toBe(1)
+    expect(bridgeDispatch).toHaveBeenCalledTimes(2)
+    await harness.catalog.stop()
+  })
+
+  it('retries the creating connection when its first list omits the new session', async () => {
+    const harness = catalogHarness()
+    await warm(harness)
+    await harness.catalog.read()
+    let lists = 0
+    const bridgeDispatch = vi.fn(async (endpoint: string) => {
+      if (endpoint === 'session/list') {
+        lists += 1
+        const items = [{ sessionId: 'a', cwd: '/work', title: 'A', updatedAt: 10 }]
+        if (lists > 1) items.push({ sessionId: 'created', cwd: '/created', title: 'Created', updatedAt: 12 })
+        return { ok: true as const, value: { items } }
+      }
+      return { ok: true as const, value: { sessionId: 'created' } }
+    })
+    const bridge = new HarnessRemoteBridge(
+      { supportsCarrier: true, dispatch: bridgeDispatch, failure: () => ({ code: 'FAILED', message: '', details: {} }) } as unknown as LocalTypertGateway,
+      vi.fn(async () => undefined),
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+      harness.catalog,
+    )
+    await bridge.call({ endpoint: 'session/create', payload: { args: { request: { workspaceId: 'w' } } } })
+    expect(lists).toBe(2)
+    expect(itemsOf(await harness.catalog.read()).map(row => row.sessionId)).toEqual(['a', 'created'])
+    expect(harness.dispatches).toBe(1)
+    await bridge.call({ endpoint: 'session/list', payload: { args: {} } })
+    expect(lists).toBe(2)
+    await harness.catalog.stop()
+  })
+
+  it('does not keep a stale catalogue when the new session is still absent', async () => {
+    const harness = catalogHarness()
+    await warm(harness)
+    await harness.catalog.read()
+    let showCreated = false
+    const bridgeDispatch = vi.fn(async (endpoint: string) => {
+      if (endpoint === 'session/list') {
+        const items = [{ sessionId: 'a', cwd: '/work', title: 'A', updatedAt: 10 }]
+        if (showCreated) items.push({ sessionId: 'created', cwd: '/created', title: 'Created', updatedAt: 12 })
+        return { ok: true as const, value: { items } }
+      }
+      if (endpoint === 'session/fork') return { ok: true as const, value: { session: { sessionId: 'created' } } }
+      return { ok: true as const, value: { sessionId: 'created' } }
+    })
+    const bridge = new HarnessRemoteBridge(
+      { supportsCarrier: true, dispatch: bridgeDispatch, failure: () => ({ code: 'FAILED', message: '', details: {} }) } as unknown as LocalTypertGateway,
+      vi.fn(async () => undefined),
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+      harness.catalog,
+    )
+    await bridge.call({ endpoint: 'session/fork', payload: { args: { request: { sessionId: 'a' } } } })
+    const missed = await bridge.call({ endpoint: 'session/list', payload: { args: { _request: {} } } })
+    expect(itemsOf(missed).map(row => row.sessionId)).toEqual(['a'])
+    showCreated = true
+    const found = await bridge.call({ endpoint: 'session/list', payload: { args: { _request: {} } } })
+    expect(itemsOf(found).map(row => row.sessionId)).toEqual(['a', 'created'])
+    const cached = await bridge.call({ endpoint: 'session/list', payload: { args: { request: {} } } })
+    expect(itemsOf(cached).map(row => row.sessionId)).toEqual(['a', 'created'])
+    expect(bridgeDispatch.mock.calls.filter(([endpoint]) => endpoint === 'session/list')).toHaveLength(4)
+    await harness.catalog.stop()
+  })
+
+  it('keeps a just-created session when a later catalogue read is stale', async () => {
+    const harness = catalogHarness()
+    await warm(harness)
+    await harness.catalog.read()
+    const bridgeDispatch = vi.fn(async (endpoint: string) => {
+      if (endpoint === 'session/list') {
+        return { ok: true as const, value: { items: [
+          { sessionId: 'a', cwd: '/work', title: 'A', updatedAt: 10 },
+          { sessionId: 'created', cwd: '/created', title: 'Created', updatedAt: 12 },
+        ] } }
+      }
+      return { ok: true as const, value: { sessionId: 'created' } }
+    })
+    const bridge = new HarnessRemoteBridge(
+      { supportsCarrier: true, dispatch: bridgeDispatch, failure: () => ({ code: 'FAILED', message: '', details: {} }) } as unknown as LocalTypertGateway,
+      vi.fn(async () => undefined),
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+      harness.catalog,
+    )
+    await bridge.call({ endpoint: 'session/create', payload: { args: { request: { workspaceId: 'w' } } } })
+    harness.setResult({ ok: true, value: { items: [
+      { sessionId: 'a', cwd: '/work', title: 'A', updatedAt: 10 },
+      { sessionId: 'other', cwd: '/other', title: 'Other', updatedAt: 13 },
+    ] } })
+    const control = harness.streams.find(stream => stream.endpoint === 'session/control')
+    control?.push({ type: 'projection', sessionId: 'other', seq: 1, changes: [{ key: 'title', val: 'Other' }] })
+    await flush()
+    expect(itemsOf(await harness.catalog.read()).map(row => row.sessionId)).toEqual(['a', 'created', 'other'])
+    await harness.catalog.stop()
+  })
+
+  it('applies a forwarded session add before the catalogue event stream is ready', async () => {
+    const harness = catalogHarness()
+    harness.catalog.start()
+    await flush()
+    expect(itemsOf(await harness.catalog.read()).map(row => row.sessionId)).toEqual(['a'])
+    harness.catalog.observe({ type: 'emit', event: 'api-session/added', args: [{ sessionId: 'b', cwd: '/b', updatedAt: 4 }] })
+    expect(itemsOf(await harness.catalog.read()).map(row => row.sessionId)).toEqual(['a', 'b'])
     expect(harness.dispatches).toBe(2)
+    harness.streams.find(stream => stream.endpoint === '$events')?.push({ type: 'ready', clientId: 'client' })
+    await flush()
+    expect(itemsOf(await harness.catalog.read()).map(row => row.sessionId)).toEqual(['a', 'b'])
+    await harness.catalog.read()
+    expect(harness.dispatches).toBe(3)
+    await harness.catalog.stop()
+  })
+
+  it('reads again when session/control names a session the list did not contain yet', async () => {
+    let releaseRetry = () => {}
+    const harness = catalogHarness({
+      controlRetryDelay: () => new Promise(resolve => { releaseRetry = resolve }),
+    })
+    await warm(harness)
+    expect(itemsOf(await harness.catalog.read()).map(row => row.sessionId)).toEqual(['a'])
+    const control = harness.streams.find(stream => stream.endpoint === 'session/control')
+    control?.push({ type: 'projection', sessionId: 'late', seq: 1, changes: [{ key: 'title', val: 'Late' }] })
+    await flush()
+    expect(harness.dispatches).toBe(3)
+    harness.setResult({ ok: true, value: { items: [
+      { sessionId: 'a', cwd: '/work', title: 'A', updatedAt: 10 },
+      { sessionId: 'late', cwd: '/late', title: 'Late', updatedAt: 30 },
+    ] } })
+    releaseRetry()
+    await flush()
+    expect(itemsOf(await harness.catalog.read()).map(row => row.sessionId)).toEqual(['a', 'late'])
+    expect(harness.dispatches).toBe(4)
+    control?.push({ type: 'projection', sessionId: 'late', seq: 2, changes: [{ key: 'title', val: 'Later' }] })
+    await flush()
+    expect(harness.dispatches).toBe(4)
     await harness.catalog.stop()
   })
 
