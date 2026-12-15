@@ -264,6 +264,7 @@ describe('capability constants', () => {
       'harness.remote.v3',
       'harness.remote.transfer.v1',
       'harness.remote.stream.transfer.v1',
+      'harness.remote.core03.v1',
       'fileviewer.read.v1',
       'codex.appserver.v1',
       'codex.appserver.transfer.v1',

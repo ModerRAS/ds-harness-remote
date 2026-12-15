@@ -776,6 +776,13 @@ unary 调用随对端连接关闭一并取消）；超过 2 MiB 的请求（如�
 客户端自动切换至 `harness.remote.transfer.*` 分片传输（受有界传输上限约束，且客户端分片传输
 总预算额外留出分片上传余量）。
 
+Harness Remote 固定白名单允许 DSH 0.3 设备目录的 `deviceHub/list`、`deviceHub/requestLogout`
+unary 调用与 `deviceHub/presence` stream 订阅；不开放 `deviceHub/*` 的其他方法，且严格区分 unary
+与 stream（通过 `harness.remote.call` 调用 `deviceHub/presence` 或通过 `harness.remote.stream.open`
+打开其他 `deviceHub/*` 端点均以 `METHOD_NOT_ALLOWED` 拒绝）。所有者校验、能否让某台设备退出由 Host
+的设备目录判断，结果原样返回。DSH 0.3 以 `subagents/interruptByUser`（参数 `childSessionId`）取代
+`subagents/interruptByParent`，两者都在白名单内，旧 Host 继续使用旧名。
+
 Harness Remote 固定白名单允许 DS Bot 插件的 `dsBot/call` unary 调用与 `dsBot/feed` stream 订阅；
 不开放 `dsBot/*` 命名空间的其他方法，且严格区分 unary 与 stream（通过 `harness.remote.call`
 调用 `dsBot/feed` 或通过 `harness.remote.stream.open` 打开 `dsBot/call` 均以 `METHOD_NOT_ALLOWED`
@@ -947,7 +954,8 @@ Host handshake 的 capability 例子：
 空对象，Result 为 `{ "capabilities": string[], "workspaceTypes"?: RemoteWorkspaceTypeDescription[] }`。当前 Host 按实际注入服务动态返回
 `harness.remote.v1` 或 `harness.remote.v3`，不得宣告不存在的 carrier。
 Typert Host 必须只宣告与本机 Session wire 对应的一项：v0.1.2 使用
-`harness.remote.v1`，v0.1.5 rc.1 使用 `harness.remote.v3`；禁止同时宣告两项。旧 Host 返回
+`harness.remote.v1`，v0.1.5 rc.1 及 0.2、0.3 与之后的版本使用 `harness.remote.v3`；禁止同时宣告两项。
+具备 Harness bridge 时另外宣告 `harness.remote.core03.v1`，只说明白名单包含 Core 0.3 的推荐卡片与会话控制，不表示这些服务一定存在。旧 Host 返回
 `METHOD_NOT_FOUND` 时，当前 Plugin Client 与 Android 必须拒绝连接，不得按版本号推测 ApiProxy 能力。
 
 支持 `remote.history.compact.v1` 的 Host 接受加密 RPC `remote.history.configure`，
@@ -1119,11 +1127,12 @@ Message（含 role/content 数组）、ToolCall（含 callId/input/output）和 
 
 `harness.api.*` RPC、`harness.api.v1` / `harness.api.transfer.v1` capability 和相应事件仅保留于部分旧 Client 类型中。当前 Host 不注册这些路由，不能将它们作为安装或调用示例。旧定义可从版本历史追溯；当前业务使用下述 Typert carrier。
 
-### Harness Typert Remote bridge（当前基线 0.2.3-alpha.3）
+### Harness Typert Remote bridge（开发基线 0.2.3-alpha.3，0.3 起沿用同一 carrier）
 
 `harness.remote.v1` 只承载 `dsh-v0.1.2-alpha.1`–`rc.1` 官方 `TypertGateway` 已编码的 carrier
 envelope；`harness.remote.v3` 承载 `dsh-v0.1.5-rc.1` 的相同官方 carrier 与 Session V3
-业务 envelope。Plugin 不解析或重建远端 Harness Session、Workspace、Approval、Question 等业务模型，也不
+业务 envelope。`dsh-v0.3.0-alpha.1` 及之后（含 `0.3.0-rc.2`）继续使用 `harness.remote.v3`。
+Plugin 不解析或重建远端 Harness Session、Workspace、Approval、Question 等业务模型，也不
 注册第二套 Remote namespace。
 
 两项 capability 复用相同的 `harness.remote.call`、stream 与 transfer RPC。它们的区别是
@@ -2233,6 +2242,26 @@ configuration RPC or fabricated choices. The display name is `Claude`, backend I
 
 `codex.app.call` accepts `{method: "dsh/sessionHistory", params, previewHistory: true}` on supporting Hosts. Ordinary history is returned directly up to 2 MiB. Tool-result bodies over 4 KiB are represented by an opaque `remoteDetail: {threadId, detailId}` handle; the original remains in a per-authenticated-peer memory cache (64 entries, 16 MiB, ten minutes). `dsh/historyDetail` accepts exactly that pair, verifies the peer/thread/expiry and revalidates `thread/read` before returning the original through the existing bounded transfer. Handles never authorize mutations. Clients fall back to the existing read-only transfer only on `INVALID_MESSAGE` (older Host) or `RESPONSE_TOO_LARGE`; timeouts and authority failures are not replayed.
 
+
+### Core 0.3 recommendations and session controls
+
+When the Harness bridge is available, `harness.transport.describe` advertises
+`harness.remote.core03.v1`. It describes the bridge allowlist. The connected
+Core still decides whether a service is present and a request is valid.
+
+- Calls: `actionCards/act`, `pluginRecommendations/describe`, `goals/get`,
+  `sessionStatus/mark`, `sessionAutoResume/decide`, `subagents/interruptByUser`,
+  `subagents/selectModelByUser`, `mcpManager/probe` and `mcpManager/restart`.
+- Streams: `sessionStatus/follow`, `sessionAutoResume/watch` and `mcpManager/watch`.
+
+For an official recommendation send only `{ args: { agentId, cardId, verb } }`.
+The Host verifies the exact proposal in the session projection. `dismiss`
+requires no plugin mutation. `enable` is limited to available official bundles
+under the existing management policy, including optional bundles shipped with
+Harness. Install, build approval, page generation and arbitrary actions stay
+local. Return Core's receipt unchanged. After an uncertain response read the
+projection again without replaying the decision. Clients without the capability
+should direct users to the Host.
 
 ### Official plugin management (2026-10-22)
 

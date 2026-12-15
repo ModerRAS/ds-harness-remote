@@ -40,8 +40,9 @@ export function harnessSessionGeneration(version: string | undefined): HarnessSe
   const major = Number(match[1])
   const minor = Number(match[2])
   const patch = Number(match[3])
-  // 0.2.0 retains the existing Remote carrier; its on-disk format is unrelated.
-  return major === 0 && ((minor === 1 && patch >= 5) || minor === 2) ? 'v3' : 'legacy'
+  // Session V3 starts at 0.1.5. 0.2 and 0.3+ keep that carrier.
+  // Connection-time Gateway checks still gate access.
+  return major > 0 || minor > 1 || (minor === 1 && patch >= 5) ? 'v3' : 'legacy'
 }
 /** True on DSH 0.2.x+ hosts whose Session Controller emits `api-session/*` events. */
 export function isLiveSessionEventsHarnessVersion(version: string | undefined): boolean {
