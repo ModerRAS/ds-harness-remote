@@ -24,8 +24,9 @@ describe('Harness version discovery', () => {
       expect(harnessSessionGeneration(version), version).toBe('v3')
     }
     expect(harnessSessionGeneration('dsh-v0.2.0-rc.1')).toBe('v3')
-    expect(harnessSessionGeneration('0.3.0')).toBe('legacy')
-    expect(harnessSessionGeneration('1.0.0')).toBe('legacy')
+    for (const version of ['0.3.0', '0.3.0-alpha.1', 'dsh-v0.3.0-alpha.1', '0.3.0-rc.2', '0.4.0', '1.0.0', '2.0.0']) {
+      expect(harnessSessionGeneration(version), version).toBe('v3')
+    }
     expect(harnessSessionGeneration(undefined)).toBe('legacy')
   })
 })

@@ -71,6 +71,11 @@ interface OutgoingTransfer {
 
 const endpointSchema = z.string().min(1).max(128).regex(/^(?:\$events(?:\/result)?|[A-Za-z0-9_$.-]+\/[A-Za-z0-9_$.-]+)$/)
 const callSchema = z.object({ endpoint: endpointSchema, payload: z.unknown() }).strict()
+const cardActionSchema = z.object({ args: z.object({
+  agentId: z.string().min(1).max(4096),
+  cardId: z.string().min(1).max(4096),
+  verb: z.enum(['enable', 'dismiss']),
+}).strict() }).strict()
 const streamOpenSchema = z.object({
   streamId: z.string().min(1).max(128),
   endpoint: endpointSchema,
@@ -132,8 +137,23 @@ const SPEECH_TRANSCRIBE_TIMEOUT_MS = 3 * 60_000
 /** The creating Peer's session index can lag the commit by one tick. */
 const CREATED_SESSION_LIST_RETRY_MS = 80
 
+const core03Calls = [
+  'actionCards/act',
+  'goals/get',
+  'mcpManager/probe',
+  'mcpManager/restart',
+  'pluginRecommendations/describe',
+  'sessionAutoResume/decide',
+  'sessionStatus/mark',
+  'subagents/interruptByUser',
+  'subagents/selectModelByUser',
+]
+const core03Streams = ['mcpManager/watch', 'sessionAutoResume/watch', 'sessionStatus/follow']
+
 /** Fixed Typert Remote subset exposed to authenticated peers. */
 export const HARNESS_REMOTE_ALLOWLIST = [
+  ...core03Calls,
+  ...core03Streams,
   '$events',
   '$events/result',
   'agentPresets/list',
@@ -147,6 +167,9 @@ export const HARNESS_REMOTE_ALLOWLIST = [
   'credentials/set',
   'credentials/unset',
   'directoryPicker/list',
+  'deviceHub/list',
+  'deviceHub/presence',
+  'deviceHub/requestLogout',
   'dsBot/call',
   'dsBot/feed',
   'fileReferences/list',
@@ -381,6 +404,9 @@ export class HarnessRemoteBridge {
       return { ok: true, value: await this.uploadAttachment(payload.args) }
     }
     this.assertAllowed(params.endpoint)
+    if (core03Streams.includes(params.endpoint)) throw new RpcError('METHOD_NOT_ALLOWED', 'Use a stream for this endpoint.')
+    if (params.endpoint === 'deviceHub/presence') throw new RpcError('METHOD_NOT_ALLOWED', 'Use a stream for this device endpoint.')
+    if (params.endpoint === 'actionCards/act') await this.checkCardAction(params.payload)
     if (params.endpoint === 'session/outline' || params.endpoint === 'session/bodies') {
       const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(DEFAULT_CALL_TIMEOUT_MS)])
       return params.endpoint === 'session/outline'
@@ -799,6 +825,10 @@ export class HarnessRemoteBridge {
   async openStream(input: unknown): Promise<{ opened: true; streamId: string }> {
     const params = streamOpenSchema.parse(input) as HarnessRemoteStreamOpenParams
     this.assertAllowed(params.endpoint)
+    if (core03Calls.includes(params.endpoint)) throw new RpcError('METHOD_NOT_ALLOWED', 'This endpoint is not a stream.')
+    if (params.endpoint.startsWith('deviceHub/') && params.endpoint !== 'deviceHub/presence') {
+      throw new RpcError('METHOD_NOT_ALLOWED', 'This device endpoint is not a stream.')
+    }
     if (params.endpoint.startsWith('pluginManager/')) throw new RpcError('METHOD_NOT_ALLOWED', 'Plugin management endpoints are not streams.')
     if (params.endpoint.startsWith('cotTranslation/')) throw new RpcError('METHOD_NOT_ALLOWED', 'Translation endpoints are not streams.')
     if (params.endpoint.startsWith('settings/')) throw new RpcError('METHOD_NOT_ALLOWED', 'Settings endpoints are not streams.')
@@ -939,11 +969,47 @@ export class HarnessRemoteBridge {
       enabled: z.boolean(),
     }).strict() }).strict().safeParse(payload)
     if (!parsed.success) throw new RpcError('INVALID_MESSAGE', 'Invalid plugin enablement request.')
-    const args = parsed.data.args
+    await this.checkBundleTarget(key, parsed.data.args[key])
+  }
+
+  // Only the current Host proposal can identify the target. Never substitute
+  // a direct plugin mutation for Core's decision and durable receipt.
+  private async checkCardAction(payload: unknown): Promise<void> {
+    const parsed = cardActionSchema.safeParse(payload)
+    if (!parsed.success) throw new RpcError('INVALID_MESSAGE', 'Invalid official recommendation action.')
+    const { agentId, cardId, verb } = parsed.data.args
+    const snapshot = await this.gateway.dispatch('session/projections', {
+      args: { request: { sessionId: agentId } },
+    }, AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(60_000)]))
+    const view = snapshot.ok && isRecord(snapshot.value) ? snapshot.value : undefined
+    const cards = isRecord(view?.values) ? view.values.actionCards : undefined
+    const proposals = isRecord(cards) ? cards.proposals : undefined
+    const card = isRecord(proposals) && Object.hasOwn(proposals, cardId) ? proposals[cardId] : undefined
+    if ((view?.kind !== undefined && view.kind !== 'sequenced') || !Number.isSafeInteger(view?.asOfSeq)
+      || !isRecord(card) || card.cardId !== cardId || card.action !== 'enable_official_plugin'
+      || !isRecord(card.details) || typeof card.details.name !== 'string') {
+      throw new RpcError('PERMISSION_DENIED', 'Cannot verify this official recommendation on the Host.')
+    }
+    if (verb === 'enable') await this.checkBundleTarget('name', card.details.name, true)
+  }
+
+  private async checkBundleTarget(key: 'id' | 'name', target: unknown, recommendation = false): Promise<void> {
+    const plugin = key === 'id'
     const result = await this.gateway.dispatch(plugin ? 'pluginManager/listPlugins' : 'pluginManager/listBundles', { args: {} }, AbortSignal.timeout(60_000))
     if (!result.ok || !Array.isArray(result.value)) throw new RpcError('PERMISSION_DENIED', 'Cannot verify the Host plugin inventory.')
-    const row = result.value.find(value => isRecord(value) && value[plugin ? 'entryId' : 'name'] === args[key])
+    const row = result.value.find(value => isRecord(value) && value[plugin ? 'entryId' : 'name'] === target)
     if (!isRecord(row) || row.readOnlyReason !== undefined) throw new RpcError('PERMISSION_DENIED', 'The Host plugin cannot be changed remotely.')
+    // Core may install an absent connector on enable. Installation and
+    // approval of build scripts stay on the Host.
+    if (recommendation) {
+      // installed describes the profile dependency, not the optional bundles
+      // shipped with Harness (e.g. Computer use).
+      const shipped = row.optional === true && row.availability === 'installation'
+      const installed = row.installed === true && (row.availability === 'profile' || row.availability === 'installation')
+      if (row.official !== true || row.error !== undefined || (!shipped && !installed)) {
+        throw new RpcError('PERMISSION_DENIED', 'Only available official plugins can be enabled here.')
+      }
+    }
     if (remoteOwnedBundleRow(row, plugin)) {
       throw new RpcError('PERMISSION_DENIED', 'The Remote plugin can only be enabled or disabled locally on the Host.')
     }
@@ -1621,14 +1687,18 @@ function isDshV022OrNewer(version: string | undefined): boolean {
 function isDshV02OrNewer(version: string | undefined): boolean {
   const match = /^(?:dsh-)?v?(\d+)\.(\d+)\.(\d+)(?:-|$)/u.exec(version?.trim() ?? '')
   if (match === null) return false
-  return Number(match[1]) === 0 && Number(match[2]) >= 2
+  const major = Number(match[1])
+  const minor = Number(match[2])
+  return major > 0 || (major === 0 && minor >= 2)
 }
 
 function requiresWorkspaceChangePath(version: string | undefined): boolean {
   const match = /^(?:dsh-)?v?(\d+)\.(\d+)\.(\d+)(?:-|$)/u.exec(version?.trim() ?? '')
   if (match === null) return false
-  return Number(match[1]) === 0
-    && ((Number(match[2]) === 1 && Number(match[3]) >= 7) || Number(match[2]) === 2)
+  const major = Number(match[1])
+  const minor = Number(match[2])
+  const patch = Number(match[3])
+  return major > 0 || (major === 0 && (minor > 1 || (minor === 1 && patch >= 7)))
 }
 
 export async function dispatchCommandForHost(
