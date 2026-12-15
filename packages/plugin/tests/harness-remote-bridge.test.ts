@@ -3558,7 +3558,7 @@ describe('HarnessRemoteBridge strict Typert envelope validation', () => {
         attachmentHostPath,
       )
 
-      // Shadowed session/page and session/follow must NOT register message-file references for s1.
+      // Shadowed session/page and session/follow must not register references by themselves.
       await bridge.call({
         endpoint: 'session/page',
         payload: { args: { request: { address: { kind: 'session', sessionId: 's1' } }, extra: true } },
@@ -3569,13 +3569,17 @@ describe('HarnessRemoteBridge strict Typert envelope validation', () => {
         payload: { args: { _request: { address: { kind: 'session', sessionId: 's1' } } } },
       })
       await vi.waitFor(() => expect(open).toHaveBeenCalledTimes(1))
+      expect(attachmentHostPath).not.toHaveBeenCalled()
+
+      // A preview read scans the real journal. This fixture's session/page contains the attachment,
+      // so the scan authorizes it without treating the shadowed envelope as the registration.
       await expect(bridge.call({
         endpoint: 'workspaceFiles/read',
         payload: { args: { workspaceFileScopeId: 's1', path: msgPath } },
-      })).rejects.toMatchObject({ code: 'WORKSPACE_PATH_DENIED', details: { reason: 'outside-root' } })
-      expect(attachmentHostPath).not.toHaveBeenCalled()
+      })).resolves.toMatchObject({ ok: true })
+      expect(attachmentHostPath).toHaveBeenCalledTimes(1)
 
-      // Canonical session/page registers the attachment.
+      // Canonical session/page still registers the same attachment.
       await bridge.call({
         endpoint: 'session/page',
         payload: { args: { request: { address: { kind: 'session', sessionId: 's1' } } } },
@@ -3584,7 +3588,7 @@ describe('HarnessRemoteBridge strict Typert envelope validation', () => {
         endpoint: 'workspaceFiles/read',
         payload: { args: { workspaceFileScopeId: 's1', path: msgPath } },
       })).resolves.toMatchObject({ ok: true })
-      expect(attachmentHostPath).toHaveBeenCalledTimes(1)
+      expect(attachmentHostPath).toHaveBeenCalledTimes(2)
 
       // Shadowed args.request.path on workspaceFiles/read, officeKit/render, and workspaceFiles/changes must use top-level args.path.
       const callsBefore = dispatch.mock.calls.length

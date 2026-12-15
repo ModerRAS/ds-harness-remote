@@ -18,6 +18,7 @@ export const VERSION_FILES = [
   ['packages/plugin/dsh-plugin.json', 1],
   ['packages/plugin/src/version.ts', 1],
   ['packages/tui/package.json', 1],
+  ['packages/p2p/package.json', 1],
   ['pnpm-lock.yaml', 1],
   ['packages/plugin/dist/index.js', 1],
 ]

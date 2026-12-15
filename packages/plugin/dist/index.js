@@ -134824,7 +134824,6 @@ var HarnessRemoteBridge = class {
     deleteOnFinalRead: false
   });
   messageFiles = new MessageFileAttachments();
-  journalScanSessions = /* @__PURE__ */ new Set();
   messageJournal;
   outlineRecords = new OutlineRecordCache();
   warnedMissingRemoteEvents = false;
@@ -134847,7 +134846,6 @@ var HarnessRemoteBridge = class {
       const sessionId = outlinedSessionId(params.payload);
       return readSessionOutline(this.gateway, params.payload, signal2, this.outlineRecords, (records) => {
         if (sessionId === void 0) return;
-        this.journalScanSessions.add(sessionId);
         this.messageFiles.observe(sessionId, { records });
       });
     }
@@ -135418,7 +135416,6 @@ var HarnessRemoteBridge = class {
     this.workspaceDownloads.closeAll();
     this.messageJournal?.clear();
     if (this.messageJournal === void 0) this.messageFiles.clear();
-    this.journalScanSessions.clear();
     for (const [, stream] of streams) stream.controller.abort(reason);
     await Promise.all([this.gateway.dispose?.(), this.codexWorkspace?.closeAll()]);
   }
@@ -135640,9 +135637,6 @@ var HarnessRemoteBridge = class {
     return this.messageJournal;
   }
   messageFileReference(sessionId, path, signal) {
-    if (this.messageFiles.get(sessionId, path) === void 0 && !this.journalScanSessions.has(sessionId)) {
-      return Promise.resolve(void 0);
-    }
     return this.messageFileIndex().reference(sessionId, path, signal);
   }
   async resolveMessageFilePayload(payload, endpoint, signal) {

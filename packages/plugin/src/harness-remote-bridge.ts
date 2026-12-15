@@ -427,7 +427,6 @@ export class HarnessRemoteBridge {
     deleteOnFinalRead: false,
   })
   private readonly messageFiles = new MessageFileAttachments()
-  private readonly journalScanSessions = new Set<string>()
   private messageJournal?: MessageFileJournal
   private readonly outlineRecords = new OutlineRecordCache()
   private warnedMissingRemoteEvents = false
@@ -474,7 +473,6 @@ export class HarnessRemoteBridge {
       const sessionId = outlinedSessionId(params.payload)
       return readSessionOutline(this.gateway, params.payload, signal, this.outlineRecords, records => {
         if (sessionId === undefined) return
-        this.journalScanSessions.add(sessionId)
         this.messageFiles.observe(sessionId, { records })
       })
     }
@@ -1119,7 +1117,6 @@ export class HarnessRemoteBridge {
     this.workspaceDownloads.closeAll()
     this.messageJournal?.clear()
     if (this.messageJournal === undefined) this.messageFiles.clear()
-    this.journalScanSessions.clear()
     for (const [, stream] of streams) stream.controller.abort(reason)
     await Promise.all([this.gateway.dispose?.(), this.codexWorkspace?.closeAll()])
   }
@@ -1378,11 +1375,6 @@ export class HarnessRemoteBridge {
   }
 
   private messageFileReference(sessionId: string, path: string, signal: AbortSignal): Promise<MessageFileAttachment | undefined> {
-    // A shadowed history envelope must not make an attachment readable.
-    // Outline pages omit file bytes, so only those sessions may scan the journal.
-    if (this.messageFiles.get(sessionId, path) === undefined && !this.journalScanSessions.has(sessionId)) {
-      return Promise.resolve(undefined)
-    }
     return this.messageFileIndex().reference(sessionId, path, signal)
   }
 
