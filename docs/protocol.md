@@ -966,7 +966,8 @@ Host 的 Bot/Agent 界面模式仅为页面本地偏好，不影响 `api/bot` �
 `harness.remote.v1` 或 `harness.remote.v3`，不得宣告不存在的 carrier。
 Host 用本地 Peer 对 `session/list` 发送 `{ args: { __remoteCapabilityProbe: true } }`，在 5 秒内收到 `gateway/arguments-invalid` 才确认 Session carrier 可用。该探测不读取会话列表。端点不可调用时撤去对应 Harness 能力，意外成功、超时或其他未识别错误使探测失败。
 Typert Host 必须只宣告与本机 Session wire 对应的一项：v0.1.2 使用
-`harness.remote.v1`，采用 Session V3 的 Host 使用 `harness.remote.v3`；禁止同时宣告两项。旧 Host 返回
+`harness.remote.v1`，采用 Session V3 的 Host 使用 `harness.remote.v3`；禁止同时宣告两项。
+具备 Harness bridge 时另外宣告 `harness.remote.core03.v1`，只说明白名单包含 Core 0.3 的推荐卡片与会话控制，不表示这些服务一定存在。旧 Host 返回
 `METHOD_NOT_FOUND` 时，当前 Plugin Client 与 Android 必须拒绝连接，不得按版本号推测 ApiProxy 能力。
 
 支持 `remote.history.compact.v1` 的 Host 接受加密 RPC `remote.history.configure`，
@@ -1152,7 +1153,8 @@ Message（含 role/content 数组）、ToolCall（含 callId/input/output）和 
 
 `harness.remote.v1` 只承载 `dsh-v0.1.2-alpha.1`–`rc.1` 官方 `TypertGateway` 已编码的 carrier
 envelope；`harness.remote.v3` 承载相同官方 carrier 与 Session V3
-业务 envelope。Plugin 不解析或重建远端 Harness Session、Workspace、Approval、Question 等业务模型，也不
+业务 envelope。`dsh-v0.3.0-alpha.1` 及之后（含 `0.3.0-rc.2`）继续使用 `harness.remote.v3`。
+Plugin 不解析或重建远端 Harness Session、Workspace、Approval、Question 等业务模型，也不
 注册第二套 Remote namespace。
 
 两项 capability 复用相同的 `harness.remote.call`、stream 与 transfer RPC。它们的区别是

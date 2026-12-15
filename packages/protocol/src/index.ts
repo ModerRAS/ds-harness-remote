@@ -701,6 +701,7 @@ export const harnessCapabilityValues = [
   'harness.remote.v3',
   'harness.remote.transfer.v1',
   'harness.remote.stream.transfer.v1',
+  'harness.remote.core03.v1',
   WORKSPACE_DOWNLOAD_CAPABILITY,
   WORKSPACE_OFFICE_DOWNLOAD_CAPABILITY,
   WORKSPACE_DOWNLOAD_LARGE_CHUNK_CAPABILITY,

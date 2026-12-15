@@ -2,6 +2,16 @@
 
 版本条目保留发布时的功能和验证范围；当前使用方式与限制见[文档入口](README.md)和[版本兼容](compatibility.zh.md)。
 
+## Unreleased
+
+### 中文
+
+- **Harness 0.3** · DeepSeek Harness 0.3（含 `0.3.0-rc.2`）可以加载 Remote 插件，并继续使用 Session V3。设备目录、用户中断子会话，以及官方推荐卡片和会话控制进入固定白名单。
+
+### English
+
+- **Harness 0.3** · DeepSeek Harness 0.3, including `0.3.0-rc.2`, can load the Remote plugin and keeps the Session V3 carrier. The device directory, user subagent interrupt, official recommendation cards, and session controls join the fixed allowlist.
+
 ## 0.6.11 — 2026-12-13
 
 Android versionCode **79** · iOS buildNumber floor **79** · HarmonyOS versionCode **1000230**

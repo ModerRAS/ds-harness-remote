@@ -413,7 +413,7 @@ describe('HostPluginRuntime multi-Client routing', () => {
   })
 
   it('advertises ApiProxy alongside compatible Session V3 versions', async () => {
-    const rows = ['0.1.5-rc.1', '0.2.0-rc.1'] as const
+    const rows = ['0.1.5-rc.1', '0.2.0-rc.1', '0.3.0-rc.2'] as const
     await runScenarios(
       rows.map((row, index) => {
         const version = row
