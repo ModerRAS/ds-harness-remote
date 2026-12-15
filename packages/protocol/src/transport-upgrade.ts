@@ -2,11 +2,20 @@ import { z } from 'zod'
 
 export const TRANSPORT_UPGRADE_CAPABILITY = 'remote.transport.upgrade.v1' as const
 
+export const TRANSPORT_UPGRADE_METHODS = [
+  'remote.transport.upgrade.offer',
+  'remote.transport.upgrade.ice',
+  'remote.transport.upgrade.activate',
+  'remote.transport.upgrade.drain',
+  'remote.transport.upgrade.abort',
+] as const
+
 export const UPGRADE_SEQUENCE_HEADER_BYTES = 12
 export const MAX_REORDER_BUFFERED_FRAMES = 256
 export const MAX_REORDER_BUFFERED_BYTES = 4 * 1024 * 1024
 export const DEFAULT_REORDER_GAP_TIMEOUT_MS = 5_000
-export const DEFAULT_PREVIOUS_LEG_DRAIN_MS = 3_000
+/** Strictly exceeds the 6s activate RPC timeout + 5s reorder window so slow Relay frames are not dropped mid-drain. */
+export const DEFAULT_PREVIOUS_LEG_DRAIN_MS = 12_000
 
 const UPGRADE_SEQ_MAGIC = [0x44, 0x53, 0x48, 0x55] as const // 'DSHU'
 

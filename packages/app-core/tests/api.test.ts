@@ -12,6 +12,72 @@ const identity: DeviceIdentity = {
 }
 
 describe('Remote Server API compatibility', () => {
+  it('discovers each target independently and sends TURN to its verified gateway', async () => {
+    const primary = 'https://dsh.r2049.cn'
+    const peer = 'https://premium.example.net:8443'
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ lane: 'standard' }))
+      .mockResolvedValueOnce(jsonResponse({ lane: 'pro', apiBaseUrl: peer, deviceWsUrl: 'wss://premium.example.net:8443/ws/v1/connect' }))
+      .mockResolvedValueOnce(jsonResponse({ iceServers: [] }))
+    const api = new RemoteServerApi(primary, 'token', fetcher)
+    expect(await api.discoverHostGateway('old')).toBe(primary)
+    const gateway = await api.discoverHostGateway('new')
+    expect(gateway).toBe(peer)
+    await api.turnCredentials('conn', gateway)
+    expect(fetcher.mock.calls.map(call => call[0])).toEqual([
+      primary + '/api/v1/routing/hosts/old', primary + '/api/v1/routing/hosts/new', peer + '/api/v1/turn/credentials?connection_id=conn',
+    ])
+  })
+
+  it('uses server-selected shared origins independently of gateway numbering and validates WS and TURN together', async () => {
+    const primary = 'https://dsh.r2049.cn'
+    const route = (id: string) => ({
+      lane: 'standard', gatewayId: id, apiBaseUrl: `https://${id}.r2049.cn`, deviceWsUrl: `wss://${id}.r2049.cn/ws/v1/connect`,
+    })
+    for (const prefix of ['', 'test-']) {
+      for (let number = 1; number <= 6; number++) {
+        const id = 'gw0' + number
+        const body = { ...route(prefix + id), gatewayId: id }
+        const api = new RemoteServerApi(`https://${prefix}dsh.r2049.cn`, 'token', async () => jsonResponse(body))
+        expect(await api.discoverHostGateway('host')).toBe(body.apiBaseUrl)
+      }
+    }
+    const custom = { lane: 'standard', gatewayId: 'shard-8', apiBaseUrl: 'https://node.example.net:8443',
+      deviceWsUrl: 'wss://node.example.net:8443/ws/v1/connect' }
+    for (const base of [primary, 'https://self.example']) {
+      const api = new RemoteServerApi(base, 'token', async () => jsonResponse(custom))
+      expect(await api.discoverHostGateway('host')).toBe(custom.apiBaseUrl)
+    }
+    const valid = route('gw01')
+    await runScenarios([
+      { base: primary, body: { ...valid, gatewayId: '' } },
+      { base: primary, body: { ...valid, lane: 'pro' } },
+      { base: primary, body: { ...valid, deviceWsUrl: route('gw02').deviceWsUrl } },
+      { base: primary, body: { ...valid, apiBaseUrl: valid.apiBaseUrl + '.invalid' } },
+      { base: primary, body: { ...valid, deviceWsUrl: valid.deviceWsUrl + '?other' } },
+      { base: primary, body: { ...custom, apiBaseUrl: 'https://node.example.net:8443/path' } },
+      { base: 'https://self.example', body: { ...custom, apiBaseUrl: 'http://self.example', deviceWsUrl: 'ws://self.example/ws/v1/connect' } },
+    ].map(({ base, body }) => ({
+      name: base + ' ' + JSON.stringify(body),
+      run: async () => {
+        const api = new RemoteServerApi(base, 'token', async () => jsonResponse(body))
+        await expect(api.discoverHostGateway('host')).rejects.toMatchObject({ code: 'INVALID_MESSAGE' })
+      },
+    })))
+  })
+
+  it('falls back for a missing discovery endpoint and propagates target errors', async () => {
+    const base = 'https://self.example'
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response('Not found', { status: 404 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: { code: 'DEVICE_NOT_FOUND' } }), { status: 404 }))
+      .mockResolvedValueOnce(jsonResponse({ lane: 'pro', apiBaseUrl: 'https://evil.example', deviceWsUrl: 'wss://evil.example/ws/v1/connect?redirect=1' }))
+    const api = new RemoteServerApi(base, 'token', fetcher)
+    expect(await api.discoverHostGateway('legacy')).toBe(base)
+    await expect(api.discoverHostGateway('missing')).rejects.toMatchObject({ code: 'DEVICE_NOT_FOUND' })
+    await expect(api.discoverHostGateway('other')).rejects.toThrow()
+  })
+
   it('preserves rate limits and authorization across Server and proxy response formats without replaying mutations', async () => {
     await runScenarios([
       { name: 'protocol JSON with misleading auth code', body: JSON.stringify({ error: { code: 'DEVICE_REVOKED', message: 'Retry later' } }) },

@@ -98,8 +98,6 @@ describe('rpcErrorPayloadSchema', () => {
             'TRANSFER_NOT_FOUND',
             'FEATURE_NOT_SUPPORTED',
             'CODEX_UNAVAILABLE',
-            'FILE_VIEWER_UNAVAILABLE',
-            'FILE_VIEWER_ERROR',
           ]
           for (const code of subsystemCodes) {
             expect(() =>
@@ -256,6 +254,7 @@ describe('capability constants', () => {
       'remote.history.compact.v1',
       'remote.compaction.async.v1',
       'remote.session.events.v1',
+      'remote.session.list.archive-filter.v1',
       'workspace.upload.v1',
       'workspace.upload.binary.v1',
       'harness.api.v1',
@@ -265,7 +264,10 @@ describe('capability constants', () => {
       'harness.remote.transfer.v1',
       'harness.remote.stream.transfer.v1',
       'harness.remote.core03.v1',
-      'fileviewer.read.v1',
+      'workspace.download.binary.v1',
+      'workspace.download.office.v1',
+      'workspace.download.chunk.1m.v1',
+      'workspace.read.binary.v1',
       'codex.appserver.v1',
       'codex.appserver.transfer.v1',
       'codex.project.manage.v1',

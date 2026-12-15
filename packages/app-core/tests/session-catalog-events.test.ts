@@ -47,13 +47,7 @@ vi.mock('../src/services/codex', () => ({
 vi.mock('../src/services/cursor', async importOriginal => ({
   ...await importOriginal<typeof import('../src/services/cursor')>(),
   applyCursorFrame: vi.fn(),
-  createAntigravitySession: vi.fn(),
-  createClaudeSession: vi.fn(),
-  createCursorSession: vi.fn(),
-  createHermesSession: vi.fn(),
-  createKimiSession: vi.fn(),
-  createOpencodeSession: vi.fn(),
-  createPiSession: vi.fn(),
+  createAcpSession: vi.fn(),
   cursorNativeId: vi.fn(),
   finalizeAssistantLive: vi.fn(),
   foldAcpHistory: vi.fn(() => []),
@@ -250,5 +244,37 @@ describe('session catalog event sync', () => {
     await actions.syncHarnessCatalog()
     expect(get().workspaces.find(item => item.workspaceId === 'w1')?.sessionIds).toEqual(['h1', 'new'])
     expect(get().pendingWorkspaceMembership[pendingWorkspaceMembershipKey('harness', 'new')]).toBeUndefined()
+  })
+
+  it('keeps live-only projection keys when a catalog echo re-adds the session', () => {
+    const live = session('kimi:session-1', {
+      backend: 'kimi',
+      projections: {
+        values: {
+          contextPressure: { used: 14625, size: 1048576, ratio: 14625 / 1048576 },
+          tokenUsage: { uncachedInputTokens: 100, outputTokens: 20 },
+        },
+      },
+    })
+    const { get } = setupStore({ sessions: [live], selectedSession: live })
+    get().handleMuxFrame({
+      rpcId: '',
+      payload: {
+        type: 'session/added',
+        session: session('kimi:session-1', {
+          backend: 'kimi',
+          title: 'Renamed',
+          projections: { values: { title: 'Renamed', sessionListMetadata: { blank: false } } },
+        }),
+      },
+    })
+    const values = get().selectedSession?.projections?.values
+    expect(values).toMatchObject({
+      title: 'Renamed',
+      sessionListMetadata: { blank: false },
+      contextPressure: { used: 14625, size: 1048576 },
+      tokenUsage: { uncachedInputTokens: 100, outputTokens: 20 },
+    })
+    expect(get().sessions[0]?.projections?.values?.contextPressure).toEqual(values?.contextPressure)
   })
 })

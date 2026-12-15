@@ -9,6 +9,7 @@ import type { LoginOutcome } from '../services/login'
 import {
   githubOAuthLoginChannel,
   googleOAuthLoginChannel,
+  qqOAuthLoginChannel,
   loginFlow,
   oauthLoginChannel,
   passwordLoginChannel,
@@ -59,12 +60,13 @@ import {
 } from '../services/storage'
 import type { ServerConfig, WorkspaceShortcut } from '../types'
 import type { AppState, QrLoginStart, QrProviderList, StoreAccess } from './store-state'
+import { clearDownloads } from '../services/download-cache'
 import { clearBrowseMemory, hostListScope, pruneHiddenOfflineHosts } from '../services/browse-memory'
 import { useAttentionStore } from './attention-store'
 import { initialData } from './store-state'
 
 type AccountActions = Pick<AppState,
-  'bootstrap' | 'requireReauth' | 'consumePendingAutoConnect' | 'configureServer' | 'selectServer' | 'startOAuth' | 'startGithubOAuth' | 'startGoogleOAuth' | 'completeOAuth' | 'listQrProviders' | 'listLoginProviders' | 'startQrLogin' | 'pollQrLogin' | 'completeQrLogin' | 'refreshDevices' | 'trustDevice' | 'renameDevice' | 'forgetDevice' | 'resetLocalData' | 'signOut'>
+  'bootstrap' | 'requireReauth' | 'consumePendingAutoConnect' | 'configureServer' | 'selectServer' | 'startOAuth' | 'startGithubOAuth' | 'startGoogleOAuth' | 'startQQOAuth' | 'completeOAuth' | 'listQrProviders' | 'listLoginProviders' | 'startQrLogin' | 'pollQrLogin' | 'completeQrLogin' | 'refreshDevices' | 'trustDevice' | 'renameDevice' | 'forgetDevice' | 'resetLocalData' | 'signOut'>
 
 export function createAccountActions({ set, get }: StoreAccess): AccountActions {
   let accountGeneration = 0
@@ -183,7 +185,7 @@ export function createAccountActions({ set, get }: StoreAccess): AccountActions 
     async requireReauth(message) {
       await get().disconnect()
       useAttentionStore.getState().reset()
-      await clearDeviceCredentials()
+      await serverSession.clearCredentials(clearDeviceCredentials)
       const config = get().config
       const nextConfig = config === undefined
         ? undefined
@@ -209,7 +211,7 @@ export function createAccountActions({ set, get }: StoreAccess): AccountActions 
         if (baseUrl !== get().config?.baseUrl) {
           await get().disconnect()
           useAttentionStore.getState().reset()
-          await clearDeviceCredentials()
+          await serverSession.clearCredentials(clearDeviceCredentials)
           for (const host of await loadTrustedHosts()) {
             await forgetHost(host.deviceId)
             await clearCodexPermissionPresets(host.deviceId)
@@ -290,6 +292,24 @@ export function createAccountActions({ set, get }: StoreAccess): AccountActions 
         set({
           pendingOAuthBaseUrl: context.baseUrl,
           pendingOAuthLoginMethod: 'google-oauth',
+          busyAction: undefined,
+        })
+        return url
+      } catch (error) {
+        set({ busyAction: undefined, error: friendlyError(error) })
+        return undefined
+      }
+    },
+    async startQQOAuth(input) {
+      set({ busyAction: qqOAuthLoginChannel.prepareBusyAction, error: undefined })
+      try {
+        const identity = get().identity
+        if (identity === undefined) throw new Error(zhCN.runtime.identityNotReady)
+        const context = await loginFlow.createContext(input, identity)
+        const url = await loginFlow.prepareRedirect(qqOAuthLoginChannel, context)
+        set({
+          pendingOAuthBaseUrl: context.baseUrl,
+          pendingOAuthLoginMethod: 'qq-oauth',
           busyAction: undefined,
         })
         return url
@@ -428,19 +448,29 @@ export function createAccountActions({ set, get }: StoreAccess): AccountActions 
             : undefined
         const previousDirectoryError = lastDirectoryError
         lastDirectoryError = directoryError
-        set(state => ({
-          devices: result.devices,
-          selectedDevice: state.selectedDevice === undefined ? undefined : {
-            ...state.selectedDevice,
-            name: result.devices.find(device => device.deviceId === state.selectedDevice?.deviceId)?.name ?? state.selectedDevice.name,
-          },
-          refreshing: false,
-          ...(directoryError !== undefined
-            ? { error: directoryError }
-            : state.error !== undefined && state.error === previousDirectoryError
-              ? { error: undefined }
-              : {}),
-        }))
+        set(state => {
+          const refreshedSelected = state.selectedDevice === undefined
+            ? undefined
+            : result.devices.find(device => device.deviceId === state.selectedDevice?.deviceId)
+          const staleOfflineErrorCleared = directoryError === undefined
+            && state.error !== undefined
+            && state.error === state.connection.error
+            && (state.connection.errorCode === 'HOST_OFFLINE' || state.connection.errorCode === 'DEVICE_OFFLINE')
+            && refreshedSelected?.online === true
+          return {
+            devices: result.devices,
+            selectedDevice: state.selectedDevice === undefined ? undefined : {
+              ...state.selectedDevice,
+              name: refreshedSelected?.name ?? state.selectedDevice.name,
+            },
+            refreshing: false,
+            ...(directoryError !== undefined
+              ? { error: directoryError }
+              : state.error !== undefined && (state.error === previousDirectoryError || staleOfflineErrorCleared)
+                ? { error: undefined }
+                : {}),
+          }
+        })
       } catch (error) {
         if (!current()) return
         if (isSessionAuthError(error)) {
@@ -563,8 +593,9 @@ export function createAccountActions({ set, get }: StoreAccess): AccountActions 
     async resetLocalData() {
       await get().disconnect()
       useAttentionStore.getState().reset()
+      await clearDownloads().catch(() => {})
       await clearBrowseMemory()
-      await clearLocalData()
+      await serverSession.clearCredentials(clearLocalData)
       const identity = await loadOrCreateIdentity()
       const language = applyLanguagePreference('system')
       set({
@@ -593,6 +624,7 @@ export function createAccountActions({ set, get }: StoreAccess): AccountActions 
       const { config, identity, languagePreference, themePreference, chatAppearance, activityDockMode, quickPromptActionMode, busySendMode, memberShortcutScopes, membershipLinkHiddenUntil, statusBarVisible, defaultPermissionPreset, compactHistory } = get()
       await get().disconnect()
       useAttentionStore.getState().reset()
+      await clearDownloads().catch(() => {})
       await clearBrowseMemory()
       if (config !== undefined && identity !== undefined) {
         try {
@@ -602,7 +634,7 @@ export function createAccountActions({ set, get }: StoreAccess): AccountActions 
           // Local sign-out must still complete if the server is unavailable.
         }
       }
-      await clearLocalData()
+      await serverSession.clearCredentials(clearLocalData)
       await saveLanguagePreference(languagePreference)
       await saveThemePreference(themePreference)
       await saveChatAppearance(chatAppearance)
@@ -659,6 +691,7 @@ export function createAccountActions({ set, get }: StoreAccess): AccountActions 
     startOAuth: input => redirect(() => actions.startOAuth(input)),
     startGithubOAuth: input => redirect(() => actions.startGithubOAuth(input)),
     startGoogleOAuth: input => redirect(() => actions.startGoogleOAuth(input)),
+    startQQOAuth: input => redirect(() => actions.startQQOAuth(input)),
     requireReauth: message => change(() => actions.requireReauth(message)),
     signOut: () => change(() => actions.signOut()),
     resetLocalData: () => change(() => actions.resetLocalData()),

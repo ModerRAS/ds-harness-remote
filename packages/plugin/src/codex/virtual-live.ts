@@ -1,16 +1,18 @@
-import type { CodexPermissionPreset } from '@dsh-remote/protocol'
-import { projectCodexModel } from '@dsh-remote/client-core'
+import type { CodexPermissionPreset } from '@ds-harness-remote/protocol'
+import { projectCodexModel } from '@ds-harness-remote/client-core'
 import type { HarnessSessionGeneration } from '../harness-version.js'
 import {
   normalizeVirtualHistoryTurnWindow,
   VirtualHistoryResponseTooLargeError,
   type VirtualHistoryTurnWindow,
 } from '../virtual-history-pagination.js'
-import { collectImageBlocks, toolOutputImageBlocks } from './codex-image-codec.js'
+import { collectImageBlocks } from './codex-image-codec.js'
 import { codexPermissionPresetFromResponse } from './permissions.js'
 import type { CodexModelDirectory, CodexModelSelection } from './virtual-catalog.js'
 import { CODEX_PROVIDER, modelSelectionProjection } from './virtual-catalog.js'
 import type { CodexImageAttachmentEntry, FollowState, PendingApproval, StreamedBlock } from './virtual-contract.js'
+import type { CodexUsageState } from './virtual-usage.js'
+import { parseCodexTokenUsage, usageProjectionValues } from './virtual-usage.js'
 import {
   AsyncValueQueue,
   CODEX_IMAGE_ATTACHMENT_PREFIX,
@@ -52,6 +54,8 @@ export interface CodexLiveProjectionContext {
   readonly nextProjectionSeq: () => number
   readonly updateThreadName: (threadId: string, name: string) => void
   readonly publishProjection: (sessionId: string, key: string, value: unknown, seq: number) => void
+  readonly usageState: (sessionId: string) => CodexUsageState | undefined
+  readonly updateUsageState: (sessionId: string, state: CodexUsageState) => void
   readonly setPermissionSelection: (sessionId: string, preset: CodexPermissionPreset | undefined) => void
   readonly emitRemoteEvent: (event: string, args: unknown[]) => void
   readonly selectedModels: Map<string, CodexModelSelection>
@@ -103,6 +107,7 @@ export class CodexLiveProjection {
       nextSeq: history.cursor + 1,
       turn: history.nextTurn,
       stepOpen: history.activeTurnId !== undefined,
+      goalActive: history.goalActive,
       startedItems: new Set(),
       completedItems: new Set(),
       streamedBlocks: new Map(),
@@ -131,6 +136,7 @@ export class CodexLiveProjection {
           modelSelection: modelSelectionProjection(this.context.modelSelection(sessionId, directory)),
           permissions: codexPermissionsProjection(this.context.permissionSelection(sessionId)),
           imageLimits: codexImageLimitsProjection(),
+          ...usageProjectionValues(this.context.usageState(sessionId)),
         },
       },
       ...(this.context.sessionGeneration === 'v3' ? { assistantStream: { revision: 0 } } : {}),
@@ -152,6 +158,7 @@ export class CodexLiveProjection {
         throw new Error(streamClosedBeforeReady ? 'The CodeX remote stream closed before ready.' : 'The CodeX virtual Harness is closed.')
       }
       follow.close = () => stream.close()
+      if (follow.goalActive) this.context.emitRemoteEvent('api-session/status', [sessionId, true])
       void this.context.refreshAndPublishWorkspaces().catch(() => undefined)
     } catch (error) {
       this.context.follows.delete(follow)
@@ -181,7 +188,32 @@ export class CodexLiveProjection {
       this.context.setPermissionSelection(follow.sessionId, preset)
       return
     }
+    if (frame.method === 'thread/tokenUsage/updated') {
+      // Usage does not change thread history, so this branch stays above the
+      // history invalidation below. Malformed frames are ignored silently:
+      // usage is advisory display data, never a fail-closed surface.
+      const usage = parseCodexTokenUsage(params)
+      if (usage !== undefined) {
+        this.context.updateUsageState(follow.sessionId, usage)
+        this.context.publishProjection(follow.sessionId, 'tokenUsage', usage.tokenUsage, this.context.nextProjectionSeq())
+        // Explicit invalidation: projection application is merge-only, so a
+        // notification without a last-turn breakdown must clear the previous
+        // window share instead of leaving a stale near-full reading.
+        this.context.publishProjection(
+          follow.sessionId,
+          'contextPressure',
+          usage.contextPressure ?? null,
+          this.context.nextProjectionSeq(),
+        )
+      }
+      return
+    }
     this.context.invalidateThreadHistory?.(follow.threadId)
+    if (frame.method === 'dsh/goalStatus' && typeof params.goalActive === 'boolean') {
+      follow.goalActive = params.goalActive
+      this.context.emitRemoteEvent('api-session/status', [follow.sessionId, follow.goalActive || follow.stepOpen])
+      return
+    }
     if (frame.method === 'turn/started') {
       const turn = record(params.turn)
       const turnModel = projectCodexModel(turn)
@@ -302,7 +334,7 @@ export class CodexLiveProjection {
         if (follow.activeTurnId !== undefined) {
           void this.recoverTerminalTurn(follow, follow.activeTurnId)
         } else {
-          this.context.emitRemoteEvent('api-session/status', [follow.sessionId, false])
+          this.context.emitRemoteEvent('api-session/status', [follow.sessionId, follow.goalActive === true])
         }
       }
       return
@@ -360,7 +392,7 @@ export class CodexLiveProjection {
     } finally {
       if (follow.recoveringTurnId === activeTurnId) delete follow.recoveringTurnId
       if (follow.activeTurnId === activeTurnId && this.context.follows.has(follow)) {
-        this.context.emitRemoteEvent('api-session/status', [follow.sessionId, false])
+        this.context.emitRemoteEvent('api-session/status', [follow.sessionId, follow.goalActive === true])
       }
     }
   }
@@ -378,7 +410,7 @@ export class CodexLiveProjection {
       follow.stepOpen = false
     }
     this.pushEvent(follow, 'turn/end', { turn: follow.turn, reason: turnEndReason(turn) })
-    this.context.emitRemoteEvent('api-session/status', [follow.sessionId, false])
+    this.context.emitRemoteEvent('api-session/status', [follow.sessionId, follow.goalActive === true])
     this.context.emitRemoteEvent('api-session/activity', [follow.sessionId, Date.now()])
     follow.completedTurnId = id ?? follow.activeTurnId
     follow.activeTurnId = undefined
@@ -404,7 +436,10 @@ export class CodexLiveProjection {
       this.context.modelSelection(follow.sessionId),
       follow.sessionId,
       supplementalImages,
-      images => this.cacheImageBlocks(follow.sessionId, images),
+      images => {
+        this.cacheImageBlocks(follow.sessionId, images)
+        follow.pendingToolImages.push(...images)
+      },
     )) {
       if (event.type === 'tool/call' && follow.startedItems.has(itemId)) continue
       if (event.type === 'tool/result') this.pushToolResult(follow, itemId, event)
@@ -421,9 +456,6 @@ export class CodexLiveProjection {
       })
     }
     if (type === 'agentMessage' && supplementalImages.length > 0) follow.pendingToolImages = []
-    else if (type !== undefined && isToolItemType(type)) {
-      follow.pendingToolImages.push(...toolOutputImageBlocks(item))
-    }
     follow.liveItems.delete(itemId)
     follow.liveToolOutput.delete(itemId)
     follow.liveToolResultSeq.delete(itemId)

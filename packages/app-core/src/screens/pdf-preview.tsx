@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { ActivityIndicator, FlatList, Image, Pressable, StyleSheet, Text, View, type ViewToken } from 'react-native'
 import { PanelLeft } from 'lucide-react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
@@ -8,13 +8,12 @@ import { strings as t } from '../locales/i18n'
 import { MAX_PDF_PREVIEW_BYTES } from '../services/workspace-file-preview'
 import { Button } from '../ui/components'
 import { continuousRadius } from '../ui/platform-style'
-import { floatingShadow, spacing, type } from '../ui/theme'
+import { floatingShadow, hexToRgba, spacing, type } from '../ui/theme'
 import { useTheme } from '../ui/theme-context'
 import { isValidThumbnailDataUrl, PDF_THUMBNAIL_MAX_CACHE, ThumbnailLruCache } from './pdf-viewer-model'
 
 const SOURCE = { html: pdfHtml, baseUrl: 'about:blank' }
 const MAX_BASE64_CHARS = Math.ceil(MAX_PDF_PREVIEW_BYTES / 3) * 4
-const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/
 /** One evaluateJavascript call must stay small; the page acknowledges every chunk before the next. */
 const CHUNK_CHARS = 64 * 1024
 const READY_TIMEOUT_MS = 30000
@@ -49,12 +48,14 @@ export function PdfPreview({
   topInset = 0,
   railOpen: controlledRailOpen,
   onRailOpenChange,
+  errorAction,
 }: {
   data: string
   label: string
   topInset?: number
   railOpen?: boolean
   onRailOpenChange?: (open: boolean) => void
+  errorAction?: ReactNode
 }) {
   const { colors, scheme } = useTheme()
   const insets = useSafeAreaInsets()
@@ -107,7 +108,7 @@ export function PdfPreview({
   const start = () => {
     setBusy(true)
     setError(undefined)
-    if (data.length === 0 || data.length > MAX_BASE64_CHARS || !BASE64.test(data)) {
+    if (data.length === 0 || data.length > MAX_BASE64_CHARS || data.length % 4 !== 0) {
       stop(t.tools.previewFailed)
       return
     }
@@ -117,7 +118,8 @@ export function PdfPreview({
     transfer.current = active
     session.current = id
     arm(active, CHUNK_TIMEOUT_MS)
-    send(`window.beginPdf(${JSON.stringify(id)})`)
+    const bytes = data.length / 4 * 3 - (data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0)
+    send(`window.beginPdf(${JSON.stringify(id)},${bytes})`)
   }
 
   useEffect(() => {
@@ -338,7 +340,7 @@ export function PdfPreview({
               {
                 top: overlayTop,
                 bottom: Math.max(16, insets.bottom + 16),
-                backgroundColor: scheme === 'dark' ? 'rgba(22, 26, 33, 0.95)' : 'rgba(255, 255, 255, 0.95)',
+                backgroundColor: hexToRgba(colors.surface, 0.95),
                 borderColor: colors.border,
               },
             ]}
@@ -433,7 +435,7 @@ export function PdfPreview({
           <View style={[styles.overlay, { backgroundColor: colors.background }]}>
             {busy && (
               <>
-                <ActivityIndicator color={colors.primary} />
+                <ActivityIndicator color={colors.muted} />
                 <Text style={{ color: colors.muted }}>{t.tools.pdfLoading}</Text>
               </>
             )}
@@ -441,6 +443,7 @@ export function PdfPreview({
               <>
                 <Text accessibilityRole="alert" style={{ color: colors.danger }}>{error}</Text>
                 <Button label={t.tools.retry} variant="secondary" onPress={retry} />
+                {errorAction}
               </>
             )}
           </View>

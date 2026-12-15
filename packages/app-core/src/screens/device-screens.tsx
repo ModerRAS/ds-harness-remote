@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
+import { dshWebServicePortsSchema } from '@ds-harness-remote/protocol'
 import { AnimatedEllipsis } from '../ui/animated-ellipsis'
 import { ActivityIndicator, BackHandler, StyleSheet, Text, View } from 'react-native'
 import { Alert } from '../ui/alert'
 import { ArrowLeft, Check, ChevronDown, ChevronRight, ChevronUp, Laptop, MessageSquareText, Monitor, Pencil, Server, ShieldCheck, Trash2, type LucideIcon } from 'lucide-react-native'
 import { requireConnectionRpc, useAppStore } from '../state/store'
+import { loadHostConnectionExpanded, saveHostConnectionExpanded } from '../services/storage'
 import { DshWebScreen } from './dsh-web-screen'
 import { shouldPollSessionStatus } from '../state/session-catalog-commands'
 import type {
@@ -224,9 +226,9 @@ export function ConnectionScreen({ device, onBack, onConnected, embedded = false
                 <View style={styles.stepMarker}>
                   <View style={[styles.stepCircle, done && styles.stepCircleComplete, active && styles.stepCircleActive, stepFailed && styles.stepCircleFailed]}>
                     {done
-                      ? <Check size={18} color={colors.white} />
+                      ? <Check size={18} color={colors.onInverse} />
                       : active
-                        ? <ActivityIndicator size="small" color={colors.primary} />
+                        ? <ActivityIndicator size="small" color={colors.muted} />
                         : <View style={[styles.stepDot, stepFailed && styles.stepDotFailed]} />}
                   </View>
                   {index < connectionStages.length - 1 && <View style={[styles.stepConnector, done && styles.stepConnectorComplete]} />}
@@ -256,7 +258,7 @@ export function ConnectionScreen({ device, onBack, onConnected, embedded = false
           <View style={styles.connectionError}>
             <Text style={styles.connectionErrorTitle}>{zhCN.devices.connectionInterrupted}</Text>
             <Text style={styles.connectionErrorBody}>{connection.error}</Text>
-            <Button label={zhCN.devices.retryConnection} variant="secondary" onPress={retry} />
+            <Button label={zhCN.devices.retryConnection} onPress={retry} />
           </View>
         )}
         {embedded && showBack && <Button label={zhCN.common.back} variant="secondary" onPress={cancel} />}
@@ -283,14 +285,34 @@ export function DeviceDetailScreen({ device, onBack, onConnect, onWorkspaces, on
   const forgetBusy = useAppStore(state => state.busyAction === `forget:${device.deviceId}`)
   const reconnect = useAppStore(state => state.reconnect)
   const [renaming, setRenaming] = useState(false)
-  const [connectionExpanded, setConnectionExpanded] = useState(false)
+  const [connectionExpanded, setConnectionExpanded] = useState<boolean>()
+  useEffect(() => {
+    let active = true
+    void loadHostConnectionExpanded().catch(() => true).then(expanded => {
+      if (active) setConnectionExpanded(expanded)
+    })
+    return () => { active = false }
+  }, [])
   useAppStore(state => state.language)
-  const [webRpc, setWebRpc] = useState<ReturnType<typeof requireConnectionRpc>>()
+  const [web, setWeb] = useState<{ rpc: ReturnType<typeof requireConnectionRpc>; port?: number }>()
   const isSelected = selected?.deviceId === device.deviceId
   const isConnected = isSelected && connection.phase === 'connected'
   const webAvailable = isConnected && requireConnectionRpc().supportsDshWeb
+  const serviceAvailable = isConnected && requireConnectionRpc().supportsDshWebService
+  const [webPorts, setWebPorts] = useState<number[]>([])
   useEffect(() => {
-    if (!isConnected) setWebRpc(undefined)
+    setWebPorts([])
+    if (!serviceAvailable) return
+    const stop = new AbortController()
+    void requireConnectionRpc()('loopback.call', { op: 'describe' }, stop.signal).then(result => {
+      if (stop.signal.aborted) return
+      const parsed = dshWebServicePortsSchema.safeParse(result)
+      if (parsed.success) setWebPorts(parsed.data.ports)
+    }).catch(() => undefined)
+    return () => stop.abort()
+  }, [serviceAvailable, device.deviceId])
+  useEffect(() => {
+    if (!isConnected) setWeb(undefined)
   }, [isConnected])
 
   const trustAndContinue = async () => {
@@ -307,15 +329,15 @@ export function DeviceDetailScreen({ device, onBack, onConnect, onWorkspaces, on
 
   return (
     <View style={styles.flex}>
-      {webRpc && isConnected && <DshWebScreen rpc={webRpc} hostName={device.name} onClose={() => setWebRpc(undefined)} />}
+      {web && isConnected && <DshWebScreen rpc={web.rpc} port={web.port} hostName={device.name} onClose={() => setWeb(undefined)} />}
       <BlurHeaderFrame header={<TopBar title={zhCN.devices.title} onBack={onBack} />}>
         <Screen>
           <View style={[styles.contentColumn, landscape && { maxWidth: contentMaxWidth }]}>
             <View style={styles.deviceHero}>
-              <View style={styles.deviceIcon}>{(() => { const PlatformIcon = platformIcon(device.platform); return <PlatformIcon size={28} color={colors.primary} strokeWidth={1.8} /> })()}</View>
+              <View style={styles.deviceIcon}>{(() => { const PlatformIcon = platformIcon(device.platform); return <PlatformIcon size={28} color={colors.muted} strokeWidth={1.8} /> })()}</View>
               <View style={styles.deviceHeroCopy}>
                 <Text style={styles.deviceName}>{device.name}</Text>
-                <IconButton label={`${zhCN.devices.rename} ${device.name}`} icon={Pencil} tint={colors.primary} dense onPress={() => setRenaming(true)} />
+                <IconButton label={`${zhCN.devices.rename} ${device.name}`} icon={Pencil} tint={colors.ink} dense onPress={() => setRenaming(true)} />
               </View>
             </View>
 
@@ -323,18 +345,18 @@ export function DeviceDetailScreen({ device, onBack, onConnect, onWorkspaces, on
               <View style={styles.connectionError}>
                 <Text style={styles.connectionErrorTitle}>{zhCN.devices.connectionInterrupted}</Text>
                 <Text style={styles.connectionErrorBody}>{connection.error}</Text>
-                <Button label={zhCN.common.retry} variant="secondary" onPress={() => void reconnect()} />
+                <Button label={zhCN.common.retry} onPress={() => void reconnect()} />
               </View>
             )}
 
             <View style={styles.membershipAction}>
-              <Button variant="secondary" icon={ShieldCheck} label={zhCN.settings.membership.plan} onPress={onOpenMembershipPlan} />
+              <Button variant="tinted" icon={ShieldCheck} label={zhCN.devices.viewMembershipPlan} onPress={onOpenMembershipPlan} />
             </View>
 
             {!device.trusted
               ? <View style={styles.connectArea}>
                   <View style={styles.trustHeader}>
-                    <View style={styles.trustIcon}><ShieldCheck size={22} color={colors.primary} /></View>
+                    <View style={styles.trustIcon}><ShieldCheck size={22} color={colors.muted} /></View>
                     <View style={styles.trustCopy}>
                       <Text style={styles.connectCopy}>{zhCN.devices.trustExplanation}</Text>
                       {device.fingerprint !== undefined && <Text selectable style={styles.fingerprint}>{device.fingerprint}</Text>}
@@ -348,7 +370,7 @@ export function DeviceDetailScreen({ device, onBack, onConnect, onWorkspaces, on
                     <Button label={zhCN.devices.secureConnect} onPress={onConnect} disabled={!device.online} />
                   </View>
                 : <>
-                    {(onWorkspaces !== undefined || webAvailable) && (
+                    {(onWorkspaces !== undefined || webAvailable || webPorts.length > 0) && (
                       <View style={styles.quickActions}>
                         {onWorkspaces !== undefined && (
                           <Button label={zhCN.devices.viewWorkspaces} icon={MessageSquareText} onPress={onWorkspaces} />
@@ -356,10 +378,14 @@ export function DeviceDetailScreen({ device, onBack, onConnect, onWorkspaces, on
                         {webAvailable && (
                           <Button
                             label={zhCN.dshWeb.open}
-                            variant={onWorkspaces !== undefined ? 'secondary' : 'primary'}
-                            onPress={() => setWebRpc((current: ReturnType<typeof requireConnectionRpc> | undefined) => current ?? requireConnectionRpc())}
+                            variant={onWorkspaces !== undefined ? 'tinted' : 'primary'}
+                            onPress={() => setWeb(current => current ?? { rpc: requireConnectionRpc() })}
                           />
                         )}
+                        {webPorts.map(port => (
+                          <Button key={port} label={`Web · ${port}`} variant="tinted"
+                            onPress={() => setWeb(current => current ?? { rpc: requireConnectionRpc(), port })} />
+                        ))}
                       </View>
                     )}
 
@@ -389,7 +415,12 @@ export function DeviceDetailScreen({ device, onBack, onConnect, onWorkspaces, on
                           accessory={connectionExpanded
                             ? <ChevronUp size={18} color={colors.subtle} />
                             : <ChevronDown size={18} color={colors.subtle} />}
-                          onPress={() => setConnectionExpanded(prev => !prev)}
+                          disabled={connectionExpanded === undefined}
+                          onPress={() => {
+                            const expanded = !connectionExpanded
+                            setConnectionExpanded(expanded)
+                            void saveHostConnectionExpanded(expanded).catch(() => undefined)
+                          }}
                         />
                       </GroupCard>
                       {connectionExpanded && <DeviceConnectionInfo deviceId={device.deviceId} />}
@@ -583,7 +614,7 @@ function createStyles(colors: ThemeColors) {
   swipeDeleteAction: { position: 'absolute', left: 0, right: 0, top: 6, bottom: 6, backgroundColor: colors.danger, borderRadius: radius.md, overflow: 'hidden', alignItems: 'flex-end' },
   swipeDeleteButton: { width: SWIPE_ACTION_WIDTH, height: '100%', alignItems: 'center', justifyContent: 'center' },
   swipeDeleteInner: { alignItems: 'center', justifyContent: 'center', gap: 2 },
-  swipeDeleteText: { ...type.caption, color: colors.white },
+  swipeDeleteText: { ...type.caption, color: colors.onDanger ?? colors.white },
   swipeContent: { backgroundColor: colors.background },
   swipeContentCard: { backgroundColor: colors.cardOpaque },
   // Inset so the red layer never bleeds through the card's anti-aliased corners.
@@ -595,7 +626,7 @@ function createStyles(colors: ThemeColors) {
   deviceGlyph: { width: 24, height: 24, alignItems: 'center', justifyContent: 'center' },
   deviceStatusPill: { flexDirection: 'row', alignItems: 'center', gap: 5 },
   deviceStatusDot: { width: 7, height: 7, borderRadius: 4, backgroundColor: colors.disabled },
-  deviceStatusDotOnline: { backgroundColor: colors.success },
+  deviceStatusDotOnline: { backgroundColor: colors.onlineDot },
   swipeContentInner: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
   swipeContentBusy: { opacity: 0.55 },
   listRow: { minHeight: 82, paddingVertical: spacing.md, flexDirection: 'row', alignItems: 'center', gap: spacing.sm, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.separator },
@@ -605,7 +636,7 @@ function createStyles(colors: ThemeColors) {
   statusDotFailedLarge: { width: 14, height: 14, borderRadius: 7, backgroundColor: colors.danger },
   statusDotDone: { width: 10, height: 10, borderRadius: 5, backgroundColor: colors.success },
   statusDotDoneLarge: { width: 14, height: 14, borderRadius: 7, backgroundColor: colors.success },
-  rowIcon: { width: 42, height: 42, borderRadius: radius.md, backgroundColor: colors.primarySoft, alignItems: 'center', justifyContent: 'center' },
+  rowIcon: { width: 42, height: 42, borderRadius: radius.md, backgroundColor: colors.surfaceStrong, alignItems: 'center', justifyContent: 'center' },
   rowCopy: { flex: 1, gap: 3 },
   rowTitleLine: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.xs },
   rowTitle: { ...type.bodyStrong, color: colors.ink, flex: 1 },
@@ -621,7 +652,7 @@ function createStyles(colors: ThemeColors) {
   compactSessionDivider: { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.border },
   compactSessionTitle: { ...type.body, fontSize: 16, color: colors.ink, flex: 1 },
   compactSessionMeta: { ...type.small, fontSize: 13, color: colors.subtle },
-  compactSessionRunning: { color: colors.primary },
+  compactSessionRunning: { color: colors.muted },
   connectionBack: { position: 'absolute', top: spacing.sm, left: spacing.md, zIndex: 2, width: 46, height: 46, borderRadius: radius.pill, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.elevated, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.separator, ...floatingShadow(colors) },
   connectionHero: { flexGrow: 1, alignItems: 'center', justifyContent: 'flex-end', paddingTop: spacing.xl, paddingBottom: spacing.xxl + spacing.xs, gap: spacing.xl },
   connectionHeroEmbedded: { flexGrow: 0, paddingTop: spacing.sm, paddingBottom: spacing.lg, gap: spacing.sm },
@@ -629,8 +660,8 @@ function createStyles(colors: ThemeColors) {
   connectionHeroCompact: { paddingTop: spacing.xs, paddingBottom: spacing.md, gap: spacing.sm },
   connectionHeading: { alignSelf: 'stretch', alignItems: 'center', gap: spacing.xs },
   connectionStatusLine: { flexDirection: 'row', alignItems: 'center', gap: 6 },
-  connectionStatusDot: { width: 6, height: 6, borderRadius: 3, backgroundColor: colors.primary },
-  connectionStatusDotReady: { backgroundColor: colors.success },
+  connectionStatusDot: { width: 6, height: 6, borderRadius: 3, backgroundColor: colors.muted },
+  connectionStatusDotReady: { backgroundColor: colors.onlineDot },
   connectionStatusDotFailed: { backgroundColor: colors.danger },
   connectionStatus: { ...type.small, color: colors.muted, textAlign: 'center' },
   connectionStatusFailed: { color: colors.danger },
@@ -643,13 +674,13 @@ function createStyles(colors: ThemeColors) {
   connectionStep: { flexDirection: 'row', alignItems: 'stretch', gap: spacing.sm },
   stepMarker: { width: 30, alignItems: 'center' },
   stepCircle: { width: 30, height: 30, borderRadius: radius.pill, backgroundColor: colors.surfaceStrong, alignItems: 'center', justifyContent: 'center' },
-  stepCircleActive: { backgroundColor: colors.primarySoft },
-  stepCircleComplete: { backgroundColor: colors.primary },
+  stepCircleActive: { backgroundColor: colors.surfaceStrong },
+  stepCircleComplete: { backgroundColor: colors.inverse },
   stepCircleFailed: { backgroundColor: colors.dangerSoft },
   stepDot: { width: 7, height: 7, borderRadius: radius.pill, backgroundColor: colors.subtle },
   stepDotFailed: { backgroundColor: colors.danger },
   stepConnector: { width: 2, flex: 1, minHeight: spacing.xxl, marginVertical: spacing.xs, borderRadius: radius.pill, backgroundColor: colors.separator },
-  stepConnectorComplete: { backgroundColor: colors.primary },
+  stepConnectorComplete: { backgroundColor: colors.border },
   stepCopy: { flex: 1, paddingBottom: spacing.xl },
   stepTitle: { ...type.bodyStrong, color: colors.muted },
   stepTitleCurrent: { color: colors.ink },
@@ -660,15 +691,15 @@ function createStyles(colors: ThemeColors) {
   progressRouteLabel: { ...type.small, color: colors.muted },
   progressRouteLabelActive: { ...type.smallStrong, color: colors.success },
   deviceHero: { paddingVertical: spacing.xxl, flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
-  deviceIcon: { width: 56, height: 56, borderRadius: radius.xl, backgroundColor: colors.primarySoft, alignItems: 'center', justifyContent: 'center' },
+  deviceIcon: { width: 56, height: 56, borderRadius: radius.xl, backgroundColor: colors.surfaceStrong, alignItems: 'center', justifyContent: 'center' },
   deviceHeroCopy: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: spacing.xxs },
   deviceName: { ...type.title, color: colors.ink, flexShrink: 1 },
   connectArea: { marginTop: spacing.lg, padding: spacing.lg, borderRadius: radius.xl, backgroundColor: colors.card, gap: spacing.lg },
   connectCopy: { ...type.body, color: colors.muted },
   trustHeader: { flexDirection: 'row', gap: spacing.sm, alignItems: 'flex-start' },
-  trustIcon: { width: 40, height: 40, borderRadius: radius.md, backgroundColor: colors.primarySoft, alignItems: 'center', justifyContent: 'center' },
+  trustIcon: { width: 40, height: 40, borderRadius: radius.md, backgroundColor: colors.surfaceStrong, alignItems: 'center', justifyContent: 'center' },
   trustCopy: { flex: 1 },
-  fingerprint: { ...type.caption, color: colors.primary, fontFamily: monoFontFamily, marginTop: spacing.xs },
+  fingerprint: { ...type.caption, color: colors.muted, fontFamily: monoFontFamily, marginTop: spacing.xs },
   connectionError: { padding: spacing.md, borderRadius: radius.xl, backgroundColor: colors.dangerSoft, gap: spacing.sm },
   connectionErrorTitle: { ...type.bodyStrong, color: colors.ink },
   connectionErrorBody: { ...type.small, color: colors.muted },

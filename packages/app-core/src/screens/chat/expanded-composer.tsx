@@ -1,4 +1,4 @@
-import { ArrowUp, X } from 'lucide-react-native'
+import { ArrowUp } from 'lucide-react-native'
 import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { ActivityIndicator, Animated, Easing, Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
@@ -6,8 +6,6 @@ import { strings } from '../../locales/i18n'
 import type { RemoteSession } from '../../types'
 import { CollapseCornerIcon } from '../../ui/composer-expand-icons'
 import { splitDraftSegments } from '../../ui/mention-popover'
-import { formatQuoteDraftSnippet } from '../../ui/quote-helpers'
-import { QuoteMarkIcon } from '../../ui/quote-preview'
 import { spacing } from '../../ui/theme'
 import { useTheme } from '../../ui/theme-context'
 import { useThemedStyles } from '../../ui/use-themed-styles'
@@ -15,6 +13,8 @@ import { easingCurve } from '../../ui/motion'
 import { useReduceMotion } from '../../ui/use-reduce-motion'
 import { ComposerStopControl, type ComposerInputBridge } from './composer'
 import { composerActionLayout } from './composer-gate'
+import { useComposerDraftMirror } from './composer-input-mirror'
+import { ComposerQuoteList } from './composer-quote-list'
 import { createStyles } from './styles'
 
 type BackendChatTextKeys = Record<
@@ -41,6 +41,7 @@ export type ExpandedComposerProps = {
   draft: string
   quotes?: string[]
   onRemoveQuote?: (index: number) => void
+  hasAttachments?: boolean
   input: Pick<ComposerInputBridge, 'selection' | 'onChangeText' | 'onSelectionChange'>
   accessibilityLabel?: string
   placeholder?: string
@@ -87,10 +88,14 @@ function ExpandedComposerContent({
   const { colors } = useTheme()
   const styles = useThemedStyles(createStyles)
   const insets = useSafeAreaInsets()
+  // Same display mirror as the inline composer: the store round-trip can
+  // commit a frame late and flash deleted text back on Android.
+  const { localDraft, report } = useComposerDraftMirror(draft, input.onChangeText)
   const actions = composerActionLayout({ replyActive, commandRunning })
-  const { selection, onChangeText, onSelectionChange } = input
+  const { selection, onChangeText: _onChangeText, onSelectionChange } = input
+  void _onChangeText
   const showTokenHighlight = highlightMentionTokens !== false
-  const draftSegments = useMemo(() => (showTokenHighlight ? splitDraftSegments(draft) : []), [draft, showTokenHighlight])
+  const draftSegments = useMemo(() => (showTokenHighlight ? splitDraftSegments(localDraft) : []), [localDraft, showTokenHighlight])
   const backendTextKeys = BACKEND_CHAT_TEXT_KEYS[backend ?? 'harness'] ?? BACKEND_CHAT_TEXT_KEYS.harness
   const resolvedLabel = accessibilityLabel ?? strings.chat[backendTextKeys.messageLabel]
   const resolvedPlaceholder = placeholder ?? strings.chat[backendTextKeys.placeholder]
@@ -172,23 +177,11 @@ function ExpandedComposerContent({
 
         {quotes && quotes.length > 0 && (
           <View style={styles.expandedQuotesWrap}>
-            {quotes.map((quoteText, index) => (
-              <Pressable
-                key={`expanded-quote-${index}`}
-                accessibilityRole="button"
-                accessibilityLabel={`${strings.chat.removeQuote ?? '删除引用'}: ${quoteText}`}
-                disabled={onRemoveQuote === undefined}
-                onPress={() => onRemoveQuote?.(index)}
-                hitSlop={4}
-                style={styles.composerQuotePill}
-              >
-                <QuoteMarkIcon size={12} color={colors.primary} />
-                <Text numberOfLines={1} style={styles.composerQuotePillText}>
-                  “{formatQuoteDraftSnippet(quoteText, 18)}”
-                </Text>
-                {onRemoveQuote !== undefined && <X size={12} color={colors.primary} />}
-              </Pressable>
-            ))}
+            <ComposerQuoteList
+              quotes={quotes}
+              onRemoveQuote={onRemoveQuote}
+              maxListHeight={220}
+            />
           </View>
         )}
 
@@ -196,8 +189,8 @@ function ExpandedComposerContent({
           <TextInput
             accessibilityLabel={resolvedLabel}
             style={styles.expandedTextInput}
-            value={showTokenHighlight ? undefined : draft}
-            onChangeText={onChangeText}
+            value={showTokenHighlight ? undefined : localDraft}
+            onChangeText={report}
             onSelectionChange={onSelectionChange}
             selection={selection}
             placeholder={resolvedPlaceholder}
@@ -230,12 +223,12 @@ function ExpandedComposerContent({
               onSubmit()
               onClose()
             }}
-            style={({ pressed }) => [styles.sendButton, pressed && styles.sendPressed, !sending && sendDisabled && styles.sendDisabled]}
+            style={({ pressed }) => [styles.sendButton, pressed && !sendDisabled && styles.sendPressed, !sending && sendDisabled && styles.sendDisabled]}
           >
             {sending ? (
-              <ActivityIndicator size="small" color={colors.onInverse ?? colors.white} />
+              <ActivityIndicator size="small" color={colors.onPrimary ?? colors.white} />
             ) : (
-              <ArrowUp size={20} color={sendDisabled ? colors.subtle : (colors.onInverse ?? colors.white)} strokeWidth={2.4} />
+              <ArrowUp size={20} color={sendDisabled ? colors.subtle : (colors.onPrimary ?? colors.white)} strokeWidth={2.4} />
             )}
           </Pressable>
         </View>

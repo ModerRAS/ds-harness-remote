@@ -53,13 +53,13 @@ import {
 import { requireBotClient, useAppStore } from '../state/store'
 import { useBotTeamStore } from '../state/bot-store'
 import { Button, EmptyState, GroupCard, GroupRow, IconButton } from '../ui/components'
+import { Alert } from '../ui/alert'
 import { OfficialMenuIcons } from '../ui/official-menu-icons'
 import { radius, spacing, type } from '../ui/theme'
 import { useTheme, type ThemeColors } from '../ui/theme-context'
 import { useResponsiveLayout } from '../ui/responsive'
 import { useThemedStyles } from '../ui/use-themed-styles'
 import { ModalSurface } from './chat/modal'
-import { ConfirmDialog } from './chat/confirm-dialog'
 import { resolveSessionDisplayTitle } from './session-title'
 import { BotAgentBadge, engineOfModel } from './bot/agent-badge'
 import { BotAvatar, BotAvatarWithBadge, RoomAvatar } from './bot/avatar'
@@ -331,8 +331,8 @@ export function BotSidebarSection({
     },
   ]
 
-  const surfaceBg = scheme === 'light' ? '#FFFFFF' : colors.surface
-  const filterPillBg = scheme === 'light' ? '#F2F2F7' : colors.grouped
+  const surfaceBg = colors.surface
+  const filterPillBg = scheme === 'light' ? (colors.surfaceMuted ?? colors.surfaceStrong) : colors.surfaceMuted ?? colors.grouped
 
   const showBots = filter === 'all' || filter === 'bots'
   const showRooms = filter === 'all' || filter === 'rooms'
@@ -359,6 +359,7 @@ export function BotSidebarSection({
           <View style={[styles.topSearchCapsule, { backgroundColor: filterPillBg }]}>
             <Search size={15} color={colors.muted} strokeWidth={2} />
             <TextInput
+              selectionColor={colors.primary}
               value={searchQuery}
               onChangeText={onSearchChange}
               placeholder={s.bots.search}
@@ -398,7 +399,7 @@ export function BotSidebarSection({
       <ScrollView
         alwaysBounceVertical
         refreshControl={onRefresh ? (
-          <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={colors.primary} colors={[colors.primary]} />
+          <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={colors.muted} colors={[colors.muted]} />
         ) : undefined}
         style={styles.scroll}
         contentContainerStyle={styles.scrollContent}
@@ -414,7 +415,7 @@ export function BotSidebarSection({
               onPress={() => void refresh(true)}
               style={({ pressed }) => [styles.retryPill, pressed && styles.pressedFade]}
             >
-              <RefreshCw size={13} color={colors.primary} />
+              <RefreshCw size={13} color={colors.muted} />
               <Text style={styles.retryPillText}>{s.bots.retry}</Text>
             </Pressable>
           </View>
@@ -500,7 +501,7 @@ export function BotSidebarSection({
 
         {loading && state === undefined && visibleError === undefined && (
           <View style={styles.loadingWrap}>
-            <ActivityIndicator color={colors.primary} />
+            <ActivityIndicator color={colors.muted} />
           </View>
         )}
 
@@ -699,7 +700,7 @@ export function BotSidebarSection({
                   ]}
                 >
                   <View style={[styles.groupAvatarBox, { backgroundColor: filterPillBg }]}>
-                    <Sparkles size={22} color={colors.primary} />
+                    <Sparkles size={22} color={colors.muted} />
                   </View>
                   <View style={styles.rowBody}>
                     <View style={styles.rowTopLine}>
@@ -737,11 +738,7 @@ export function BotSidebarSection({
 }
 
 /** Shared modals for DS-Bot (Editor, Context Menu, Full-Screen Profile Page, Usage/Schedules Report). */
-export function BotModalsHost({
-  onDeleteConfirmChange,
-}: {
-  onDeleteConfirmChange?: (active: boolean) => void
-} = {}) {
+export function BotModalsHost() {
   const styles = useThemedStyles(createStyles)
   const { sheetMaxHeight } = useResponsiveLayout()
   const state = useBotTeamStore(store => store.state)
@@ -781,18 +778,18 @@ export function BotModalsHost({
 
   const performAdapter: BotPerform = (operation, payload) => perform(operation, payload)
 
-  const [deleteConfirm, setDeleteConfirm] = useState<{ kind: 'bot' | 'room'; id: string } | undefined>()
-  const confirmDelete = (kind: 'bot' | 'room', id: string) => setDeleteConfirm({ kind, id })
-  const onDeleteConfirmChangeRef = useRef(onDeleteConfirmChange)
-  onDeleteConfirmChangeRef.current = onDeleteConfirmChange
-
-  useEffect(() => {
-    onDeleteConfirmChangeRef.current?.(deleteConfirm !== undefined)
-  }, [deleteConfirm])
-
-  useEffect(() => () => {
-    onDeleteConfirmChangeRef.current?.(false)
-  }, [])
+  const confirmDelete = (kind: 'bot' | 'room', id: string) => {
+    Alert.alert(s.bots.delete, s.bots.deleteHint, [
+      { text: s.bots.cancel, style: 'cancel' },
+      {
+        text: s.bots.delete,
+        style: 'destructive',
+        onPress: () => {
+          void perform(kind === 'bot' ? 'delete-bot' : 'delete-room', { id })
+        },
+      },
+    ])
+  }
 
   const menuBot = contextMenu?.kind === 'bot' ? state?.bots.find(b => b.id === contextMenu.id) : undefined
   const menuRoom = contextMenu?.kind === 'room' ? state?.rooms.find(r => r.id === contextMenu.id) : undefined
@@ -954,24 +951,6 @@ export function BotModalsHost({
           </ModalSurface>
         </Modal>
       )}
-
-      <ConfirmDialog
-        visible={deleteConfirm !== undefined}
-        title={s.bots.delete}
-        message={s.bots.deleteHint}
-        onClose={() => setDeleteConfirm(undefined)}
-        buttons={[
-          { label: s.bots.cancel },
-          {
-            label: s.bots.delete,
-            danger: true,
-            onPress: () => {
-              if (!deleteConfirm) return
-              void perform(deleteConfirm.kind === 'bot' ? 'delete-bot' : 'delete-room', { id: deleteConfirm.id })
-            },
-          },
-        ]}
-      />
     </>
   )
 }
@@ -985,7 +964,7 @@ export const BotModalsGate = memo(function BotModalsGate({ visible }: { visible:
       || store.report !== undefined
       || store.contextMenu !== undefined,
   )
-  const { shouldRender, onDeleteConfirmChange } = useBotModalsGate({
+  const { shouldRender } = useBotModalsGate({
     visible,
     hasStoreModal,
   })
@@ -993,7 +972,7 @@ export const BotModalsGate = memo(function BotModalsGate({ visible }: { visible:
   if (!shouldRender) {
     return null
   }
-  return <BotModalsHost onDeleteConfirmChange={onDeleteConfirmChange} />
+  return <BotModalsHost />
 })
 
 function BotReportView({ value, kind, state }: { value: unknown; kind: 'usage' | 'schedules'; state?: BotState }) {
@@ -1058,7 +1037,7 @@ export function DsBotInstallCard({ error, loading = false, onRetry }: { error?: 
         <View style={styles.installCardBody}>
           <View style={styles.installHeaderRow}>
             <View style={styles.installIconBadge}>
-              <Download size={18} color={colors.primary} />
+              <Download size={18} color={colors.ink} />
             </View>
             <View style={styles.grow}>
               <Text style={styles.installTitle}>{s.plugins.installTitle}</Text>
@@ -1078,7 +1057,7 @@ export function DsBotInstallCard({ error, loading = false, onRetry }: { error?: 
           detail={s.plugins.installOnDesktop}
           onPress={onRetry}
           disabled={loading}
-          accessory={loading ? <ActivityIndicator size="small" color={colors.primary} /> : undefined}
+          accessory={loading ? <ActivityIndicator size="small" color={colors.muted} /> : undefined}
         />
       </GroupCard>
     </View>
@@ -1108,7 +1087,7 @@ function DsBotInstallCopyRow({ label, value }: { label: string; value: string })
       >
         <Text style={styles.installCodeText} selectable>{value}</Text>
         <View style={styles.installCopyAction}>
-          {copied ? <Check size={15} color={colors.success} /> : <Copy size={15} color={colors.primary} />}
+          {copied ? <Check size={15} color={colors.success} /> : <Copy size={15} color={colors.muted} />}
           {!copied && <Text style={styles.installCopyActionText}>{s.plugins.copy}</Text>}
         </View>
       </Pressable>
@@ -1167,7 +1146,7 @@ function createStyles(colors: ThemeColors) {
       flexShrink: 0,
       alignItems: 'center',
       justifyContent: 'center',
-      shadowColor: '#000',
+      shadowColor: colors.shadow,
       shadowOpacity: 0.08,
       shadowRadius: 8,
       shadowOffset: { width: 0, height: 2 },
@@ -1233,6 +1212,7 @@ function createStyles(colors: ThemeColors) {
     },
     rowNameSelected: {
       color: colors.primary,
+      fontWeight: '700',
     },
     inboxDate: {
       fontSize: 13,
@@ -1255,7 +1235,7 @@ function createStyles(colors: ThemeColors) {
       color: colors.muted,
     },
     rowSubtitleActive: {
-      color: colors.primary,
+      color: colors.muted,
       fontWeight: '500',
     },
     rowSubtitleWarning: {
@@ -1276,7 +1256,7 @@ function createStyles(colors: ThemeColors) {
       borderRadius: 15,
       alignItems: 'center',
       justifyContent: 'center',
-      shadowColor: '#000',
+      shadowColor: colors.shadow,
       shadowOpacity: 0.06,
       shadowRadius: 10,
       shadowOffset: { width: 0, height: 3 },
@@ -1292,7 +1272,7 @@ function createStyles(colors: ThemeColors) {
       height: 44,
       paddingHorizontal: 14,
       borderRadius: 22,
-      shadowColor: '#000',
+      shadowColor: colors.shadow,
       shadowOpacity: 0.06,
       shadowRadius: 10,
       shadowOffset: { width: 0, height: 3 },
@@ -1328,7 +1308,7 @@ function createStyles(colors: ThemeColors) {
       borderRadius: radius.pill,
       backgroundColor: colors.surface,
     },
-    retryPillText: { ...type.caption, color: colors.primary, fontWeight: '600' },
+    retryPillText: { ...type.caption, color: colors.ink, fontWeight: '600' },
     readOnlyBadge: {
       marginHorizontal: 6,
       paddingHorizontal: spacing.md,
@@ -1394,7 +1374,7 @@ function createStyles(colors: ThemeColors) {
     unifiedInboxKindText: {
       fontSize: 11,
       fontWeight: '600',
-      color: colors.primary,
+      color: colors.muted,
     },
     unifiedInboxTarget: {
       fontSize: 13,
@@ -1470,7 +1450,7 @@ function createStyles(colors: ThemeColors) {
       width: 36,
       height: 36,
       borderRadius: radius.lg,
-      backgroundColor: colors.primarySoft,
+      backgroundColor: colors.surfaceStrong,
       alignItems: 'center',
       justifyContent: 'center',
     },
@@ -1529,7 +1509,7 @@ function createStyles(colors: ThemeColors) {
     installCopyActionText: {
       ...type.caption,
       fontSize: 12,
-      color: colors.primary,
+      color: colors.ink,
       fontWeight: '600',
     },
   })

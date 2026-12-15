@@ -51,8 +51,8 @@ export function BotApprovalCard({
       </View>
 
       {reviewStatus !== '' && (
-        <View style={[styles.badge, { alignSelf: 'flex-start', backgroundColor: colors.primarySoft }]}>
-          <Text style={[styles.badgeText, { color: colors.primary }]}>
+        <View style={[styles.badge, { alignSelf: 'flex-start', backgroundColor: colors.surfaceStrong }]}>
+          <Text style={[styles.badgeText, { color: colors.muted }]}>
             {s.bots.autoReviewStatus(reviewStatus)}
           </Text>
         </View>
@@ -172,6 +172,7 @@ export function BotSecretRequestCard({
       {needsFill && (
         <>
           <TextInput
+            selectionColor={colors.primary}
             value={value}
             onChangeText={setValue}
             editable={!disabled}
@@ -196,7 +197,7 @@ export function BotSecretRequestCard({
                     onPress={() => setScopeMode(mode)}
                     style={[styles.pill, active && { backgroundColor: colors.primary }]}
                   >
-                    <Text style={[styles.pillText, active && { color: colors.white }]}>{label}</Text>
+                    <Text style={[styles.pillText, active && { color: colors.onPrimary ?? colors.white }]}>{label}</Text>
                   </Pressable>
                 )
               })}
@@ -499,7 +500,7 @@ const createInteractiveStyles = (colors: ThemeColors) =>
     kicker: {
       fontSize: 12,
       fontWeight: '600',
-      color: colors.primary,
+      color: colors.muted,
     },
     heading: {
       ...type.bodyStrong,

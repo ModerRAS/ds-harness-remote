@@ -102,6 +102,7 @@ export function BotQuestion({ question, busy, answer, dismiss }: { question: Bot
           <View style={localStyles.submitArea}>
             {needsCustomInput && (
               <TextInput
+                selectionColor={colors.primary}
                 style={styles.input}
                 value={custom}
                 onChangeText={setCustom}
@@ -151,16 +152,16 @@ const createCardStyles = (colors: ThemeColors) =>
       paddingBottom: 16,
       borderRadius: 24,
       gap: 14,
-      shadowColor: '#000',
+      shadowColor: colors.shadow,
       shadowOpacity: 0.06,
       shadowRadius: 16,
       shadowOffset: { width: 0, height: 4 },
       elevation: 3,
     },
     questionCardLight: {
-      backgroundColor: '#FFFFFF',
+      backgroundColor: colors.surface,
       borderWidth: StyleSheet.hairlineWidth,
-      borderColor: 'rgba(0, 0, 0, 0.05)',
+      borderColor: colors.border,
     },
     questionCardDark: {
       backgroundColor: colors.cardOpaque,
@@ -225,13 +226,13 @@ const createCardStyles = (colors: ThemeColors) =>
       justifyContent: 'center',
     },
     letterBadgeLight: {
-      backgroundColor: '#EAECEF',
+      backgroundColor: colors.surfaceMuted ?? colors.surfaceStrong,
     },
     letterBadgeDark: {
       backgroundColor: colors.surfaceStrong,
     },
     letterBadgeActive: {
-      backgroundColor: colors.ink,
+      backgroundColor: colors.primary,
     },
     letterText: {
       fontSize: 13,
@@ -239,7 +240,7 @@ const createCardStyles = (colors: ThemeColors) =>
       color: colors.muted,
     },
     letterTextActive: {
-      color: colors.surface,
+      color: colors.onPrimary ?? colors.white,
     },
     optionBody: {
       flex: 1,

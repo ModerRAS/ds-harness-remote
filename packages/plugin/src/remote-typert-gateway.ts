@@ -1,13 +1,17 @@
-import { canReplayOversizedResponse, RemoteClientError, type RemoteClientCore, type RemoteRpcOptions } from '@dsh-remote/client-core'
+import { canReplayOversizedResponse, RemoteClientError, WorkspaceDownloads, type RemoteClientCore, type RemoteRpcOptions } from '@ds-harness-remote/client-core'
 import {
+  base64ToBytes as decodeCanonicalBase64,
+  BINARY_WORKSPACE_READ_CAPABILITY,
+  bytesToBase64,
   HARNESS_API_TRANSFER_CHUNK_BYTES,
   MAX_HARNESS_API_TRANSFER_BYTES,
+  MAX_COMPLETE_WORKSPACE_READ_BYTES,
   type EventPayload,
   type HarnessApiTransferCommitResult,
   type HarnessApiTransferReadResult,
   type HarnessRemoteFrameData,
   type HarnessRemoteStreamClosedData,
-} from '@dsh-remote/protocol'
+} from '@ds-harness-remote/protocol'
 import { uuidV7 } from './ids.js'
 import {
   canonicalUnaryHistoryKey,
@@ -33,6 +37,7 @@ import type {
 } from './typert-gateway-contract.js'
 
 const DIRECT_REMOTE_CALL_BYTES = 2 * 1024 * 1024
+const SESSION_LIST_TIMEOUT_MS = 60_000
 const SPEECH_TRANSCRIBE_TIMEOUT_MS = 3 * 60_000
 const WELCOME_NOTICE_NAMESPACE = 'ui-settings-general'
 const WELCOME_NOTICE_FIELD = 'welcomeNoticeVersion'
@@ -47,6 +52,7 @@ export const WORKSPACE_BINARY_ENDPOINTS = new Set([
 /** Client-side alpha Gateway carrier over the authenticated Remote channel. */
 export class RemoteTypertGateway implements RemoteTypertGatewayTarget {
   private frameTransfers?: boolean
+  private workspaceFeatures?: { binaryReads: boolean; downloads: WorkspaceDownloads }
   constructor(
     private readonly client: RemoteClientCore,
     private readonly compatibility?: SessionFormatCompatibility,
@@ -156,11 +162,23 @@ export class RemoteTypertGateway implements RemoteTypertGatewayTarget {
     // current Hosts reject even empty calls such as `llm/listProviders`.
     const rpcOptions: RemoteRpcOptions | undefined = endpoint === 'speech/transcribe'
       ? { timeoutMs: SPEECH_TRANSCRIBE_TIMEOUT_MS }
-      : undefined
+      : endpoint === 'session/list'
+        ? { timeoutMs: SESSION_LIST_TIMEOUT_MS }
+        : undefined
     const request = { endpoint, payload }
     const encoded = new TextEncoder().encode(JSON.stringify(request))
     let response: unknown
-    if (encoded.byteLength > DIRECT_REMOTE_CALL_BYTES) {
+    const office = foregroundOfficeRequest(endpoint, payload)
+    const completeRead = endpoint === 'workspaceFiles/readBytes' && isCompleteWorkspaceRead(payload)
+    const features = office || completeRead ? await this.getWorkspaceFeatures(signal) : undefined
+    if (office && features?.downloads.office) {
+      const value = await features.downloads.render({
+        sessionId: office.sessionId, path: office.path, signal, maxBytes: MAX_HARNESS_API_TRANSFER_BYTES,
+      }, office.namespace, 120_000)
+      response = { ok: true, value }
+    } else if (completeRead && features?.binaryReads) {
+      response = await this.readBinaryWorkspaceFile(payload, signal)
+    } else if (encoded.byteLength > DIRECT_REMOTE_CALL_BYTES) {
       response = await this.callTransferred(encoded, signal, rpcOptions)
     } else {
       try {
@@ -557,6 +575,50 @@ export class RemoteTypertGateway implements RemoteTypertGatewayTarget {
     await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }))
   }
 
+  private async getWorkspaceFeatures(signal: AbortSignal) {
+    if (!this.workspaceFeatures) {
+      const description = await this.client.rpc<unknown>('harness.transport.describe', {}, signal)
+      const capabilities = isRecord(description) && Array.isArray(description.capabilities) ? description.capabilities : []
+      this.workspaceFeatures = {
+        binaryReads: capabilities.includes(BINARY_WORKSPACE_READ_CAPABILITY),
+        downloads: new WorkspaceDownloads(this.client, capabilities),
+      }
+    }
+    return this.workspaceFeatures
+  }
+
+  private async readBinaryWorkspaceFile(payload: unknown, signal: AbortSignal): Promise<unknown> {
+    const descriptor = await this.client.rpc<unknown>('workspace.read.binary.open', { payload }, signal)
+    if (isRecord(descriptor) && descriptor.kind === 'inline') return descriptor.response
+    if (!isRecord(descriptor) || typeof descriptor.transferId !== 'string'
+      || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(descriptor.transferId)) {
+      throw new Error('Invalid binary workspace transfer descriptor.')
+    }
+    const { transferId, totalBytes, totalChunks, metadata } = descriptor
+    try {
+      if (descriptor.kind !== 'chunked' || !isRecord(metadata) || 'data' in metadata
+        || typeof totalBytes !== 'number' || !Number.isSafeInteger(totalBytes) || totalBytes < 1
+        || totalBytes > MAX_COMPLETE_WORKSPACE_READ_BYTES
+        || totalChunks !== Math.ceil(totalBytes / HARNESS_API_TRANSFER_CHUNK_BYTES)) {
+        throw new Error('Invalid binary workspace transfer descriptor.')
+      }
+      const data = new Uint8Array(totalBytes)
+      for (let index = 0; index < totalChunks; index += 1) {
+        const offset = index * HARNESS_API_TRANSFER_CHUNK_BYTES
+        const chunk = await this.client.rpc<unknown>('workspace.read.binary.chunk', { transferId, index }, signal)
+        if (!isRecord(chunk) || chunk.kind !== 'workspace.binary.chunk'
+          || chunk.transferId !== transferId || chunk.index !== index || !(chunk.data instanceof Uint8Array)
+          || chunk.data.byteLength !== Math.min(HARNESS_API_TRANSFER_CHUNK_BYTES, totalBytes - offset)) {
+          throw new Error('Invalid binary workspace transfer chunk.')
+        }
+        data.set(chunk.data, offset)
+      }
+      return { ok: true, value: { ...metadata, data } }
+    } finally {
+      await this.client.rpc('harness.remote.transfer.close', { transferId }).catch(() => undefined)
+    }
+  }
+
   private async callTransferred(encoded: Uint8Array, signal: AbortSignal, rpcOptions?: RemoteRpcOptions): Promise<unknown> {
     if (encoded.byteLength > MAX_HARNESS_API_TRANSFER_BYTES) {
       throw new Error('The Harness Remote request exceeds the transfer limit.')
@@ -737,25 +799,15 @@ function remoteFailure(failure: { code: string; message: string; details: Record
   })
 }
 
-function bytesToBase64(bytes: Uint8Array): string {
-  let binary = ''
-  for (let offset = 0; offset < bytes.byteLength; offset += 0x8000) {
-    binary += String.fromCharCode(...bytes.subarray(offset, Math.min(offset + 0x8000, bytes.byteLength)))
-  }
-  return btoa(binary)
-}
-
 function base64ToBytes(value: string): Uint8Array {
-  let binary: string
-  try {
-    binary = atob(value)
-  } catch {
-    throw new Error('The remote Host returned malformed Harness Remote transfer data.')
-  }
-  const bytes = new Uint8Array(binary.length)
-  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index)
-  if (bytesToBase64(bytes) !== value) throw new Error('The remote Host returned non-canonical Harness Remote transfer data.')
-  return bytes
+  return decodeCanonicalBase64(value, {
+    canonical: true,
+    createError: reason => new Error(
+      reason === 'invalid'
+        ? 'The remote Host returned malformed Harness Remote transfer data.'
+        : 'The remote Host returned non-canonical Harness Remote transfer data.',
+    ),
+  })
 }
 
 /** Restore binary fields after the JSON-only Remote carrier. */
@@ -763,6 +815,22 @@ function normalizeWorkspaceBinaryResult(endpoint: string, value: unknown): unkno
   if (!WORKSPACE_BINARY_ENDPOINTS.has(endpoint)) return value
   if (!isRecord(value) || typeof value.data !== 'string') return value
   return { ...value, data: base64ToBytes(value.data) }
+}
+
+// Only translate the exact scoped foreground call. Other Gateway options must reach the original endpoint.
+function foregroundOfficeRequest(endpoint: string, payload: unknown) {
+  if (endpoint !== 'officeKit/render' && endpoint !== 'officeToPdf/render') return
+  if (!isRecord(payload) || !isRecord(payload.args) || Object.keys(payload).length !== 1) return
+  const { workspaceFileScopeId, path, priority } = payload.args
+  if (Object.keys(payload.args).length !== 3 || priority !== 'foreground'
+    || typeof workspaceFileScopeId !== 'string' || typeof path !== 'string') return
+  return { sessionId: workspaceFileScopeId, path, namespace: endpoint === 'officeKit/render' ? 'officeKit' : 'officeToPdf' } as const
+}
+
+function isCompleteWorkspaceRead(payload: unknown): boolean {
+  if (!isRecord(payload) || !isRecord(payload.args)) return false
+  const { args } = payload
+  return !('range' in args || 'offset' in args || 'length' in args || (isRecord(args.options) && 'range' in args.options))
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

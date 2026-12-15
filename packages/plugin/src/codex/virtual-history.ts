@@ -1,5 +1,6 @@
-import { projectCodexModel, projectCodexThread } from '@dsh-remote/client-core'
-import type { CodexPermissionSnapshot } from '@dsh-remote/protocol'
+import { codexImagePath } from '@ds-harness-remote/protocol'
+import { projectCodexModel, projectCodexThread } from '@ds-harness-remote/client-core'
+import type { CodexPermissionSnapshot } from '@ds-harness-remote/protocol'
 import type { HarnessSessionGeneration } from '../harness-version.js'
 import {
   selectVirtualHistorySlice,
@@ -9,6 +10,7 @@ import {
   type VirtualHistoryTurnWindow,
 } from '../virtual-history-pagination.js'
 import { contentBlocks, toolOutputImageBlocks } from './codex-image-codec.js'
+import { redactDiagnosticText } from '../session-upstream-failure.js'
 import type { CodexModelSelection } from './virtual-catalog.js'
 import { modelSelection } from './virtual-catalog.js'
 import { turnEndReason } from './turn-end-reason.js'
@@ -52,6 +54,7 @@ export interface CodexNativeHistoryPage extends CodexPermissionSnapshot {
   nextTurn: number
   records: CodexNativeHistory['entries']
   hasMore: boolean
+  goalActive?: boolean
   activeTurnId?: string
 }
 
@@ -109,15 +112,13 @@ export function projectCodexNativeHistory(
   for (const rawTurn of array(thread.turns)) {
     const turn = record(rawTurn)
     const turnItems = array(turn.items).map(record)
-    const toolImages = turnItems.flatMap(toolOutputImageBlocks)
-    let imageOwner = -1
-    for (let index = 0;index < turnItems.length;index += 1) {
-      if (turnItems[index]!.type === 'agentMessage') imageOwner = index
-    }
+    const toolImages: JsonRecord[] = []
+    let finalReply: unknown[] | undefined
     turnNumber += 1
     const turnActive = isActiveCodexTurn(turn)
+    const nativeTurnId = typeof turn.id === 'string' && turn.id.length > 0 ? turn.id : undefined
     const time = normalizeTime(turn.createdAt) || normalizeTime(turn.startedAt) || normalizeTime(thread.createdAt) || Date.now()
-    append('turn/start', { turn: turnNumber }, time)
+    append('turn/start', { turn: turnNumber, ...(nativeTurnId === undefined ? {} : { nativeTurnId }) }, time)
     append('step/start', { turn: turnNumber, step: 1 }, time)
     for (let itemIndex = 0;itemIndex < turnItems.length;itemIndex += 1) {
       const item = turnItems[itemIndex]!
@@ -137,9 +138,16 @@ export function projectCodexNativeHistory(
         undefined,
         selection,
         sessionId,
-        itemIndex === imageOwner ? toolImages : [],
-        cacheToolImages,
+        [],
+        images => {
+          toolImages.push(...images)
+          cacheToolImages?.(images)
+        },
       )) {
+        if (item.type === 'agentMessage' && event.type === 'assistant/message') {
+          const content = record(record(event.data).message).content
+          if (Array.isArray(content)) finalReply = content
+        }
         const eventSeq = append(
           event.type,
           event.type === 'assistant/message' && typeof turn.id === 'string'
@@ -152,10 +160,14 @@ export function projectCodexNativeHistory(
         if (event.type === 'tool/call') toolCallSeq = eventSeq
       }
     }
+    // Promote the already projected blocks so the tool and final reply share
+    // attachment IDs and the Host never decodes a second copy of the image.
+    finalReply?.push(...toolImages)
     if (turnActive) continue
     append('step/end', { turn: turnNumber, step: 1 }, normalizeTime(turn.updatedAt) || normalizeTime(turn.completedAt) || time)
     append('turn/end', {
       turn: turnNumber,
+      ...(nativeTurnId === undefined ? {} : { nativeTurnId }),
       reason: turnEndReason(turn),
     }, normalizeTime(turn.updatedAt) || normalizeTime(turn.completedAt) || time)
   }
@@ -359,19 +371,22 @@ export function itemEvents(
       toolResultEvent(item, turn, step, id, toolResultText(item, type, text), sessionId, cacheToolImages),
     ]
   }
-  if (type === 'error') return [{
-    type: 'assistant/message',
-    data: {
-      turn,
-      step,
-      message: {
-        id,
-        role: 'assistant',
-        content: [{ type: 'text', text: text ?? 'CodeX reported an error.' }],
-        source: { kind: 'model', provider: effectiveSelection.provider, model: effectiveSelection.model },
+  if (type === 'error') {
+    const safeText = text === undefined ? undefined : redactDiagnosticText(text)
+    return [{
+      type: 'assistant/message',
+      data: {
+        turn,
+        step,
+        message: {
+          id,
+          role: 'assistant',
+          content: [{ type: 'text', text: safeText && safeText.length > 0 ? safeText : 'CodeX reported an error.' }],
+          source: { kind: 'model', provider: effectiveSelection.provider, model: effectiveSelection.model },
+        },
       },
-    },
-  }]
+    }]
+  }
   return []
 }
 
@@ -383,11 +398,8 @@ function messageContent(
 ): JsonRecord[] {
   const source = item.content ?? item.input
   const blocks = contentBlocks(source, attachmentSeed)
-  const images = contentBlocks(supplementalImages, `${attachmentSeed}:tool-output`)
-  if (blocks.length > 0 || images.length > 0) {
-    return [...(blocks.length > 0 ? blocks : [{ type: 'text', text: fallbackText ?? '' }]), ...images]
-  }
-  return [{ type: 'text', text: fallbackText ?? '' }]
+  if (!blocks.length) blocks.push({ type: 'text', text: fallbackText ?? '' })
+  return [...blocks, ...supplementalImages]
 }
 
 export function toolResultEvent(
@@ -399,9 +411,12 @@ export function toolResultEvent(
   sessionId?: string,
   cacheToolImages?: (images: JsonRecord[]) => void,
 ): ProjectedNativeEvent {
-  const images = sessionId === undefined ? [] : contentBlocks(toolOutputImageBlocks(item), `${sessionId}:${id}:result`)
+  const images = sessionId === undefined ? [] : toolOutputImageBlocks(item, `${sessionId}:${id}:result`)
   if (images.length > 0) cacheToolImages?.(images)
-  const imageReferences = images.map(image => ({ type: 'image', attachment: image.attachment }))
+  const workspacePath = images.length ? undefined : codexImagePath(item)
+  const imageReferences = workspacePath === undefined
+    ? images.map(image => ({ type: 'image', attachment: image.attachment }))
+    : [{ type: 'image', workspacePath }]
   const type = string(item.type) ?? 'unknown'
   return {
     type: 'tool/result',

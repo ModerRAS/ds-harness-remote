@@ -4,41 +4,37 @@ import type { LocaleKey, Translate } from './client-locale.js'
 import { en, localeNamespace, ru, uk, zh } from './client-locale.js'
 import { createRemoteSessionHeaderAction } from './client/header.js'
 import { useAccountVerification } from './client/account-verification.js'
-import { unwrapControlResult } from './client/control-result.js'
+import { ControlRouteUnavailableError, unwrapControlResult } from './client/control-result.js'
 import { pendingWorkspaceSelectionKey, storedWorkspaceSelection, workspacesReady } from './client/navigation.js'
 import { connectedProgress, connectionErrorMessage, messageOf } from './client/presentation.js'
+import { installRemoteHostMentionSource, type InputTriggersServiceLike } from './client/host-mention.js'
 import { createRemoteProgressView, runConnectHostProgress } from './client/progress.js'
 import { createRemotePluginOptions } from './client/settings.js'
 import { installStyle, installTerminalAvailabilityNotice } from './client/shell.js'
 import type {
   ClientReact,
   ControlResult,
-  FileViewerClientServiceLike,
   PortalRenderer,
   RemoteConnectionProgress,
   RemoteDevice,
   RemoteStatus,
+  RemoteToolsPreference,
   RemoteWorkspaceSelection,
   SessionsClientServiceLike,
   SidebarEntryPreference,
-  SidebarEntryStyle,
   UiWorkspaceClientServiceLike,
   WorkspacesClientServiceLike,
 } from './client/types.js'
 import { createRemoteWorkspaceAction } from './client/workspaces.js'
 import { CONTROL_RPC_PREFIX, STATUS_STREAM_PATH } from './control-route.js'
 import { createPluginRouteCatalogGuard, createPluginRouteFetch } from './plugin-route-client.js'
-import {
-  createRemoteFileContentProvider,
-  REMOTE_FILE_SAVE_AS_MAX_BYTES,
-  remoteFileSaveAsMaxBytes,
-  shouldAllowRemoteFileSaveAs,
-  shouldUseRemoteFileViewer,
-} from './remote-file-content-provider.js'
+import { DEFAULT_SIDEBAR_ENTRY, type SidebarEntryStyle } from './sidebar-entry.js'
 import type { StatusFeed } from './status-stream.js'
 import { createStatusFeed } from './status-stream.js'
+import { installWorkspaceDownload, type WorkspaceDownloadMenus } from './client/workspace-download.js'
 import { installMessageFilePreview, type MessageFileConversation, type MessageFileSidebar } from './client/message-file-preview.js'
 import { subscribeRemoteRecovery } from './client-recovery.js'
+import { hostcPageCookie } from './dsh-web-page.js'
 
 declare global {
   interface Window {
@@ -56,16 +52,15 @@ const clientModuleId = typeof DSH_REMOTE_CLIENT_MODULE_ID === 'string'
   : 'ds-harness-remote'
 const controlRouteBackoffStepsMs = [1_000, 2_000, 5_000, 10_000, 30_000] as const
 
-class ControlRouteUnavailableError extends Error {
-  constructor(message: string) {
-    super(message)
-    this.name = 'ControlRouteUnavailableError'
-  }
-}
-
 // Install before ModuleLoader activation and React rendering: other plugins may
 // fetch their roster as soon as their own apply() runs.
-const isHostcTunnel = /\.(?:hostc|tun|tun-test)\.4ba\.io\.?$/.test(window.location?.hostname ?? '')
+const isHostcTunnel = (() => {
+  try {
+    return document.cookie.split(';').some(cookie => cookie.trim() === hostcPageCookie)
+  } catch {
+    return false
+  }
+})()
 const originalPluginFetch = window.fetch
 const lanOrigin = window.location?.protocol === 'http:' && /^(?:[\d.]+|\[[0-9a-f:]+\])$/i.test(window.location.hostname)
 let verifiedLanOrigin = false
@@ -95,7 +90,7 @@ function controlRouteUnavailableStatus(): RemoteStatus {
     controlUnavailable: true,
     connected: false,
     transport: 'Disconnected',
-    remoteFeatures: { commandList: false, fileViewer: false, terminal: false, codex: false, pluginRoute: false, cursor: false, antigravity: false, pi: false, opencode: false },
+    remoteFeatures: { commandList: false, terminal: false, codex: false, pluginRoute: false, cursor: false, antigravity: false, pi: false, opencode: false },
     hostAuthorizationAvailable: false,
   }
 }
@@ -114,7 +109,7 @@ window.__ModuleLoader__.load({
         return undefined
       }
     })()
-    const RemotePluginOptions = createRemotePluginOptions(React)
+    const RemotePluginOptions = createRemotePluginOptions(React, portal)
     // Detail-page action beside the official Uninstall/Enable controls. The
     // 0.2.2 bundle page renders the official README before the configuration
     // section, so this jumps straight to the Remote card instead of requiring a
@@ -378,7 +373,7 @@ window.__ModuleLoader__.load({
       }
       // Entry style shared by the settings page and the sidebar entry, so the
       // toggle moves the entry without a reload.
-      let sidebarEntryStyle: SidebarEntryStyle = 'standard'
+      let sidebarEntryStyle: SidebarEntryStyle = DEFAULT_SIDEBAR_ENTRY
       const sidebarEntryListeners = new Set<() => void>()
       const sidebarEntry: SidebarEntryPreference = {
         read: () => sidebarEntryStyle,
@@ -390,6 +385,20 @@ window.__ModuleLoader__.load({
           if (style === sidebarEntryStyle) return
           sidebarEntryStyle = style
           for (const listener of sidebarEntryListeners) listener()
+        },
+      }
+      let remoteToolsEnabled: boolean | undefined
+      const remoteToolsListeners = new Set<() => void>()
+      const remoteTools: RemoteToolsPreference = {
+        read: () => remoteToolsEnabled,
+        subscribe: (listener) => {
+          remoteToolsListeners.add(listener)
+          return () => { remoteToolsListeners.delete(listener) }
+        },
+        publish: (enabled) => {
+          if (enabled === remoteToolsEnabled) return
+          remoteToolsEnabled = enabled
+          for (const listener of [...remoteToolsListeners]) listener()
         },
       }
       let controlRouteRetryAfter = 0
@@ -432,16 +441,12 @@ window.__ModuleLoader__.load({
           'ds-harness-remote: attachment upload carrier')
       })
       ctx.effect(() => () => statusFeed.close(), 'ds-harness-remote: status stream')
-      ctx.effect(() => {
-        const unsubscribe = statusFeed.subscribe(status => {
-          document.documentElement.classList.toggle('dshRemoteBrowserUnavailable', status.mode === 'remote')
-        })
-        return () => {
-          unsubscribe()
-          document.documentElement.classList.remove('dshRemoteBrowserUnavailable')
-        }
-      }, 'ds-harness-remote: hide local browser entry in remote mode')
       ctx.effect(() => subscribeRemoteRecovery(statusFeed, () => ctx.connection.reconnect?.()), 'ds-harness-remote: carrier recovery')
+      if (!isHostcTunnel) ctx.inject(['contextMenus'], menuContext => {
+        const menus = menuContext.get<WorkspaceDownloadMenus>('contextMenus')
+        if (typeof menus?.register !== 'function') return
+        menuContext.effect(() => installWorkspaceDownload(menus, statusFeed, control, t), 'ds-harness-remote: stream original files')
+      })
       ctx.inject(['uiConversation', 'sidebarRight'], previewContext => {
         const conversation = previewContext.get<MessageFileConversation>('uiConversation')
         const sidebar = previewContext.get<MessageFileSidebar>('sidebarRight')
@@ -519,38 +524,6 @@ window.__ModuleLoader__.load({
           unsubscribeSessions?.()
         }
       }, 'ds-harness-remote: resume selected workspace')
-      ctx.inject(['fileViewer'], fileViewerContext => {
-        const viewer = fileViewerContext.get<FileViewerClientServiceLike>('fileViewer')
-        if (viewer === undefined) return
-        fileViewerContext.effect(() => {
-          let unregister: (() => void) | undefined
-          let latestSaveAsAllowed = false
-          let latestSaveAsMaxBytes = REMOTE_FILE_SAVE_AS_MAX_BYTES
-          // The pushed status decides whether the remote content provider stays
-          // registered; an unreadable status keeps the last known registration
-          // and remote calls still fail closed at the authenticated Host bridge.
-          const unsubscribe = statusFeed.subscribe(status => {
-            const supported = shouldUseRemoteFileViewer(status)
-            latestSaveAsAllowed = shouldAllowRemoteFileSaveAs(status)
-            latestSaveAsMaxBytes = remoteFileSaveAsMaxBytes(status)
-            if (supported && unregister === undefined) {
-              unregister = viewer.registerContentProvider(createRemoteFileContentProvider(
-                (endpoint, payload) => control(endpoint, payload),
-                { saveAsAllowed: () => latestSaveAsAllowed, saveAsMaxBytes: () => latestSaveAsMaxBytes },
-              ))
-            } else if (!supported && unregister !== undefined) {
-              unregister()
-              unregister = undefined
-              latestSaveAsAllowed = false
-              latestSaveAsMaxBytes = REMOTE_FILE_SAVE_AS_MAX_BYTES
-            }
-          })
-          return () => {
-            unsubscribe()
-            unregister?.()
-          }
-        }, 'ds-harness-remote: remote file viewer provider')
-      })
       // Add Remote Hosts as an @ mention source through Harness' input-trigger
       // service. The source owns only discovery and target switching; it never
       // serializes a host into the prompt or writes session state.
@@ -568,68 +541,19 @@ window.__ModuleLoader__.load({
       }, React.createElement('rect', { x: 1.5, y: 2.5, width: 13, height: 9, rx: 1.5 }),
         React.createElement('path', { d: 'M5 14h6M8 11.5v2.5' }))
       ctx.inject(['inputTriggers'], inputContext => {
-        const hostCache = new Map<string, RemoteDevice>()
         inputContext.effect(() => {
-          const inputTriggers = (inputContext as unknown as { inputTriggers: { registerSource(source: unknown): () => void } }).inputTriggers
-          const source = {
-            trigger: '@',
-            name: '主机',
-            order: -20,
-            showGroupTitle: true,
-            candidates: async (_session: unknown, request: { query: string; signal: AbortSignal }) => {
-              const settings = await control<{ config?: { remoteTools?: { enabled?: boolean } } }>('settings.get').catch(() => undefined)
-              // A missing/failed settings route is expected on older Hosts. Only
-              // an explicit disabled value should suppress the device candidates.
-              if (settings?.config?.remoteTools?.enabled === false) return []
-              const devices = await control<RemoteDevice[]>('devices').catch(() => [])
-              const query = request.query.trim().toLocaleLowerCase()
-              return devices
-                .filter(device => device.online && (query === '' || `${device.name} ${device.deviceId}`.toLocaleLowerCase().includes(query)))
-                .map(device => {
-                  hostCache.set(device.name, device)
-                  return {
-                  name: device.name,
-                  label: device.name,
-                  description: t('remoteHostMention', { platform: device.platform }),
-                  icon: RemoteMentionIcon,
-                  value: JSON.stringify({ deviceId: device.deviceId, label: device.name, platform: device.platform }),
-                  }
-                })
-            },
-            onPick: (pick: { candidate: { label?: string; name: string; value: string } }) => {
-              // Use the selected candidate's identity, never the name-keyed UI
-              // cache: multiple Hosts can have the same display name.
-              const host = JSON.parse(pick.candidate.value) as { deviceId: string; label: string }
-              return { text: `@${host.label} (Remote hostId=${JSON.stringify(host.deviceId)}) ` }
-            },
-          }
-          const stopHostFileOpen = (event: Event): void => {
-            const target = event.target instanceof Element
-              ? event.target.closest('button,[role=\"button\"],a') ?? event.target
-              : undefined
-            if (!(target instanceof Element)) return
-            const text = target.textContent?.trim().replace(/^@/, '') ?? ''
-            const device = hostCache.get(text)
-            if (!device) return
-            event.preventDefault()
-            event.stopImmediatePropagation()
-            let invocation = `@${device.name}`
-            let container: Element | null = target
-            for (let depth = 0; depth < 20 && container !== null; depth += 1) {
-              const candidate = container.textContent?.trim() ?? ''
-              if (candidate.includes(device.name) && candidate.length > invocation.length && candidate.length < 4000) invocation = candidate
-              container = container.parentElement
-            }
-            window.dispatchEvent(new CustomEvent('dsh-remote-host-reference', {
-              detail: { label: device.name, platform: device.platform, deviceId: device.deviceId, invocation },
-            }))
-          }
-          document.addEventListener('click', stopHostFileOpen, true)
-          const unregister = inputTriggers.registerSource(source)
-          return () => {
-            document.removeEventListener('click', stopHostFileOpen, true)
-            unregister()
-          }
+          const inputTriggers = inputContext.get<InputTriggersServiceLike>('inputTriggers')
+            ?? (inputContext as unknown as { inputTriggers?: InputTriggersServiceLike }).inputTriggers
+          if (typeof inputTriggers?.registerSource !== 'function') return () => {}
+          return installRemoteHostMentionSource({
+            inputTriggers,
+            control,
+            statusFeed,
+            remoteTools,
+            t,
+            icon: RemoteMentionIcon,
+            isHostcTunnel,
+          })
         }, 'ds-harness-remote: host mention source')
       })
       ctx.effect(() => ctx.locale.register(localeNamespace, { zh, en, ru, uk }), 'ds-harness-remote: dictionaries')
@@ -638,7 +562,7 @@ window.__ModuleLoader__.load({
       if (isHostcTunnel) {
         const linkProps = { target: '_blank', rel: 'noopener noreferrer' }
         const dismissedKey = 'ds-harness-remote.web-footer.dismissed'
-        const dismissedCookie = '__Secure-dsh-remote-web-footer-dismissed=1'
+        const dismissedCookie = '__Host-dsh-remote-web-footer-dismissed=1'
         const dismissalSeconds = 3 * 24 * 60 * 60
         function WebFooter(): unknown {
           const [dismissed, setDismissed] = React.useState(() => {
@@ -655,7 +579,7 @@ window.__ModuleLoader__.load({
           const dismiss = (): void => {
             setDismissed(true)
             try {
-              document.cookie = `${dismissedCookie}; Domain=4ba.io; Path=/; Max-Age=${dismissalSeconds}; Secure; SameSite=Strict`
+              document.cookie = `${dismissedCookie}; Path=/; Max-Age=${dismissalSeconds}; Secure; SameSite=Strict`
             } catch { /* Fall back to this tunnel's local storage. */ }
             try { window.localStorage.setItem(dismissedKey, String(Date.now() + dismissalSeconds * 1000)) }
             catch { /* Storage is optional for dismissal in the current page. */ }
@@ -718,6 +642,7 @@ window.__ModuleLoader__.load({
           onSignIn: openRemote,
           preferredQrProvider: ctx.locale.getLocale().active === 'zh' ? 'zhihu' : 'github',
           sidebarEntry,
+          remoteTools,
         }),
       }, RemotePluginOptions))
       // Bundle-scoped: installed-bundle details resolve configuration by
@@ -732,6 +657,7 @@ window.__ModuleLoader__.load({
           onSignIn: openRemote,
           preferredQrProvider: ctx.locale.getLocale().active === 'zh' ? 'zhihu' : 'github',
           sidebarEntry,
+          remoteTools,
         }),
       }, RemotePluginOptions))
       // Top-of-page shortcut to the configuration card. Reused on a bundle's

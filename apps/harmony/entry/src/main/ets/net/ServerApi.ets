@@ -1,10 +1,11 @@
 import { http } from '@kit.NetworkKit';
+import { url } from '@kit.ArkTS';
 import { bundleManager } from '@kit.AbilityKit';
 import { jsonStr, jsonNum, jsonBool, jsonArr, asArray, asRecord } from '../protocol/Types';
 import { AccountLoginResult, TokenPair, RemoteHostDevice, AuthorizedPeerDevice, DeviceIdentity } from '../model/Types';
 
 /** Fallback when the bundle info cannot be read; must match AppScope/app.json5. */
-const CLIENT_VERSION_FALLBACK: string = '0.6.9';
+const CLIENT_VERSION_FALLBACK: string = '0.6.11';
 
 let clientVersionValue: string = CLIENT_VERSION_FALLBACK;
 
@@ -162,6 +163,17 @@ export function normalizeServerUrl(input: string): string {
     throw new Error('服务器地址必须使用 https');
   }
   return `${scheme}://${hostPort}${pathPart}`;
+}
+
+export function isGatewayOrigin(server: string, candidate: string): boolean {
+  if (candidate === '') return false;
+  try {
+    const parsed = url.URL.parseURL(candidate);
+    return parsed.origin === candidate && parsed.port !== '0' &&
+      (parsed.protocol === 'https:' || (parsed.protocol === 'http:' && candidate === server));
+  } catch {
+    return false;
+  }
 }
 
 export function websocketUrl(baseUrl: string): string {
@@ -469,15 +481,42 @@ export class RemoteServerApi {
     return peer;
   }
 
-  /**
-   * 拉取本连接的短期 ICE 配置（STUN/TURN）。
-   * 直连（lan/p2p/turn）的前提就是这个接口能返回 iceServers；返回空数组说明服务端没配 TURN。
-   */
-  async iceServersJson(connectionId: string): Promise<string> {
+  async discoverHostGateway(hostId: string): Promise<string> {
+    let text: string;
+    try {
+      text = await this.requestText('/api/v1/routing/hosts/' + encodeURIComponent(hostId), 'GET', undefined, this.requireToken());
+    } catch (error) {
+      if (error instanceof RemoteApiError && error.status === 404 &&
+        ['NOT_FOUND', 'METHOD_NOT_FOUND', 'REQUEST_FAILED', 'INVALID_MESSAGE'].includes(error.code)) return this.baseUrl;
+      throw error as Error;
+    }
+    let route: Record<string, Object> | undefined;
+    try {
+      route = asRecord(JSON.parse(text) as Object);
+    } catch {
+      throw new RemoteApiError('INVALID_MESSAGE', 'Invalid Host gateway response.', 0);
+    }
+    if (route === undefined) throw new RemoteApiError('INVALID_MESSAGE', 'Invalid Host gateway response.', 0);
+    const lane = jsonStr(route, 'lane', '');
+    const id = route['gatewayId'];
+    const api = route['apiBaseUrl'];
+    const ws = route['deviceWsUrl'];
+    if (lane === 'standard' && id === undefined && ws === undefined && (api === undefined || api === this.baseUrl)) {
+      return this.baseUrl;
+    }
+    if ((lane !== 'standard' && lane !== 'pro') ||
+      (id !== undefined && (lane !== 'standard' || typeof id !== 'string' || id.trim() === '')) ||
+      typeof api !== 'string' || !isGatewayOrigin(this.baseUrl, api) || ws !== websocketUrl(api)) {
+      throw new RemoteApiError('INVALID_MESSAGE', 'Unexpected Host gateway endpoint.', 0);
+    }
+    return api;
+  }
+
+  async iceServersJson(connectionId: string, gateway: string = this.baseUrl): Promise<string> {
     const token = this.requireToken();
     const text: string = await this.requestText(
       `/api/v1/turn/credentials?connection_id=${encodeURIComponent(connectionId)}`,
-      'GET', undefined, token);
+      'GET', undefined, token, gateway);
     const root: Object = JSON.parse(text) as Object;
     const record: Record<string, Object> | undefined = asRecord(root);
     const servers: Object[] | undefined = record !== undefined ? asArray(record['iceServers']) : undefined;
@@ -507,7 +546,7 @@ export class RemoteServerApi {
   }
 
   private async requestText(path: string, method: string, body: string | undefined,
-    bearer: string | undefined): Promise<string> {
+    bearer: string | undefined, origin: string = this.baseUrl): Promise<string> {
     const client = http.createHttp();
     try {
       const header: Record<string, string> = {
@@ -533,11 +572,11 @@ export class RemoteServerApi {
         connectTimeout: this.timeoutMs,
         readTimeout: this.timeoutMs
       };
-      const resp = await client.request(`${this.baseUrl}${path}`, options);
+      const resp = await client.request(`${origin}${path}`, options);
       const text = typeof resp.result === 'string' ? resp.result : '';
       const status = resp.responseCode;
       if (status < 200 || status >= 300) {
-        throw this.mapError(text, status);
+        throw this.mapError(text, status, path);
       }
       return text;
     } catch (e) {
@@ -550,7 +589,7 @@ export class RemoteServerApi {
     }
   }
 
-  private mapError(text: string, status: number): RemoteApiError {
+  private mapError(text: string, status: number, path: string): RemoteApiError {
     let detail = 'The server rejected the request.';
     let serverCode = '';
     let serverMessage = '';
@@ -580,7 +619,7 @@ export class RemoteServerApi {
       } else if (status === 403) {
         code = 'AUTH_REQUIRED';
       } else if (status === 404) {
-        code = 'DEVICE_NOT_FOUND';
+        code = path.startsWith('/api/v1/routing/') ? 'NOT_FOUND' : 'DEVICE_NOT_FOUND';
       } else if (status === 409) {
         code = 'DEVICE_OWNERSHIP_REQUIRED';
       } else if (status === 429) {

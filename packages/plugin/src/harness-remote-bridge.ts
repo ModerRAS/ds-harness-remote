@@ -1,5 +1,7 @@
+import { tmpFileRoot } from './tmp-file-root.js'
+import { WorkspaceDownloadPeer } from './workspace-download-peer.js'
+import { workspaceUploadMaxBytes } from './workspace-transfer-limits.js'
 import { compactHistory } from './compact-history.js'
-import { OutlineRecordCache, readSessionBodies, readSessionOutline } from './session-outline.js'
 import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { lstat, realpath, stat } from 'node:fs/promises'
@@ -15,34 +17,52 @@ import type {
   HarnessRemoteFrameData,
   HarnessRemoteStreamClosedData,
   HarnessRemoteStreamOpenParams,
-} from '@dsh-remote/protocol'
+} from '@ds-harness-remote/protocol'
 import {
   createEvent,
   encodeMessage,
+  followTailSnapshot,
   HARNESS_API_TRANSFER_CHUNK_BYTES,
   MAX_ACTIVE_TRANSFERS_PER_DIRECTION,
-  MAX_ALPHA_STREAMS_PER_CONNECTION,
   MAX_HARNESS_API_TRANSFER_BYTES,
+  MAX_COMPLETE_WORKSPACE_READ_BYTES,
   MAX_SECURE_MESSAGE_BYTES,
-  TRANSFER_IDLE_MS,
-  followTailSnapshot,
   resumeFollowSnapshot,
+  sessionListArchivedFilters,
+  TRANSFER_IDLE_MS,
   type FollowResume,
-} from '@dsh-remote/protocol'
+  type WorkspaceGitTurnOutcome,
+} from '@ds-harness-remote/protocol'
 import { z } from 'zod'
 import { TerminalPolicy, TERMINAL_CALLS, TERMINAL_STREAMS } from './terminal-policy.js'
-import { harnessSessionGeneration } from './harness-version.js'
+import { harnessSessionGeneration, hasModelsNamespace } from './harness-version.js'
 import type { SafeLogger } from './logging.js'
-import { ensureHostWorkspaceDirectory, listRemoteDirectory } from './remote-directory-browser.js'
+import { createHostChildDirectory, ensureHostWorkspaceDirectory, listRemoteDirectory } from './remote-directory-browser.js'
+import { assertAllowedWorkspacePath, inspectWorkspacePath } from './workspace-path-guard.js'
 import { RpcError } from './rpc-router.js'
 import { workspaceFileFailure, workspaceFileFailureReason } from './safe-error.js'
 import type { LocalTypertGateway, TypertRpcResult } from './typert-gateway-contract.js'
+import { MOVED_UNARY_ENDPOINTS } from './typert-unary-compat.js'
 import { isMessageFilePath, MessageFileAttachments, type MessageFileAttachment } from './message-file-attachment.js'
 import { MessageFileJournal } from './message-file-journal.js'
+import { HarnessSessionCatalog, isFullSessionListPayload } from './harness-session-catalog.js'
+import { OutlineRecordCache, readSessionBodies, readSessionOutline } from './session-outline.js'
 import { CodexWorkspaceBridge } from './codex-workspace-bridge.js'
 import { BOT_REMOTE_OPERATION_SET, sanitizeBotRequestBody, sanitizeBotResponseJson } from './plugin-route-bridge.js'
-import { HarnessSessionCatalog, isFullSessionListPayload } from './session-list-cache.js'
-import { compareVersions } from './version-compare.js'
+import { createTransferSchemas, PeerTransferStore } from './virtual-peer-transfer.js'
+import { extractSessionIdFromGatewayPayload } from './session-history-cache.js'
+import {
+  countSessionListRows,
+  filterSessionListProjections,
+  isDefaultSessionListPayload,
+  readArchivedSessionIdsSafe,
+  type HostSessionListCache,
+  type ReadArchivedSessionIds,
+  type SessionListLookupResult,
+} from './session-list-cache.js'
+import { raceTurnStarting, type TurnDiffLifecycleObserver } from './workspace-turn-diff.js'
+
+export { filterSessionListProjections } from './session-list-cache.js'
 
 type PublishRemoteFrame = (
   event: 'harness.remote.frame' | 'harness.remote.stream.closed',
@@ -53,29 +73,18 @@ interface ActiveRemoteStream {
   controller: AbortController
 }
 
-interface IncomingTransfer {
-  totalBytes: number
-  totalChunks: number
-  chunks: Uint8Array[]
-  receivedBytes: number
-  touchedAt: number
-}
-
-interface OutgoingTransfer {
-  bytes: Uint8Array
-  totalChunks: number
-  nextIndex: number
-  touchedAt: number
-  finish?: (error?: Error) => void
-}
-
 const endpointSchema = z.string().min(1).max(128).regex(/^(?:\$events(?:\/result)?|[A-Za-z0-9_$.-]+\/[A-Za-z0-9_$.-]+)$/)
-const callSchema = z.object({ endpoint: endpointSchema, payload: z.unknown() }).strict()
+const archivedFilterSchema = z.enum(sessionListArchivedFilters)
 const cardActionSchema = z.object({ args: z.object({
   agentId: z.string().min(1).max(4096),
   cardId: z.string().min(1).max(4096),
   verb: z.enum(['enable', 'dismiss']),
 }).strict() }).strict()
+const callSchema = z.object({
+  endpoint: endpointSchema,
+  payload: z.unknown(),
+  archivedFilter: archivedFilterSchema.optional(),
+}).strict()
 const streamOpenSchema = z.object({
   streamId: z.string().min(1).max(128),
   endpoint: endpointSchema,
@@ -101,21 +110,12 @@ const commandExecuteArgsSchema = z.object({
   }
 })
 const commandExecutePayloadSchema = z.object({ args: commandExecuteArgsSchema }).strict()
-const transferOpenSchema = z.object({
-  transferId: z.string().uuid(),
-  totalBytes: z.number().int().positive().max(MAX_HARNESS_API_TRANSFER_BYTES),
-  totalChunks: z.number().int().positive(),
-}).strict()
-const transferChunkSchema = z.object({
-  transferId: z.string().uuid(),
-  index: z.number().int().nonnegative(),
-  data: z.string().min(1),
-}).strict()
-const transferIdSchema = z.object({ transferId: z.string().uuid() }).strict()
-const transferReadSchema = z.object({
-  transferId: z.string().uuid(),
-  index: z.number().int().nonnegative(),
-}).strict()
+const {
+  open: transferOpenSchema,
+  chunk: transferChunkSchema,
+  id: transferIdSchema,
+  read: transferReadSchema,
+} = createTransferSchemas(MAX_HARNESS_API_TRANSFER_BYTES)
 const directoryListSchema = z.object({
   path: z.string().min(1).max(4096).optional(),
 }).strict()
@@ -129,13 +129,38 @@ const workspaceSearchPayloadSchema = z.object({ args: z.object({
   }).strict(),
 }).strict() }).strict()
 
-const MAX_ACTIVE_STREAMS = MAX_ALPHA_STREAMS_PER_CONNECTION
+const MAX_ACTIVE_STREAMS = 64
 const MAX_ACTIVE_TRANSFERS = MAX_ACTIVE_TRANSFERS_PER_DIRECTION
-const INLINE_TRANSFER_RESPONSE_BYTES = 2 * 1024 * 1024
 const DEFAULT_CALL_TIMEOUT_MS = 60_000
-const SPEECH_TRANSCRIBE_TIMEOUT_MS = 3 * 60_000
 /** The creating Peer's session index can lag the commit by one tick. */
 const CREATED_SESSION_LIST_RETRY_MS = 80
+const SPEECH_TRANSCRIBE_TIMEOUT_MS = 3 * 60_000
+const COMMAND_EXECUTE_TIMEOUT_MS = 30 * 60_000
+const SESSION_LIST_INVALIDATING_ENDPOINTS = new Set([
+  'session/create',
+  'session/fork',
+  'session/rename',
+  'session/prompt',
+  'session/cancel',
+  'session/selectModel',
+  'session/selectPermission',
+  'session/initializeDefaultModel',
+  'models/initializeDefaultModel',
+  'agentPresets/select',
+  'agentTeams/setEnabled',
+  'commands/execute',
+  'workspace/archiveSession',
+  'workspace/unarchiveSession',
+  'workspace/delete',
+  'workspace/pinSession',
+  'workspace/unpinSession',
+])
+const SESSION_LIST_INVALIDATING_EVENTS = new Set([
+  'api-session/added',
+  'api-session/removed',
+  'api-session/status',
+  'api-session/updated',
+])
 
 const core03Calls = [
   'actionCards/act',
@@ -159,6 +184,7 @@ export const HARNESS_REMOTE_ALLOWLIST = [
   'agentPresets/list',
   'agentPresets/read',
   'agentPresets/select',
+  'agentTeams/setEnabled',
   'commands/execute',
   'commands/list',
   'cotTranslation/limits',
@@ -167,6 +193,9 @@ export const HARNESS_REMOTE_ALLOWLIST = [
   'credentials/set',
   'credentials/unset',
   'directoryPicker/list',
+  'directoryPicker/createDirectory',
+  'desktopFiles/applications',
+  'desktopFiles/canOpen',
   'deviceHub/list',
   'deviceHub/presence',
   'deviceHub/requestLogout',
@@ -188,6 +217,8 @@ export const HARNESS_REMOTE_ALLOWLIST = [
   'messageFeedback/delete',
   'messageFeedback/list',
   'messageFeedback/put',
+  'models/catalog',
+  'models/initializeDefaultModel',
   'pluginInventory/list',
   'pluginManager/listBundles',
   'pluginManager/listPlugins',
@@ -237,6 +268,7 @@ export const HARNESS_REMOTE_ALLOWLIST = [
   'settings/update',
   'skills/list',
   'subagents/interruptByParent',
+  'subagents/interruptByUser',
   'subagents/list',
   'subagents/prompt',
   'userQuestions/answer',
@@ -281,6 +313,7 @@ export const WORKSPACE_FILE_READ_ENDPOINTS = new Set([
   'workspaceFiles/read',
   'workspaceFiles/readBytes',
   'workspaceFiles/readAll',
+  'workspaceFiles/readRelated',
   'workspaceFiles/stat',
 ])
 
@@ -289,7 +322,16 @@ const OFFICE_RENDER_ENDPOINTS = new Set([
   'officeKit/render',
 ])
 
-const OFFICE_FALLBACK_ENDPOINT: ReadonlyMap<string, string> = new Map([
+/**
+ * Endpoint aliases accepted by different Host generations. A call switches to
+ * the alias only when the primary endpoint is reported as unavailable, so
+ * business errors keep their original meaning.
+ */
+const COMPATIBLE_ENDPOINT_FALLBACKS: ReadonlyMap<string, string> = new Map([
+  ['session/modelCatalog', 'models/catalog'],
+  ['models/catalog', 'session/modelCatalog'],
+  ['session/workspacePathApplications', 'desktopFiles/applications'],
+  ['desktopFiles/applications', 'session/workspacePathApplications'],
   ['officeKit/generation', 'officeToPdf/generation'],
   ['officeToPdf/generation', 'officeKit/generation'],
   ['officeKit/render', 'officeToPdf/render'],
@@ -370,9 +412,20 @@ export interface HarnessForwardedEventsObserver {
 export class HarnessRemoteBridge {
   compactHistoryEnabled = false
   private readonly lifetime = new AbortController()
+  readonly workspaceDownloads = new WorkspaceDownloadPeer(
+    (endpoint, args) => this.call({ endpoint: `workspaceFiles/${endpoint}`, payload: { args } }, true),
+    () => workspaceUploadMaxBytes(this.workspaceReadTransport?.mode?.(), this.workspaceReadTransport?.member?.()),
+    (office, args) => this.call({ endpoint: office + '/render', payload: { args: { ...args, priority: 'foreground' } } }, true),
+  )
   private readonly streams = new Map<string, ActiveRemoteStream>()
-  private readonly incomingTransfers = new Map<string, IncomingTransfer>()
-  private readonly outgoingTransfers = new Map<string, OutgoingTransfer>()
+  private readonly transfers = new PeerTransferStore({
+    label: 'Harness Remote',
+    chunkBytes: HARNESS_API_TRANSFER_CHUNK_BYTES,
+    maxBytes: MAX_HARNESS_API_TRANSFER_BYTES,
+    maxActiveTransfers: MAX_ACTIVE_TRANSFERS,
+    idleMs: TRANSFER_IDLE_MS,
+    deleteOnFinalRead: false,
+  })
   private readonly messageFiles = new MessageFileAttachments()
   private messageJournal?: MessageFileJournal
   private readonly outlineRecords = new OutlineRecordCache()
@@ -392,29 +445,42 @@ export class HarnessRemoteBridge {
     private readonly uploadAttachment?: (body: unknown) => Promise<unknown>,
     private readonly attachmentHostPath?: (ref: MessageFileAttachment) => string | undefined,
     private readonly forwardedEventsObserver?: HarnessForwardedEventsObserver,
+    private readonly sessionListCache?: HostSessionListCache,
+    private readonly turnDiff?: TurnDiffLifecycleObserver,
+    private readonly workspaceReadTransport?: { mode?: () => string | undefined; member?: () => boolean },
+    private readonly fullAccessPresetEnabled?: () => boolean,
+    private readonly readArchivedSessionIds?: ReadArchivedSessionIds,
     private readonly sessionCatalog?: HarnessSessionCatalog,
   ) {
     this.terminalCarrier = usesDuplexTerminal(harnessVersion) ? new TerminalCarrierCompat(gateway) : undefined
   }
 
-  async call(input: unknown): Promise<TypertRpcResult> {
+  async call(input: unknown, binaryWorkspaceRead = false): Promise<TypertRpcResult> {
     let params = callSchema.parse(input) as HarnessRemoteCallParams
+    if (params.archivedFilter !== undefined && params.endpoint !== 'session/list') {
+      throw new RpcError('INVALID_MESSAGE', 'archivedFilter is only supported for session/list.')
+    }
     if ((params.endpoint === 'remoteUploads/upload' || params.endpoint === 'remoteImages/upload') && this.uploadAttachment !== undefined) {
       const payload = z.object({ args: z.unknown() }).strict().parse(params.payload)
       return { ok: true, value: await this.uploadAttachment(payload.args) }
     }
     this.assertAllowed(params.endpoint)
-    if (core03Streams.includes(params.endpoint)) throw new RpcError('METHOD_NOT_ALLOWED', 'Use a stream for this endpoint.')
-    if (params.endpoint === 'deviceHub/presence') throw new RpcError('METHOD_NOT_ALLOWED', 'Use a stream for this device endpoint.')
-    if (params.endpoint === 'actionCards/act') await this.checkCardAction(params.payload)
     if (params.endpoint === 'session/outline' || params.endpoint === 'session/bodies') {
       const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(DEFAULT_CALL_TIMEOUT_MS)])
-      return params.endpoint === 'session/outline'
-        ? readSessionOutline(this.gateway, params.payload, signal, this.outlineRecords)
-        : readSessionBodies(this.gateway, params.payload, signal, this.outlineRecords)
+      if (params.endpoint === 'session/bodies') {
+        return readSessionBodies(this.gateway, params.payload, signal, this.outlineRecords)
+      }
+      const sessionId = outlinedSessionId(params.payload)
+      return readSessionOutline(this.gateway, params.payload, signal, this.outlineRecords, records => {
+        if (sessionId === undefined) return
+        this.messageFiles.observe(sessionId, { records })
+      })
     }
+    if (core03Streams.includes(params.endpoint)) throw new RpcError('METHOD_NOT_ALLOWED', 'Use a stream for this endpoint.')
+    if (params.endpoint === 'actionCards/act') await this.checkCardAction(params.payload)
     if (TERMINAL_STREAMS.has(params.endpoint)) throw new RpcError('METHOD_NOT_ALLOWED', 'Use a stream for this terminal endpoint.')
     if (params.endpoint === 'speech/follow') throw new RpcError('METHOD_NOT_ALLOWED', 'Use a stream for this speech endpoint.')
+    if (params.endpoint === 'deviceHub/presence') throw new RpcError('METHOD_NOT_ALLOWED', 'Use a stream for this device endpoint.')
     if (params.endpoint === 'dsBot/feed') throw new RpcError('METHOD_NOT_ALLOWED', 'Use a stream for this DS Bot feed endpoint.')
     let validatedDsBotBody: { endpoint: string; payload: Record<string, unknown> | null } | undefined
     if (params.endpoint === 'dsBot/call') {
@@ -443,10 +509,17 @@ export class HarnessRemoteBridge {
       }
     }
     if (['settings/update', 'settings/replace', 'settings/mutate'].includes(params.endpoint)) {
-      const args = requestArgs(params.payload)
+      const args = parseStrictArgsEnvelope(params.payload, 'Invalid settings mutation request.')
+      if (Object.hasOwn(args, 'request') || Object.hasOwn(args, '_request')) {
+        throw new RpcError('INVALID_MESSAGE', 'Invalid settings mutation request.')
+      }
+      if (typeof args.ns !== 'string' || args.ns.length === 0) {
+        throw new RpcError('INVALID_MESSAGE', 'Invalid settings mutation request.')
+      }
       if (args.ns === 'ds-harness-remote' || args.ns === 'dsh-remote') {
         throw new RpcError('PERMISSION_DENIED', 'Remote access settings can only be changed locally on the Host.')
       }
+      params = { ...params, payload: { args } }
     }
     await this.checkPluginManagement(params.endpoint, params.payload)
     const reservation = params.endpoint.startsWith('terminal/') ? this.terminal.check(params.endpoint, params.payload) : undefined
@@ -466,22 +539,53 @@ export class HarnessRemoteBridge {
     if (params.endpoint === 'schedule/create') {
       return this.createSchedule(params.payload)
     }
-    if (params.endpoint === 'session/canOpenWorkspacePath') {
+    if (params.endpoint === 'session/canOpenWorkspacePath' || params.endpoint === 'desktopFiles/canOpen') {
       return { ok: true, value: true }
     }
+    if (params.endpoint === 'directoryPicker/createDirectory') {
+      const args = parseStrictArgsEnvelope(params.payload, 'Invalid parent path or folder name.')
+      const keys = Reflect.ownKeys(args)
+      if (keys.length !== 2 || !Object.hasOwn(args, 'path') || !Object.hasOwn(args, 'name')) {
+        throw new RpcError('INVALID_MESSAGE', 'Invalid parent path or folder name.')
+      }
+      return { ok: true, value: await createHostChildDirectory(args.path, args.name) }
+    }
     if (params.endpoint === 'workspace/create') {
-      const request = requestArgs(params.payload)
+      const request = parseStrictRequestEnvelope(params.payload, 'Invalid workspace creation request.')
+      params = { ...params, payload: { args: { request } } }
       const folder = typeof request.path === 'string' ? request.path : ''
       await ensureHostWorkspaceDirectory(folder)
     }
+    if (params.endpoint === 'session/create') {
+      const request = parseStrictRequestEnvelope(params.payload, 'Invalid session creation request.')
+      params = { ...params, payload: { args: { request } } }
+      const workspaceId = typeof request.workspaceId === 'string' ? request.workspaceId.trim() : ''
+      const hasRawCwd = request.cwd !== undefined && request.cwd !== null
+      const rawCwd = typeof request.cwd === 'string' ? request.cwd : undefined
+      const hasWorkspaceId = workspaceId.length > 0
+      const hasCwd = rawCwd !== undefined && rawCwd.trim().length > 0
+      if (!hasWorkspaceId && !hasCwd) {
+        throw new RpcError('INVALID_MESSAGE', 'A workspaceId or explicit workspace cwd is required to create a session.')
+      }
+      if (hasRawCwd) {
+        await assertAllowedWorkspacePath(rawCwd)
+      }
+    }
     const startedAt = performance.now()
-    const timeoutMs = params.endpoint === 'speech/transcribe' ? SPEECH_TRANSCRIBE_TIMEOUT_MS : DEFAULT_CALL_TIMEOUT_MS
+    const timeoutMs = params.endpoint === 'speech/transcribe'
+      ? SPEECH_TRANSCRIBE_TIMEOUT_MS
+      : params.endpoint === 'commands/execute'
+        ? COMMAND_EXECUTE_TIMEOUT_MS
+        : DEFAULT_CALL_TIMEOUT_MS
     const controller = new AbortController()
     const timer = setTimeout(() => {
       controller.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'))
     }, timeoutMs)
     timer.unref?.()
     const signal = AbortSignal.any([this.lifetime.signal, controller.signal])
+    const invalidatesSessionList = SESSION_LIST_INVALIDATING_ENDPOINTS.has(params.endpoint)
+    let dispatchedInvalidatingCall = false
+    let promptSessionId: string | undefined
     try {
       let nativePayload = normalizeWorkspaceRequestPayload(params.endpoint, params.payload, this.harnessVersion)
       nativePayload = await normalizeSessionAttachmentPayload(params.endpoint, nativePayload, this.harnessVersion, this.gateway, signal)
@@ -492,18 +596,32 @@ export class HarnessRemoteBridge {
         }
         nativePayload = search
       } else if ((WORKSPACE_FILE_READ_ENDPOINTS.has(params.endpoint) || OFFICE_RENDER_ENDPOINTS.has(params.endpoint))
-        && isMessageFilePath(requestArgs(nativePayload).path)) {
+        && isMessageFilePath(typertArgsEnvelope(record(nativePayload)).path)) {
         nativePayload = await this.resolveMessageFilePayload(nativePayload, params.endpoint, signal)
       } else if (this.resolveWorkspaceRoot !== undefined
         && (WORKSPACE_FILE_READ_ENDPOINTS.has(params.endpoint) || OFFICE_RENDER_ENDPOINTS.has(params.endpoint)
-          || (params.endpoint === 'workspaceFiles/list' && this.requiresWorkspaceTreeContainment()))) {
+          || params.endpoint === 'workspaceFiles/list')) {
         nativePayload = await this.assertNativeWorkspaceFileCall(params.endpoint, nativePayload, signal)
       }
+      if (params.endpoint === 'session/prompt') {
+        promptSessionId = extractSessionIdFromGatewayPayload(nativePayload)
+        if (promptSessionId !== undefined && this.turnDiff !== undefined) {
+          await raceTurnStarting(this.turnDiff, promptSessionId)
+        }
+      }
+      if (invalidatesSessionList) {
+        this.sessionListCache?.invalidate()
+        dispatchedInvalidatingCall = true
+      }
+      const effectiveArchivedFilter = params.endpoint === 'session/list'
+        ? (params.archivedFilter ?? 'all')
+        : undefined
+      let sessionListLookup: SessionListLookupResult | undefined
       let nativeResult = params.endpoint === 'commands/execute'
         ? await dispatchCommandForHost(this.gateway, params.payload, signal, this.harnessVersion)
         : this.terminalCarrier !== undefined && (params.endpoint === 'terminal/write' || params.endpoint === 'terminal/resize')
           ? await this.terminalCarrier.call(params.endpoint, nativePayload, signal)
-          : await this.readSessionList(params.endpoint, nativePayload, signal)
+          : await this.readSessionList(params.endpoint, nativePayload, signal, effectiveArchivedFilter ?? 'all', lookup => { sessionListLookup = lookup })
       if (nativeResult.ok && (params.endpoint === 'session/create' || params.endpoint === 'session/fork')) {
         try {
           // The phone lists sessions as soon as create returns. Install the new
@@ -516,6 +634,12 @@ export class HarnessRemoteBridge {
           this.sessionCatalog?.noteMembershipChanged()
         }
       }
+      if (promptSessionId !== undefined && !nativeResult.ok) {
+        this.turnDiff?.onTurnEnded(promptSessionId, 'failed')
+      }
+      if ((params.endpoint === 'models/catalog' || params.endpoint === 'session/modelCatalog') && nativeResult.ok) {
+        nativeResult = { ...nativeResult, value: filterHarnessModelCatalog(nativeResult.value) }
+      }
       if (validatedDsBotBody !== undefined && nativeResult.ok) {
         nativeResult = {
           ...nativeResult,
@@ -527,7 +651,7 @@ export class HarnessRemoteBridge {
         if (sessionId !== undefined) this.messageFiles.observe(sessionId, nativeResult.value)
       }
       if (params.endpoint === '$events/result' && nativeResult.ok && this.forwardedEventsObserver?.onEventResult !== undefined) {
-        const args = requestArgs(params.payload)
+        const args = typertArgsEnvelope(record(params.payload))
         const eventId = typeof args.eventId === 'string' && args.eventId.length > 0 ? args.eventId : undefined
         const outcomeKind = isRecord(args.outcome) && typeof args.outcome.kind === 'string' ? args.outcome.kind : undefined
         if (eventId !== undefined) {
@@ -548,23 +672,59 @@ export class HarnessRemoteBridge {
       const result = params.endpoint === 'directoryPicker/list' && needsDirectoryFallback(nativeResult)
         ? await this.directoryList(params.payload, signal)
         : filterRemotePluginInventory(params.endpoint, nativeResult)
+      const durationMs = Math.round(performance.now() - startedAt)
       this.logger?.debug('harness remote call ok', {
         endpoint: params.endpoint,
-        durationMs: Math.round(performance.now() - startedAt),
+        durationMs,
       })
       // The native 0.2.x workspace APIs return binary payloads as Uint8Array.
       // Remote calls cross a JSON-only encrypted frame, so keep the wire
       // contract stable by converting only the two bounded preview responses
       // to canonical base64. (Codex/ACP workspace bridges already return the
       // wire shape and are left unchanged.)
-      const filteredResult = filterSessionListProjections(params.endpoint, result)
+      if (params.endpoint === 'directoryPicker/list' && result.ok && isRecord(result.value)) {
+        return { ...result, value: { ...result.value, canCreateDirectory: true } }
+      }
+      const archivedSessionIds = params.endpoint === 'session/list' && sessionListLookup === undefined
+        ? readArchivedSessionIdsSafe(this.readArchivedSessionIds)
+        : undefined
+      const filteredResult = sessionListLookup !== undefined
+        ? result
+        : filterSessionListProjections(
+            params.endpoint,
+            result,
+            params.endpoint === 'session/list'
+              ? { archivedSessionIds, archivedFilter: effectiveArchivedFilter }
+              : undefined,
+          )
+      if (params.endpoint === 'session/list') {
+        const cache = sessionListLookup?.cache ?? 'miss'
+        const logFields = {
+          durationMs,
+          scanDurationMs: sessionListLookup?.scanDurationMs ?? durationMs,
+          cache,
+          scannedCount: sessionListLookup?.scannedCount ?? countSessionListRows(result),
+          returnedCount: sessionListLookup?.returnedCount ?? countSessionListRows(filteredResult),
+          ok: filteredResult.ok,
+        }
+        if (cache === 'miss' || durationMs >= 1_000) {
+          this.logger?.info('harness session/list completed', logFields)
+        } else {
+          this.logger?.debug('harness session/list completed', logFields)
+        }
+      }
+
       const wireResult = normalizeWorkspaceBinaryResult(params.endpoint,
         this.compactHistoryEnabled && ['session/page', 'session/events', 'session/history', 'subagent/history'].includes(params.endpoint)
-          ? compactHistory(filteredResult) : filteredResult)
+          ? compactHistory(filteredResult) : filteredResult, binaryWorkspaceRead)
+      this.completeWorkspaceResponseGuard(params, wireResult)?.()
       return reservation === undefined ? wireResult : this.terminal.result(params.endpoint, params.payload, wireResult, reservation)
     } catch (error) {
+      if (promptSessionId !== undefined) {
+        this.turnDiff?.onTurnEnded(promptSessionId, 'failed')
+      }
       if (reservation !== undefined) this.terminal.result(params.endpoint, params.payload, { ok: false, error: { code: 'FAILED', message: '', details: {} } }, reservation)
-      if (params.endpoint === 'directoryPicker/list') {
+      if (params.endpoint === 'directoryPicker/list' && !(error instanceof RpcError)) {
         const result = await this.directoryList(params.payload, signal)
         this.logger?.debug('harness remote call ok', {
           endpoint: params.endpoint,
@@ -582,19 +742,45 @@ export class HarnessRemoteBridge {
       })
       throw error
     } finally {
+      if (dispatchedInvalidatingCall) {
+        this.sessionListCache?.invalidate()
+      }
       clearTimeout(timer)
     }
   }
 
-  private async readSessionList(endpoint: string, nativePayload: unknown, signal: AbortSignal): Promise<TypertRpcResult> {
-    if (endpoint === 'session/list' && this.sessionCatalog?.serves() === true && isFullSessionListPayload(nativePayload)) {
-      const cached = await this.sessionCatalog.read(signal)
-      if (cached.ok && !this.sessionCatalog.missingRequired(cached)) return cached
-      const live = await this.dispatchWithOfficeFallback(endpoint, nativePayload, signal)
-      if (live.ok && this.sessionCatalog.pendingCreatedSession()) this.sessionCatalog.install(live)
-      return live
+  private async readSessionList(
+    endpoint: string,
+    nativePayload: unknown,
+    signal: AbortSignal,
+    archivedFilter: Parameters<HostSessionListCache['get']>[2],
+    noteLookup: (lookup: SessionListLookupResult) => void,
+  ): Promise<TypertRpcResult> {
+    const catalog = this.sessionCatalog
+    const fullList = endpoint === 'session/list' && catalog?.serves() === true && isFullSessionListPayload(nativePayload)
+    const cacheOwnsDefault = this.sessionListCache !== undefined && isDefaultSessionListPayload(nativePayload)
+    if (fullList && catalog !== undefined) {
+      const warm = catalog.warmSnapshot()
+      if (warm !== undefined && !catalog.missingRequired(warm) && (!cacheOwnsDefault || catalog.pendingCreatedSession())) {
+        return warm
+      }
+      // The runtime cache coalesces concurrent scans. A cold catalogue fill
+      // would scan again on its own peer and steal that single-flight.
+      if (!cacheOwnsDefault) {
+        const cached = await catalog.read(signal)
+        if (cached.ok && !catalog.missingRequired(cached)) return cached
+        const live = await this.dispatchWithEndpointFallback(endpoint, nativePayload, signal)
+        if (live.ok && catalog.pendingCreatedSession()) catalog.install(live)
+        return live
+      }
     }
-    return this.dispatchWithOfficeFallback(endpoint, nativePayload, signal)
+    if (endpoint === 'session/list' && this.sessionListCache !== undefined && isDefaultSessionListPayload(nativePayload)) {
+      const lookup = await this.sessionListCache.get(nativePayload, signal, archivedFilter)
+      noteLookup(lookup)
+      if (lookup.result.ok && catalog?.pendingCreatedSession() === true) catalog.install(lookup.result)
+      return lookup.result
+    }
+    return this.dispatchWithEndpointFallback(endpoint, nativePayload, signal)
   }
 
   /**
@@ -620,12 +806,19 @@ export class HarnessRemoteBridge {
     }
   }
 
-  private async dispatchWithOfficeFallback(
+  private async dispatchWithEndpointFallback(
     endpoint: string,
     nativePayload: unknown,
     signal: AbortSignal,
   ): Promise<TypertRpcResult> {
-    const fallbackEndpoint = OFFICE_FALLBACK_ENDPOINT.get(endpoint)
+    if (endpoint === 'session/initializeDefaultModel' || endpoint === 'models/initializeDefaultModel') {
+      // Select the native endpoint before invoking the mutation. Any failure is final.
+      const nativeEndpoint = hasModelsNamespace(this.harnessVersion)
+        ? 'models/initializeDefaultModel'
+        : 'session/initializeDefaultModel'
+      return this.gateway.dispatch(nativeEndpoint, nativePayload, signal)
+    }
+    const fallbackEndpoint = COMPATIBLE_ENDPOINT_FALLBACKS.get(endpoint)
     if (fallbackEndpoint === undefined) {
       return this.gateway.dispatch(endpoint, nativePayload, signal)
     }
@@ -668,7 +861,7 @@ export class HarnessRemoteBridge {
         error: { code: 'FEATURE_NOT_SUPPORTED', message: 'This Host does not expose the schedule service.', details: {} },
       }
     }
-    const args = requestArgs(payload)
+    const args = parseStrictRequestEnvelope(payload, 'Invalid reminder request.')
     const selectors = ['after_seconds', 'at', 'every_seconds', 'daily', 'weekly', 'cron'].filter(key => args[key] !== undefined)
     if (selectors.length !== 1) {
       return {
@@ -708,128 +901,94 @@ export class HarnessRemoteBridge {
   }
 
   private async directoryList(payload: unknown, signal: AbortSignal): Promise<TypertRpcResult> {
-    const args = requestArgs(payload)
-    const params = directoryListSchema.parse(args)
-    return { ok: true, value: await listRemoteDirectory(params.path, signal) }
+    const args = parseStrictArgsEnvelope(payload, 'Invalid directory listing request.')
+    const parsed = directoryListSchema.safeParse(args)
+    if (!parsed.success) {
+      throw new RpcError('INVALID_MESSAGE', 'Invalid directory listing request.')
+    }
+    return { ok: true, value: { ...await listRemoteDirectory(parsed.data.path, signal), canCreateDirectory: true } }
   }
 
   openTransfer(input: unknown): { opened: true; transferId: string } {
-    this.pruneTransfers()
-    const params = transferOpenSchema.parse(input) as HarnessApiTransferOpenParams
-    if (params.totalChunks !== Math.ceil(params.totalBytes / HARNESS_API_TRANSFER_CHUNK_BYTES)) {
-      throw new RpcError('INVALID_MESSAGE', 'The Harness Remote transfer chunk count is invalid.')
-    }
-    if (this.incomingTransfers.has(params.transferId) || this.outgoingTransfers.has(params.transferId)) {
-      throw new RpcError('REQUEST_CONFLICT', 'The Harness Remote transfer id is already active.')
-    }
-    if (this.incomingTransfers.size >= MAX_ACTIVE_TRANSFERS) {
-      throw new RpcError('RATE_LIMITED', 'Too many Harness Remote transfers are active.', undefined, true)
-    }
-    this.incomingTransfers.set(params.transferId, {
-      totalBytes: params.totalBytes,
-      totalChunks: params.totalChunks,
-      chunks: [],
-      receivedBytes: 0,
-      touchedAt: Date.now(),
-    })
-    return { opened: true, transferId: params.transferId }
+    return this.transfers.open(transferOpenSchema.parse(input) as HarnessApiTransferOpenParams)
   }
 
   appendTransfer(input: unknown): { accepted: true; transferId: string; index: number } {
-    this.pruneTransfers()
-    const params = transferChunkSchema.parse(input) as HarnessApiTransferChunkParams
-    const transfer = this.incomingTransfers.get(params.transferId)
-    if (transfer === undefined) throw new RpcError('TRANSFER_NOT_FOUND', 'The Harness Remote transfer is not active.')
-    if (params.index !== transfer.chunks.length || params.index >= transfer.totalChunks) {
-      this.incomingTransfers.delete(params.transferId)
-      throw new RpcError('INVALID_MESSAGE', 'Harness Remote transfer chunks must arrive exactly once and in order.')
-    }
-    const chunk = decodeCanonicalBase64(params.data)
-    const expectedBytes = Math.min(
-      HARNESS_API_TRANSFER_CHUNK_BYTES,
-      transfer.totalBytes - params.index * HARNESS_API_TRANSFER_CHUNK_BYTES,
-    )
-    if (chunk.byteLength !== expectedBytes) {
-      this.incomingTransfers.delete(params.transferId)
-      throw new RpcError('INVALID_MESSAGE', 'The Harness Remote transfer chunk size is invalid.')
-    }
-    transfer.chunks.push(chunk)
-    transfer.receivedBytes += chunk.byteLength
-    transfer.touchedAt = Date.now()
-    return { accepted: true, transferId: params.transferId, index: params.index }
+    return this.transfers.append(transferChunkSchema.parse(input) as HarnessApiTransferChunkParams)
   }
 
   async commitTransfer(input: unknown): Promise<HarnessApiTransferCommitResult> {
-    this.pruneTransfers()
     const params = transferIdSchema.parse(input)
-    const transfer = this.incomingTransfers.get(params.transferId)
-    if (transfer === undefined) throw new RpcError('TRANSFER_NOT_FOUND', 'The Harness Remote transfer is not active.')
-    this.incomingTransfers.delete(params.transferId)
-    if (transfer.chunks.length !== transfer.totalChunks || transfer.receivedBytes !== transfer.totalBytes) {
-      throw new RpcError('INVALID_MESSAGE', 'The Harness Remote transfer is incomplete.')
+    const request = this.transfers.takeIncomingRequest(params.transferId, raw => callSchema.parse(raw))
+    const response = await this.call(request)
+    return this.transfers.encodeResponse(params.transferId, response, this.completeWorkspaceResponseGuard(request, response))
+  }
+
+  private completeWorkspaceResponseGuard(request: HarnessRemoteCallParams, response: TypertRpcResult): (() => void) | undefined {
+    const office = OFFICE_RENDER_ENDPOINTS.has(request.endpoint)
+    if (!office && (request.endpoint !== 'workspaceFiles/readBytes' || !isCompleteWorkspaceRead(typertArgsEnvelope(record(request.payload))))) return
+    if (!response.ok || !isJsonRecord(response.value)) return
+    const { data } = response.value
+    if (typeof data !== 'string' && !isBinary(data)) return
+    const bytes = typeof data === 'string' ? Buffer.byteLength(data, 'base64') : data.byteLength
+    return () => this.assertCompleteWorkspaceReadSize(bytes, office)
+  }
+
+  private assertCompleteWorkspaceReadSize(bytes: number, office = false): void {
+    const mode = this.workspaceReadTransport?.mode?.()
+    const member = this.workspaceReadTransport?.member?.()
+    const networkLimit = workspaceUploadMaxBytes(mode, member)
+    const limit = office ? networkLimit : Math.min(MAX_COMPLETE_WORKSPACE_READ_BYTES, networkLimit)
+    if (bytes > limit) {
+      throw workspaceFileFailure('WORKSPACE_TOO_LARGE', 'The requested workspace file is too large.', 'too-large')
     }
-    let request: unknown
-    try {
-      request = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(concatChunks(transfer.chunks, transfer.totalBytes)))
-    } catch {
-      throw new RpcError('INVALID_MESSAGE', 'The Harness Remote transfer does not contain a valid request.')
+  }
+
+  supportsBinaryWorkspaceRead(): boolean {
+    return isDshV022OrNewer(this.harnessVersion)
+  }
+
+  async openBinaryWorkspaceRead(input: unknown) {
+    if (!this.supportsBinaryWorkspaceRead()) throw new RpcError('FEATURE_NOT_SUPPORTED', 'Binary workspace reads are unavailable.')
+    const { payload } = z.object({ payload: z.object({ args: z.record(z.string(), z.unknown()) }).strict() }).strict().parse(input)
+    if (!isCompleteWorkspaceRead(payload.args)) throw new RpcError('INVALID_MESSAGE', 'A complete workspace file read is required.')
+    const response = await this.call({ endpoint: 'workspaceFiles/readBytes', payload }, true)
+    if (!response.ok) return { kind: 'inline' as const, response }
+    if (!isJsonRecord(response.value)) throw new RpcError('INVALID_MESSAGE', 'Invalid workspace binary result.')
+    const { data, ...metadata } = response.value
+    const bytes = typeof data === 'string' ? Buffer.from(data, 'base64') : data
+    if (!isBinary(bytes)) throw new RpcError('INVALID_MESSAGE', 'Workspace binary result is missing bytes.')
+    const validate = () => this.assertCompleteWorkspaceReadSize(bytes.byteLength)
+    validate()
+    if (bytes.byteLength === 0) {
+      return { kind: 'inline' as const, response: { ok: true as const, value: { ...metadata, data: '' } } }
     }
-    const response = await this.call(callSchema.parse(request))
-    const responseBytes = new TextEncoder().encode(JSON.stringify(response))
-    if (responseBytes.byteLength <= INLINE_TRANSFER_RESPONSE_BYTES) return { kind: 'inline', response }
-    if (responseBytes.byteLength > MAX_HARNESS_API_TRANSFER_BYTES) {
-      throw new RpcError('RESPONSE_TOO_LARGE', 'The Harness Remote response exceeds the bounded transfer limit.')
-    }
-    if (this.outgoingTransfers.size >= MAX_ACTIVE_TRANSFERS) {
-      throw new RpcError('RATE_LIMITED', 'Too many Harness Remote response transfers are active.', undefined, true)
-    }
-    const totalChunks = Math.ceil(responseBytes.byteLength / HARNESS_API_TRANSFER_CHUNK_BYTES)
-    this.outgoingTransfers.set(params.transferId, {
-      bytes: responseBytes,
-      totalChunks,
-      nextIndex: 0,
-      touchedAt: Date.now(),
-    })
-    return { kind: 'chunked', transferId: params.transferId, totalBytes: responseBytes.byteLength, totalChunks }
+    return { ...this.transfers.storeResponse(randomUUID(), bytes, true, validate), metadata }
+  }
+
+  readBinaryWorkspaceChunk(input: unknown) {
+    return { kind: 'workspace.binary.chunk', ...this.transfers.readBytes(transferReadSchema.parse(input), true) }
   }
 
   readTransfer(input: unknown): HarnessApiTransferReadResult {
-    this.pruneTransfers()
-    const params = transferReadSchema.parse(input) as HarnessApiTransferReadParams
-    const transfer = this.outgoingTransfers.get(params.transferId)
-    if (transfer === undefined) throw new RpcError('TRANSFER_NOT_FOUND', 'The Harness Remote response transfer is not active.')
-    if (params.index !== transfer.nextIndex || params.index >= transfer.totalChunks) {
-      this.outgoingTransfers.delete(params.transferId)
-      transfer.finish?.(new Error('Invalid Harness Remote stream transfer order'))
-      throw new RpcError('INVALID_MESSAGE', 'Harness Remote response chunks must be read exactly once and in order.')
-    }
-    const start = params.index * HARNESS_API_TRANSFER_CHUNK_BYTES
-    const end = Math.min(start + HARNESS_API_TRANSFER_CHUNK_BYTES, transfer.bytes.byteLength)
-    transfer.nextIndex += 1
-    transfer.touchedAt = Date.now()
-    return {
-      transferId: params.transferId,
-      index: params.index,
-      data: Buffer.from(transfer.bytes.subarray(start, end)).toString('base64'),
-    }
+    return this.transfers.read(transferReadSchema.parse(input) as HarnessApiTransferReadParams)
   }
 
   closeTransfer(input: unknown): { closed: boolean; transferId: string } {
     const params = transferIdSchema.parse(input)
-    const transfer = this.outgoingTransfers.get(params.transferId)
-    transfer?.finish?.(transfer.nextIndex === transfer.totalChunks ? undefined : new Error('Incomplete Harness Remote stream transfer'))
-    const closed = this.incomingTransfers.delete(params.transferId) || this.outgoingTransfers.delete(params.transferId)
-    return { closed, transferId: params.transferId }
+    return { closed: this.transfers.close(params.transferId), transferId: params.transferId }
   }
 
   async openStream(input: unknown): Promise<{ opened: true; streamId: string }> {
     const params = streamOpenSchema.parse(input) as HarnessRemoteStreamOpenParams
     this.assertAllowed(params.endpoint)
-    if (core03Calls.includes(params.endpoint)) throw new RpcError('METHOD_NOT_ALLOWED', 'This endpoint is not a stream.')
-    if (params.endpoint.startsWith('deviceHub/') && params.endpoint !== 'deviceHub/presence') {
-      throw new RpcError('METHOD_NOT_ALLOWED', 'This device endpoint is not a stream.')
+    if (core03Calls.includes(params.endpoint) || MOVED_UNARY_ENDPOINTS.has(params.endpoint)) throw new RpcError('METHOD_NOT_ALLOWED', 'This endpoint is not a stream.')
+    if (params.endpoint === 'directoryPicker/createDirectory') throw new RpcError('METHOD_NOT_ALLOWED', 'Folder creation is not a stream.')
+    if (params.endpoint === 'workspace/create' || params.endpoint === 'session/create' || params.endpoint === 'schedule/create') {
+      throw new RpcError('METHOD_NOT_ALLOWED', 'Creation endpoints are not streams.')
     }
     if (params.endpoint.startsWith('pluginManager/')) throw new RpcError('METHOD_NOT_ALLOWED', 'Plugin management endpoints are not streams.')
+    if (params.endpoint === 'agentTeams/setEnabled') throw new RpcError('METHOD_NOT_ALLOWED', 'Agent team configuration endpoints are not streams.')
     if (params.endpoint.startsWith('cotTranslation/')) throw new RpcError('METHOD_NOT_ALLOWED', 'Translation endpoints are not streams.')
     if (params.endpoint.startsWith('settings/')) throw new RpcError('METHOD_NOT_ALLOWED', 'Settings endpoints are not streams.')
     if (params.endpoint === 'workspaceFiles/search') throw new RpcError('METHOD_NOT_ALLOWED', 'Workspace search is not a stream.')
@@ -843,44 +1002,50 @@ export class HarnessRemoteBridge {
     if (params.endpoint === 'session/outline' || params.endpoint === 'session/bodies') {
       throw new RpcError('METHOD_NOT_ALLOWED', 'Use a call for this session endpoint.')
     }
+    if (params.endpoint.startsWith('deviceHub/') && params.endpoint !== 'deviceHub/presence') {
+      throw new RpcError('METHOD_NOT_ALLOWED', 'This device endpoint is not a stream.')
+    }
     if (TERMINAL_STREAMS.has(params.endpoint)) this.terminal.check(params.endpoint, params.payload)
     if (this.streams.has(params.streamId)) throw new RpcError('REQUEST_CONFLICT', 'The Harness Remote stream is already open.')
     if (this.streams.size >= MAX_ACTIVE_STREAMS) {
       throw new RpcError('RATE_LIMITED', 'Too many Harness Remote streams are open.', undefined, true)
     }
+    this.lifetime.signal.throwIfAborted()
     const follow = params.endpoint === 'session/follow' ? takeFollowResume(params.payload) : undefined
-    const streamPayload = follow?.payload ?? params.payload
     const controller = new AbortController()
+    const signal = AbortSignal.any([this.lifetime.signal, controller.signal])
     this.streams.set(params.streamId, { controller })
     let source: AsyncIterable<unknown>
     try {
       let payload = normalizeWorkspaceChangesPayload(params.endpoint, params.payload, this.harnessVersion)
-      const messageFileWatch = params.endpoint === 'workspaceFiles/changes' && isMessageFilePath(requestArgs(params.payload).path)
+      const messageFileWatch = params.endpoint === 'workspaceFiles/changes' && isMessageFilePath(typertArgsEnvelope(record(payload)).path)
       if (messageFileWatch) {
-        payload = await this.resolveMessageFilePayload(params.payload, params.endpoint, controller.signal)
+        payload = await this.resolveMessageFilePayload(payload, params.endpoint, signal)
       }
-      const virtualSource = await this.codexWorkspace?.open(params.endpoint, params.payload, controller.signal)
+      const virtualSource = await this.codexWorkspace?.open(params.endpoint, params.payload, signal)
       if (virtualSource === undefined && params.endpoint === 'workspaceFiles/changes' && !messageFileWatch
-        && this.resolveWorkspaceRoot !== undefined && this.requiresWorkspaceTreeContainment()) {
-        payload = await this.assertNativeWorkspaceFileCall(params.endpoint, payload, controller.signal)
+        && this.resolveWorkspaceRoot !== undefined) {
+        payload = await this.assertNativeWorkspaceFileCall(params.endpoint, payload, signal)
       }
+      signal.throwIfAborted()
+      const streamPayload = follow?.payload ?? payload
       source = virtualSource ?? await (params.endpoint === 'terminal/follow' && this.terminalCarrier !== undefined
-          ? this.terminalCarrier.open(params.payload, controller.signal)
-          : this.gateway.open(params.endpoint, follow?.payload ?? payload, controller.signal))
-      controller.signal.throwIfAborted()
+          ? this.terminalCarrier.open(params.payload, signal)
+          : this.gateway.open(params.endpoint, streamPayload, signal))
+      signal.throwIfAborted()
     } catch (error) {
       this.streams.delete(params.streamId)
       controller.abort()
       throw error
     }
-    if (params.endpoint === '$events') source = this.remoteEventsWithFallback(source, controller.signal)
+    if (params.endpoint === '$events') source = this.remoteEventsWithFallback(source, signal)
     if (params.endpoint === 'terminal/watch') source = this.terminal.watch(params.payload, source)
     const historyFollow = params.endpoint === 'session/follow'
     const sessionId = historyFollow ? journalSessionId(params.payload) : undefined
     void this.pump(
       params.streamId,
       source,
-      controller.signal,
+      signal,
       historyFollow,
       params.transferFrames,
       params.endpoint === '$events',
@@ -915,7 +1080,9 @@ export class HarnessRemoteBridge {
   private async canUseIdleRemoteEvents(error: unknown, signal: AbortSignal): Promise<boolean> {
     if (signal.aborted || this.gateway.failure(error).code !== 'gateway/service-unavailable') return false
     // Do not report a connected generation when the Host Session API is absent.
-    const sessions = await this.gateway.dispatch('session/list', { args: { _request: {} } }, signal).catch(() => undefined)
+    const sessions = this.sessionListCache !== undefined
+      ? await this.sessionListCache.get({ args: { _request: {} } }, signal).then(entry => entry.result, () => undefined)
+      : await this.gateway.dispatch('session/list', { args: { _request: {} } }, signal).catch(() => undefined)
     if (sessions?.ok !== true) {
       this.warnMissingRemoteEvents(sessions?.ok === false && sessions.error.code === 'gateway/invocation-unavailable'
         ? 'Host Remote API is incomplete. Install @deepseek-ai/dsh-api-remotes and its Host API packages.'
@@ -946,30 +1113,12 @@ export class HarnessRemoteBridge {
     if (!this.lifetime.signal.aborted) this.lifetime.abort(reason)
     const streams = [...this.streams.entries()]
     this.streams.clear()
-    this.incomingTransfers.clear()
-    this.outgoingTransfers.clear()
+    this.transfers.clear()
+    this.workspaceDownloads.closeAll()
     this.messageJournal?.clear()
     if (this.messageJournal === undefined) this.messageFiles.clear()
     for (const [, stream] of streams) stream.controller.abort(reason)
     await Promise.all([this.gateway.dispose?.(), this.codexWorkspace?.closeAll()])
-  }
-
-  private async checkPluginManagement(endpoint: string, payload: unknown): Promise<void> {
-    if (endpoint === 'pluginManager/updateBundle') {
-      await this.checkRemoteBundleUpdate(payload)
-      return
-    }
-    if (endpoint !== 'pluginManager/setPluginEnabled' && endpoint !== 'pluginManager/setBundleEnabled') return
-    const plugin = endpoint === 'pluginManager/setPluginEnabled'
-    const key = plugin ? 'id' : 'name'
-    // Validate the actual Typert argument envelope; never authorize a nested alias
-    // while forwarding different top-level arguments to the official Gateway.
-    const parsed = z.object({ args: z.object({
-      [key]: z.string().min(1).max(4096),
-      enabled: z.boolean(),
-    }).strict() }).strict().safeParse(payload)
-    if (!parsed.success) throw new RpcError('INVALID_MESSAGE', 'Invalid plugin enablement request.')
-    await this.checkBundleTarget(key, parsed.data.args[key])
   }
 
   // Only the current Host proposal can identify the target. Never substitute
@@ -991,6 +1140,24 @@ export class HarnessRemoteBridge {
       throw new RpcError('PERMISSION_DENIED', 'Cannot verify this official recommendation on the Host.')
     }
     if (verb === 'enable') await this.checkBundleTarget('name', card.details.name, true)
+  }
+
+  private async checkPluginManagement(endpoint: string, payload: unknown): Promise<void> {
+    if (endpoint === 'pluginManager/updateBundle') {
+      await this.checkRemoteBundleUpdate(payload)
+      return
+    }
+    if (endpoint !== 'pluginManager/setPluginEnabled' && endpoint !== 'pluginManager/setBundleEnabled') return
+    const plugin = endpoint === 'pluginManager/setPluginEnabled'
+    const key = plugin ? 'id' : 'name'
+    // Validate the actual Typert argument envelope; never authorize a nested alias
+    // while forwarding different top-level arguments to the official Gateway.
+    const parsed = z.object({ args: z.object({
+      [key]: z.string().min(1).max(4096),
+      enabled: z.boolean(),
+    }).strict() }).strict().safeParse(payload)
+    if (!parsed.success) throw new RpcError('INVALID_MESSAGE', 'Invalid plugin enablement request.')
+    await this.checkBundleTarget(key, parsed.data.args[key])
   }
 
   private async checkBundleTarget(key: 'id' | 'name', target: unknown, recommendation = false): Promise<void> {
@@ -1081,6 +1248,7 @@ export class HarnessRemoteBridge {
       else signal.addEventListener('abort', notifyClosed, { once: true })
     }
     try {
+      let followSessionId = sessionId
       for await (const value of source) {
         if (signal.aborted) break
         if (sessionId !== undefined) this.messageFiles.observe(sessionId, value)
@@ -1093,15 +1261,48 @@ export class HarnessRemoteBridge {
             // Catalogue maintenance must not break the forwarded control stream.
           }
         }
-        if (forwardedEvents && this.forwardedEventsObserver !== undefined) {
+        if (forwardedEvents) {
           try {
-            this.forwardedEventsObserver.onFrame(value)
+            this.sessionCatalog?.observe(value)
           } catch {
-            // Read-only event observation must never disrupt the forwarded stream.
+            // Catalogue maintenance must not break the forwarded event stream.
           }
         }
-        const sent = historyFollow && this.compactHistoryEnabled && isCompactSnapshot(value) ? compactHistory(value) : value
-        const resumed = historyFollow && isRecord(sent) ? followTailSnapshot(resumeFollowSnapshot(sent, resume), resume) : sent
+        if (historyFollow && isRecord(value)) {
+          if (followSessionId === undefined && value.type === 'snapshot' && isRecord(value.header)) {
+            const headerId = typeof value.header.sessionId === 'string'
+              ? value.header.sessionId
+              : typeof value.header.id === 'string'
+                ? value.header.id
+                : undefined
+            if (headerId !== undefined && headerId.length > 0) followSessionId = headerId
+          }
+          if (followSessionId !== undefined && value.type === 'event' && isRecord(value.event)) {
+            const event = value.event
+            const data = isRecord(event.data) ? event.data : undefined
+            const turnStr = extractHarnessTurnId(data)
+            if (event.type === 'turn/start') {
+              this.turnDiff?.onTurnStarted(followSessionId, turnStr)
+            } else if (event.type === 'turn/end') {
+              this.turnDiff?.onTurnEnded(followSessionId, mapHarnessTurnEndOutcome(data?.reason), turnStr)
+            }
+          }
+        }
+        if (forwardedEvents) {
+          if (this.sessionListCache !== undefined && isRecord(value) && value.type === 'emit'
+            && typeof value.event === 'string' && SESSION_LIST_INVALIDATING_EVENTS.has(value.event)) {
+            this.sessionListCache.invalidate()
+          }
+          if (this.forwardedEventsObserver !== undefined) {
+            try {
+              this.forwardedEventsObserver.onFrame(value)
+            } catch {
+              // Read-only event observation must never disrupt the forwarded stream.
+            }
+          }
+        }
+        const compacted = historyFollow && this.compactHistoryEnabled && isCompactSnapshot(value) ? compactHistory(value) : value
+        const resumed = historyFollow && isRecord(compacted) ? followTailSnapshot(resumeFollowSnapshot(compacted, resume), resume) : compacted
         const frame: HarnessRemoteFrameData = {
           streamId,
           hasValue: true,
@@ -1135,18 +1336,17 @@ export class HarnessRemoteBridge {
   /** Keep the source paused until the Client reads and releases this exact item. */
   private async transferStreamFrame(frame: HarnessRemoteFrameData, signal: AbortSignal): Promise<void> {
     signal.throwIfAborted()
-    this.pruneTransfers()
+    this.transfers.prune()
     const bytes = new TextEncoder().encode(JSON.stringify(frame))
     if (bytes.byteLength > MAX_HARNESS_API_TRANSFER_BYTES) throw new Error('Harness Remote stream item exceeds the bounded transfer limit')
-    if (this.outgoingTransfers.size >= MAX_ACTIVE_TRANSFERS) throw new Error('Too many Harness Remote response transfers are active')
+    if (!this.transfers.hasActiveCapacity()) throw new Error('Too many Harness Remote response transfers are active')
     const transferId = randomUUID()
     const totalChunks = Math.ceil(bytes.byteLength / HARNESS_API_TRANSFER_CHUNK_BYTES)
     let finish!: (error?: Error) => void
     const completed = new Promise<void>((resolve, reject) => { finish = error => error === undefined ? resolve() : reject(error) })
     // Attach a rejection handler before publishing; cancellation may race the write.
     void completed.catch(() => undefined)
-    const transfer: OutgoingTransfer = { bytes, totalChunks, nextIndex: 0, touchedAt: Date.now(), finish }
-    this.outgoingTransfers.set(transferId, transfer)
+    const transfer = this.transfers.registerOutgoing(transferId, bytes, totalChunks, finish)
     const onAbort = () => finish(new Error('Harness Remote stream transfer cancelled'))
     signal.addEventListener('abort', onAbort, { once: true })
     const timer = setInterval(() => {
@@ -1162,16 +1362,7 @@ export class HarnessRemoteBridge {
     } finally {
       clearInterval(timer)
       signal.removeEventListener('abort', onAbort)
-      this.outgoingTransfers.delete(transferId)
-    }
-  }
-
-  private pruneTransfers(): void {
-    const cutoff = Date.now() - TRANSFER_IDLE_MS
-    for (const [id, transfer] of this.incomingTransfers) if (transfer.touchedAt < cutoff) this.incomingTransfers.delete(id)
-    for (const [id, transfer] of this.outgoingTransfers) if (transfer.touchedAt < cutoff) {
-      this.outgoingTransfers.delete(id)
-      transfer.finish?.(new Error('Harness Remote stream transfer timed out'))
+      this.transfers.outgoing.delete(transferId)
     }
   }
 
@@ -1219,7 +1410,9 @@ export class HarnessRemoteBridge {
       const options = isRecord(args.options) ? args.options : {}
       if ('baseFile' in args || 'baseFile' in options) throw deny()
       if (!isRecord(options.range) && !isRecord(args.range)) {
-        if (reference.bytes > MAX_READ_BYTES) {
+        if (this.supportsBinaryWorkspaceRead()) {
+          this.assertCompleteWorkspaceReadSize(reference.bytes)
+        } else if (reference.bytes > MAX_READ_BYTES) {
           throw workspaceFileFailure('WORKSPACE_TOO_LARGE', 'The requested workspace file is too large.', 'too-large')
         }
         return { ...payload, args: { ...args, path } }
@@ -1239,8 +1432,11 @@ export class HarnessRemoteBridge {
     signal: AbortSignal,
   ): Promise<unknown> {
     const rootPayload = isRecord(payload) ? payload : {}
-    const args = requestArgs(payload)
-    if ((endpoint === 'workspaceFiles/list' || endpoint === 'workspaceFiles/changes') && typeof args.path !== 'string') {
+    const args = typertArgsEnvelope(rootPayload)
+    const legacyPathlessChanges = endpoint === 'workspaceFiles/changes'
+      && !requiresWorkspaceChangePath(this.harnessVersion)
+      && !Object.hasOwn(args, 'path')
+    if (!legacyPathlessChanges && (endpoint === 'workspaceFiles/list' || endpoint === 'workspaceFiles/changes') && typeof args.path !== 'string') {
       throw new RpcError('INVALID_MESSAGE', 'A workspace path is required.')
     }
     const sessionId = typeof args.workspaceFileScopeId === 'string'
@@ -1257,6 +1453,9 @@ export class HarnessRemoteBridge {
     if (!sessionWorkspace) {
       throw workspaceFileFailure('WORKSPACE_UNAVAILABLE', 'The workspace is unavailable.', 'authority-unavailable')
     }
+    if (legacyPathlessChanges) {
+      return payload
+    }
 
     const options = isRecord(args.options) ? args.options : undefined
     const rawBaseFile = endpoint === 'workspaceFiles/readBytes'
@@ -1272,6 +1471,25 @@ export class HarnessRemoteBridge {
       }
     }
 
+    // Recent Harness versions distinguish a complete binary read from a byte window.
+    const completeByteRead = endpoint === 'workspaceFiles/readBytes'
+      && isDshV022OrNewer(this.harnessVersion)
+      && isCompleteWorkspaceRead(args)
+
+    const inputPath = rawBaseFile ?? args.path
+    const fileRead = WORKSPACE_FILE_READ_ENDPOINTS.has(endpoint) || OFFICE_RENDER_ENDPOINTS.has(endpoint)
+    let external = typeof inputPath === 'string' && fileRead
+      ? await tmpFileRoot(inputPath, sessionWorkspace.root, sessionWorkspace.cwd) : undefined
+    if (!external && fileRead && typeof inputPath === 'string' && isAbsolute(inputPath)
+      && (process.platform !== 'win32' || /^[a-z]:[/\\][^:]*$/iu.test(inputPath))
+      && isPathOutside(relative(sessionWorkspace.root, inputPath)) && isPathOutside(relative(sessionWorkspace.cwd, inputPath))
+      && args.workspaceFileScopeId === sessionId && await this.sessionHasFullAccess(sessionId, signal)) {
+      external = { root: parse(inputPath).root, path: inputPath }
+    }
+    const root = external?.root ?? sessionWorkspace.root
+    const cwd = external?.root ?? sessionWorkspace.cwd
+    const verify = (path: string, complete = false) =>
+      this.verifyWorkspacePathContainment(root, path, endpoint, cwd, complete, external !== undefined)
     let safeRel: string
     if (rawBaseFile !== undefined) {
       const path = typeof args.path === 'string' ? args.path : ''
@@ -1283,30 +1501,32 @@ export class HarnessRemoteBridge {
       if (baseSegments.some(segment => segment === '..')) {
         throw workspaceFileFailure('WORKSPACE_PATH_DENIED', 'The requested workspace path is outside the workspace.', 'outside-root')
       }
-      const safeBaseRel = await this.verifyWorkspacePathContainment(sessionWorkspace.root, rawBaseFile, endpoint, sessionWorkspace.cwd)
-      const baseCandidate = resolve(sessionWorkspace.root, safeBaseRel)
+      const safeBaseRel = await verify(external?.path ?? rawBaseFile)
+      const baseCandidate = resolve(root, safeBaseRel)
       const baseDir = dirname(baseCandidate)
       const targetCandidate = resolve(baseDir, path)
-      safeRel = await this.verifyWorkspacePathContainment(sessionWorkspace.root, targetCandidate, endpoint, sessionWorkspace.cwd)
+      safeRel = await verify(targetCandidate, completeByteRead)
     } else {
       const path = typeof args.path === 'string' ? args.path : '.'
       const pathSegments = process.platform === 'win32' ? path.replaceAll('\\', '/').split('/') : path.split('/')
       if (pathSegments.some(segment => segment === '..')) {
         throw workspaceFileFailure('WORKSPACE_PATH_DENIED', 'The requested workspace path is outside the workspace.', 'outside-root')
       }
-      safeRel = await this.verifyWorkspacePathContainment(sessionWorkspace.root, path, endpoint, sessionWorkspace.cwd)
+      safeRel = await verify(external?.path ?? path, completeByteRead)
     }
 
+    signal.throwIfAborted()
+    const verifiedPath = external ? resolve(root, safeRel) : safeRel
     let finalArgs: Record<string, unknown> = isRecord(rootPayload.args)
-      ? { ...rootPayload.args, path: safeRel }
-      : { ...rootPayload, path: safeRel }
+      ? { ...rootPayload.args, path: verifiedPath }
+      : { ...rootPayload, path: verifiedPath }
 
     if (isRecord(finalArgs.options)) {
       const { baseFile: _baseFile, ...restOptions } = finalArgs.options
       finalArgs.options = restOptions
     }
     delete finalArgs.baseFile
-    if (endpoint === 'workspaceFiles/readBytes') {
+    if (endpoint === 'workspaceFiles/readBytes' && !completeByteRead) {
       const range = byteOrLineRange(finalArgs)
       const offset = typeof range.offset === 'number' && Number.isInteger(range.offset) && range.offset >= 0 ? range.offset : 0
       const rawLength = typeof range.length === 'number' && Number.isInteger(range.length) && range.length > 0 ? range.length : MAX_READ_BYTES
@@ -1327,6 +1547,21 @@ export class HarnessRemoteBridge {
       }
     }
     return isRecord(rootPayload.args) ? { ...rootPayload, args: finalArgs } : finalArgs
+  }
+
+  private async sessionHasFullAccess(sessionId: string, signal: AbortSignal): Promise<boolean> {
+    try {
+      if (!this.fullAccessPresetEnabled?.()) return false
+      const snapshot = await this.gateway.dispatch('session/projections', { args: { request: { sessionId } } }, signal)
+      if (!snapshot.ok || !isRecord(snapshot.value)) return false
+      const { kind, asOfSeq, values } = snapshot.value
+      // Older Harness versions omit kind on exact, sequenced snapshots.
+      return (kind === undefined || kind === 'sequenced') && Number.isSafeInteger(asOfSeq)
+        && isRecord(values) && isRecord(values.permissions) && values.permissions.currentValue === 'danger-full-access'
+    } catch {
+      signal.throwIfAborted()
+      return false
+    }
   }
 
   private async resolveWorkspaceRootForSession(
@@ -1364,7 +1599,9 @@ export class HarnessRemoteBridge {
     root: string,
     path: string,
     endpoint: string,
-    cwd = root,
+    cwd: string,
+    completeByteRead: boolean,
+    external: boolean,
   ): Promise<string> {
     const supplied = isAbsolute(path) ? resolve(path) : resolve(root, path)
     const cwdRelative = relative(resolve(cwd), supplied)
@@ -1384,20 +1621,21 @@ export class HarnessRemoteBridge {
       throw workspaceFileFailure('WORKSPACE_PATH_DENIED', 'The requested workspace path is outside the workspace.', 'outside-root')
     }
 
+    // Full Access and /tmp extend the read root, never the storage boundary.
+    // Check both the base file and its resolved target before probing the file.
+    const guard = await inspectWorkspacePath(candidate)
+    if (!guard.allowed && (external || guard.reason === 'dsh-home')) {
+      throw workspaceFileFailure('WORKSPACE_PATH_DENIED', 'The requested workspace path is protected.', 'outside-root')
+    }
+
     try {
       const rootLstat = await lstat(root)
       if (rootLstat.isSymbolicLink() || !rootLstat.isDirectory()) {
         throw workspaceFileFailure('WORKSPACE_PATH_DENIED', 'The workspace root is invalid or a symlink.', 'root-invalid')
       }
 
-      // Alpha.3's native tree follows workspace links outside the root. For
-      // Remote listings and watches, dispatch only the verified in-root path.
       if (endpoint === 'workspaceFiles/list' || endpoint === 'workspaceFiles/changes') {
-        const canonicalRel = relative(root, await realpath(candidate))
-        if (isPathOutside(canonicalRel)) {
-          throw workspaceFileFailure('WORKSPACE_PATH_DENIED', 'The requested workspace path is outside the workspace.', 'outside-root')
-        }
-        return canonicalRel === '' ? '.' : process.platform === 'win32' ? canonicalRel.replaceAll('\\', '/') : canonicalRel
+        return await resolveCanonicalWorkspaceTreePath(root, candidate)
       }
 
       const rel = relative(root, candidate)
@@ -1440,7 +1678,8 @@ export class HarnessRemoteBridge {
         throw workspaceFileFailure('WORKSPACE_PATH_DENIED', 'The requested workspace path is not a regular file.', 'not-regular-file')
       }
 
-      if (endpoint === 'workspaceFiles/readAll' && Number(info.size) > MAX_READ_BYTES) {
+      if (completeByteRead) this.assertCompleteWorkspaceReadSize(info.size)
+      if (endpoint === 'workspaceFiles/readAll' && info.size > MAX_READ_BYTES) {
         throw workspaceFileFailure('WORKSPACE_TOO_LARGE', 'The requested workspace file is too large.', 'too-large')
       }
 
@@ -1463,14 +1702,26 @@ export class HarnessRemoteBridge {
     }
   }
 
-  private requiresWorkspaceTreeContainment(): boolean {
-    return compareVersions(this.harnessVersion?.trim().replace(/^dsh-/, '') ?? '', '0.2.3-alpha.3') >= 0
-  }
+}
 
+function outlinedSessionId(payload: unknown): string | undefined {
+  if (!isRecord(payload)) return undefined
+  const args = isRecord(payload.args) ? payload.args : payload
+  const request = isRecord(args.request) ? args.request : args
+  const address = request.address
+  return isRecord(address) && address.kind === 'session' && typeof address.sessionId === 'string'
+    ? address.sessionId : undefined
 }
 
 function journalSessionId(payload: unknown): string | undefined {
-  const address = requestArgs(payload).address
+  if (!isPlainRecord(payload) || Reflect.ownKeys(payload).length !== 1 || !Object.hasOwn(payload, 'args') || !isPlainRecord(payload.args)) {
+    return undefined
+  }
+  const args = payload.args
+  if (Reflect.ownKeys(args).length !== 1 || !Object.hasOwn(args, 'request') || !isPlainRecord(args.request)) {
+    return undefined
+  }
+  const address = args.request.address
   return isRecord(address) && address.kind === 'session' && typeof address.sessionId === 'string'
     ? address.sessionId : undefined
 }
@@ -1481,6 +1732,11 @@ function isPathOutside(rel: string): boolean {
     return rel.startsWith('..\\') || rel.startsWith('../')
   }
   return rel.startsWith('../')
+}
+
+function isCompleteWorkspaceRead(args: Record<string, unknown>): boolean {
+  const options = isRecord(args.options) ? args.options : undefined
+  return !('range' in args || 'offset' in args || 'length' in args || (options !== undefined && 'range' in options))
 }
 
 function byteOrLineRange(args: Record<string, unknown>): Record<string, unknown> {
@@ -1733,13 +1989,7 @@ export async function dispatchCommandForHost(
   )
 }
 
-function decodeCanonicalBase64(value: string): Uint8Array {
-  const bytes = Buffer.from(value, 'base64')
-  if (bytes.toString('base64') !== value) throw new RpcError('INVALID_MESSAGE', 'The Harness Remote transfer chunk is invalid.')
-  return bytes
-}
-
-function normalizeWorkspaceBinaryResult(endpoint: string, result: TypertRpcResult): TypertRpcResult {
+function normalizeWorkspaceBinaryResult(endpoint: string, result: TypertRpcResult, rawBytes = false): TypertRpcResult {
   if (result.ok !== true || (endpoint !== 'workspaceFiles/readBytes' && !OFFICE_RENDER_ENDPOINTS.has(endpoint))) return result
   if (!isJsonRecord(result.value)) return result
   const directBytes = isBinary(result.value.data) ? result.value.data : undefined
@@ -1750,7 +2000,7 @@ function normalizeWorkspaceBinaryResult(endpoint: string, result: TypertRpcResul
     ok: true,
     value: {
       ...result.value,
-      data: Buffer.from(bytes).toString('base64'),
+      data: rawBytes ? bytes : Buffer.from(bytes).toString('base64'),
     },
   }
 }
@@ -1773,16 +2023,6 @@ function isJsonRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function concatChunks(chunks: readonly Uint8Array[], totalBytes: number): Uint8Array {
-  const result = new Uint8Array(totalBytes)
-  let offset = 0
-  for (const chunk of chunks) {
-    result.set(chunk, offset)
-    offset += chunk.byteLength
-  }
-  return result
-}
-
 function needsDirectoryFallback(result: TypertRpcResult): boolean {
   if (result.ok) return false
   const code = result.error.code.toLocaleLowerCase()
@@ -1796,157 +2036,35 @@ function needsDirectoryFallback(result: TypertRpcResult): boolean {
     || message.includes('directory-picker-unavailable')
 }
 
-const SESSION_PROJECTION_WHITELIST = new Set([
-  'permissions',
-  'remoteStatusKnown',
-  'codexStatus',
-  'inbox',
-  'agentTeam',
-  'turnOutline',
-  'imageLimits',
-  'turn',
-  'turnState',
-  'model',
-  'status',
-  'activeTurnId',
-  'modelSelection',
-  'userQuestions',
-  'agentPreset',
-  'sessionListMetadata',
-  'title',
-  'sessionTitle',
-  'conversationTitle',
-  'label',
-  'name',
-  'summary',
-  'metadata',
-  'session',
-  'data',
-  'view',
-  'sessionStats',
-  'tokenUsage',
+// DS-Bot registers its CLI engines in the shared LLM service. Other providers
+// also use local-* IDs, so match only agent routes and their @profile variants.
+const botAgentRoutes = new Set([
+  'local-devin-cli', 'local-claude-code', 'local-codex-cli', 'local-cursor-cli', 'local-copilot-cli',
+  'local-gemini-cli', 'local-antigravity', 'local-opencode', 'local-cline', 'local-kilo', 'local-goose',
+  'local-grok-cli', 'local-kimi-cli', 'local-qwen-code', 'local-codebuddy', 'local-qoder', 'local-minimax-code',
+  'local-glm-cli', 'local-kiro-cli', 'local-factory-droid', 'local-auggie', 'local-mistral-vibe', 'local-junie', 'local-iflow',
 ])
 
-const DANGEROUS_KEYS = new Set(['__proto__', 'prototype', 'constructor'])
-const MAX_WHITELIST_PROJECTION_BYTES = 64 * 1024
-const MAX_UNKNOWN_PROJECTION_BYTES = 4096
+function isBotAgentProvider(id: unknown): boolean {
+  return typeof id === 'string' && (id.startsWith('local-acp-') || botAgentRoutes.has(id.split('@', 1)[0]!))
+}
 
-function filterSessionProjections(session: unknown): unknown {
-  if (!isRecord(session) || !isRecord(session.projections) || !isRecord(session.projections.values)) {
-    return session
-  }
-  const originalValues = session.projections.values
-  const filteredValues: Record<string, unknown> = {}
-  let changed = false
-
-  for (const [key, value] of Object.entries(originalValues)) {
-    if (DANGEROUS_KEYS.has(key)) {
-      changed = true
-      continue
-    }
-    const isWhitelisted = SESSION_PROJECTION_WHITELIST.has(key)
-    const limitBytes = isWhitelisted ? MAX_WHITELIST_PROJECTION_BYTES : MAX_UNKNOWN_PROJECTION_BYTES
-    try {
-      const serialized = JSON.stringify(value)
-      if (typeof serialized === 'string' && Buffer.byteLength(serialized, 'utf8') <= limitBytes) {
-        filteredValues[key] = value
-      } else {
-        changed = true
-      }
-    } catch {
-      changed = true
-    }
-  }
-
-  if (!changed) return session
-
+function filterHarnessModelCatalog(value: unknown): unknown {
+  if (!isRecord(value) || !Array.isArray(value.groups)) return value
+  const keep = (entry: unknown) => !isRecord(entry) || !isBotAgentProvider(entry.id)
+  // Preserve the actual Host default even when it isn't a selectable option.
   return {
-    ...session,
-    projections: {
-      ...session.projections,
-      values: filteredValues,
-    },
+    ...value,
+    groups: value.groups.filter(keep),
+    ...(Array.isArray(value.routableProviders) && { routableProviders: value.routableProviders.filter(id => !isBotAgentProvider(id)) }),
+    ...(Array.isArray(value.failures) && { failures: value.failures.filter(keep) }),
   }
-}
-
-/**
- * A session catalogue above the client row bound cannot be listed at all: every
- * client validates the shared list against a fixed maximum (2 048 rows today)
- * before it filters by workspace, so one large account blanks the whole Remote
- * surface (measured 5 431 rows, 4 701 of them subagent Sessions). Degrade only
- * when the bound is actually exceeded, and degrade by dropping the rows that no
- * client lists as roots instead of failing the listing.
- */
-const SESSION_LIST_ROW_BUDGET = 2_048
-
-function trimSessionCatalogRows(endpoint: string | undefined, items: unknown[]): unknown[] {
-  if (endpoint !== 'session/list' || items.length <= SESSION_LIST_ROW_BUDGET) return items
-  const roots = items.filter(isListableRemoteSession)
-  const kept = roots.length > 0 ? roots : items
-  return kept.length <= SESSION_LIST_ROW_BUDGET
-    ? kept
-    : kept.slice().sort((left, right) => updatedAtOf(right) - updatedAtOf(left)).slice(0, SESSION_LIST_ROW_BUDGET)
-}
-
-function isListableRemoteSession(session: unknown): boolean {
-  return isRecord(session) && session.parentSessionId === undefined && session.origin === undefined
-}
-
-function updatedAtOf(session: unknown): number {
-  return isRecord(session) && typeof session.updatedAt === 'number' ? session.updatedAt : 0
-}
-
-/**
- * Harness 0.2.2 dropped the top-level `title` from SessionSummary rows; the
- * durable title stays in the projection block, so Remote lists render blank
- * names unless the Host lifts it back onto the row.
- */
-function withSessionRowTitle(session: unknown): unknown {
-  if (!isRecord(session) || (typeof session.title === 'string' && session.title !== '')) return session
-  const values = isRecord(session.projections) ? session.projections.values : undefined
-  const title = isRecord(values) ? values.title : undefined
-  return typeof title === 'string' && title !== '' ? { ...session, title } : session
-}
-
-export function filterSessionListProjections(result: TypertRpcResult): TypertRpcResult
-export function filterSessionListProjections(endpoint: string, result: TypertRpcResult): TypertRpcResult
-export function filterSessionListProjections(
-  resultOrEndpoint: TypertRpcResult | string,
-  maybeResult?: TypertRpcResult,
-): TypertRpcResult {
-  const endpoint = typeof resultOrEndpoint === 'string' ? resultOrEndpoint : undefined
-  const result = endpoint === undefined ? resultOrEndpoint as TypertRpcResult : maybeResult!
-  if (endpoint !== undefined && endpoint !== 'session/list' && endpoint !== 'session/search') return result
-  if (!result || !result.ok) return result
-  const filterList = (items: unknown[]): unknown[] => trimSessionCatalogRows(endpoint, items)
-    .map(filterSessionProjections)
-    .map(withSessionRowTitle)
-  if (isRecord(result.value)) {
-    let changed = false
-    const updated = { ...result.value }
-    if (Array.isArray(result.value.items)) {
-      updated.items = filterList(result.value.items)
-      changed = true
-    }
-    if (Array.isArray(result.value.sessions)) {
-      updated.sessions = filterList(result.value.sessions)
-      changed = true
-    }
-    if (changed) return { ...result, value: updated }
-  }
-  if (Array.isArray(result.value)) {
-    return {
-      ...result,
-      value: filterList(result.value),
-    }
-  }
-  return result
 }
 
 function filterRemotePluginInventory(endpoint: string, result: TypertRpcResult): TypertRpcResult {
   if (!result.ok) return result
   const isRemote = (value: unknown): boolean => typeof value === 'string'
-    && /^(?:ds-harness-remote|dsh-remote)(?:\/|$)/.test(value)
+    && /^(?:ds-harness-remote|dsh-remote|ds-remote)(?:\/|$)/.test(value)
   const filterEntries = (entries: unknown[]): unknown[] => entries.filter(entry =>
     !isRecord(entry) || !isRemote(entry.moduleName))
   if (endpoint === 'pluginManager/listPlugins' && Array.isArray(result.value)) {
@@ -1964,10 +2082,48 @@ function filterRemotePluginInventory(endpoint: string, result: TypertRpcResult):
   return result
 }
 
-function requestArgs(payload: unknown): Record<string, unknown> {
-  const root = record(payload)
-  const args = isRecord(root.args) ? root.args : root
-  return record(args.request ?? args._request ?? args)
+function typertArgsEnvelope(payload: Record<string, unknown>): Record<string, unknown> {
+  return isRecord(payload.args) ? payload.args : payload
+}
+
+async function canonicalRelativeInRoot(root: string, target: string): Promise<string> {
+  const canonical = await realpath(target)
+  if (process.platform === 'win32' && parse(root).root.toLowerCase() !== parse(canonical).root.toLowerCase()) {
+    throw workspaceFileFailure('WORKSPACE_PATH_DENIED', 'The requested workspace path is outside the workspace.', 'outside-root')
+  }
+  const canonicalRel = relative(root, canonical)
+  if (isPathOutside(canonicalRel)) {
+    throw workspaceFileFailure('WORKSPACE_PATH_DENIED', 'The requested workspace path is outside the workspace.', 'outside-root')
+  }
+  return canonicalRel
+}
+
+async function resolveCanonicalWorkspaceTreePath(root: string, candidate: string): Promise<string> {
+  const canonicalRel = await canonicalRelativeInRoot(root, candidate)
+  const safeRel = canonicalRel === '' ? '.' : (process.platform === 'win32' ? canonicalRel.replaceAll('\\', '/') : canonicalRel)
+  await canonicalRelativeInRoot(root, resolve(root, safeRel))
+  return safeRel
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const prototype: unknown = Object.getPrototypeOf(value)
+  return prototype === Object.prototype || prototype === null
+}
+
+function parseStrictArgsEnvelope(payload: unknown, message: string): Record<string, unknown> {
+  if (!isPlainRecord(payload) || Reflect.ownKeys(payload).length !== 1 || !Object.hasOwn(payload, 'args') || !isPlainRecord(payload.args)) {
+    throw new RpcError('INVALID_MESSAGE', message)
+  }
+  return { ...payload.args }
+}
+
+function parseStrictRequestEnvelope(payload: unknown, message: string): Record<string, unknown> {
+  const args = parseStrictArgsEnvelope(payload, message)
+  if (Reflect.ownKeys(args).length !== 1 || !Object.hasOwn(args, 'request') || !isPlainRecord(args.request)) {
+    throw new RpcError('INVALID_MESSAGE', message)
+  }
+  return { ...args.request }
 }
 
 function record(value: unknown): Record<string, unknown> {
@@ -2019,10 +2175,31 @@ function isCompactSnapshot(value: unknown): boolean {
 /** Whether one official plugin-manager row belongs to this Remote plugin or its bundle. */
 function remoteOwnedBundleRow(row: Record<string, unknown>, plugin: boolean): boolean {
   const remoteModule = (value: unknown): boolean => typeof value === 'string'
-    && /^(?:ds-harness-remote|dsh-remote)(?:\/|$)/.test(value)
+    && /^(?:ds-harness-remote|dsh-remote|ds-remote)(?:\/|$)/.test(value)
   if (remoteModule(plugin ? row.moduleName : row.name)) return true
   return !plugin && (!Array.isArray(row.rows)
     || row.rows.some(value => !isRecord(value) || remoteModule(value.moduleName))
     || (Array.isArray(row.overrides)
       && row.overrides.some(value => remoteModule(value))))
+}
+
+function extractHarnessTurnId(data: Record<string, unknown> | undefined): string | undefined {
+  if (data === undefined) return undefined
+  if (typeof data.nativeTurnId === 'string' && data.nativeTurnId.length > 0) return data.nativeTurnId
+  if (typeof data.turn === 'string' && data.turn.length > 0) return data.turn
+  if (typeof data.turn === 'number' && Number.isFinite(data.turn)) return String(data.turn)
+  return undefined
+}
+
+function mapHarnessTurnEndOutcome(reason: unknown): WorkspaceGitTurnOutcome {
+  const kind = typeof reason === 'string'
+    ? reason
+    : isRecord(reason) && typeof reason.kind === 'string'
+      ? reason.kind
+      : 'completed'
+  if (kind === 'error' || kind === 'failed') return 'failed'
+  if (kind === 'interrupted' || kind === 'cancelled' || kind === 'canceled' || kind === 'aborted' || kind === 'stopped') {
+    return 'stopped'
+  }
+  return 'completed'
 }

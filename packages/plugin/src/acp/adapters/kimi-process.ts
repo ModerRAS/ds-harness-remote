@@ -1,5 +1,5 @@
 import type { SafeLogger } from '../../logging.js'
-import type { CursorAcpInbound, CursorAcpOptions, SpawnCursorAcp } from './cursor-process.js'
+import type { AcpSessionRetentionOptions, CursorAcpInbound, CursorAcpOptions, SpawnCursorAcp } from './cursor-process.js'
 import { ClaudeAcpClient } from './claude-process.js'
 
 /** Default executables on PATH; a Host may override either through `acp.backends`. */
@@ -26,6 +26,8 @@ const TURN_RESET_UPDATES = new Set([
  * from the Host's own Kimi login/configuration (`kimi login`), so no interactive login runs here.
  */
 export class KimiAcpClient extends ClaudeAcpClient {
+  protected override readonly awaitHistoryCloseOnReturn = true
+  private readonly processLockedSessions = new Set<string>()
   private readonly activePromptCounts = new Map<string, number>()
   private readonly liveHistoryPromises = new Map<string, Promise<unknown[]>>()
   private readonly unloadedHistoryPromises = new Map<string, Promise<unknown[]>>()
@@ -35,10 +37,11 @@ export class KimiAcpClient extends ClaudeAcpClient {
     binary: string = KIMI_ACP_COMMAND,
     logger?: SafeLogger,
     spawnAcp?: SpawnCursorAcp,
-    options: Pick<CursorAcpOptions, 'args' | 'cwd'> = {},
+    options: Pick<CursorAcpOptions, 'args' | 'cwd'> & AcpSessionRetentionOptions = {},
   ) {
     super(binary, logger, spawnAcp, { ...options, args: options.args ?? [...KIMI_ACP_ARGS] }, 'kimi')
     super.onUnavailable(() => {
+      this.processLockedSessions.clear()
       this.activePromptCounts.clear()
       this.lastKnownHistory.clear()
     })
@@ -60,8 +63,8 @@ export class KimiAcpClient extends ClaudeAcpClient {
       }
     }
     if (method === 'session/load' && id !== undefined) {
-      while (this.unloadedHistoryPromises.has(id)) {
-        await this.unloadedHistoryPromises.get(id)?.catch(() => undefined)
+      while (this.liveHistoryPromises.has(id) || this.unloadedHistoryPromises.has(id)) {
+        await (this.liveHistoryPromises.get(id) ?? this.unloadedHistoryPromises.get(id))?.catch(() => undefined)
       }
       return super.call(method, params, timeoutMs)
     }
@@ -93,7 +96,12 @@ export class KimiAcpClient extends ClaudeAcpClient {
       if (inFlightLive) {
         return [...(await raceAbortSignal(inFlightLive, signal))]
       }
-      if (this.isSessionLoaded(sessionId)) {
+      const closing = this.pendingSessionClose(sessionId)
+      if (closing) {
+        await raceAbortSignal(closing, signal)
+        continue
+      }
+      if (this.isSessionLoaded(sessionId) || this.processLockedSessions.has(sessionId)) {
         const read = this.startHistoryRead(
           this.liveHistoryPromises,
           sessionId,
@@ -114,7 +122,16 @@ export class KimiAcpClient extends ClaudeAcpClient {
     }
   }
 
+  protected override onSessionLoaded(id: string): void {
+    this.processLockedSessions.add(id)
+  }
+
+  protected override onSessionReleased(id: string): void {
+    this.processLockedSessions.delete(id)
+  }
+
   override async close(): Promise<void> {
+    this.processLockedSessions.clear()
     this.activePromptCounts.clear()
     this.lastKnownHistory.clear()
     await super.close()
@@ -154,13 +171,11 @@ export class KimiAcpClient extends ClaudeAcpClient {
    * Strip that injected reminder only when preceded by user content in the same turn so a
    * literal `<system-reminder>` pasted as the sole user prompt is preserved.
    */
-  protected override filterHistoryUpdates(updates: CursorAcpInbound[]): CursorAcpInbound[] {
-    const filtered: CursorAcpInbound[] = []
+  protected override createHistoryFilter(): (message: CursorAcpInbound) => boolean {
     let hasUserChunkInTurn = false
-    for (const message of updates) {
+    return message => {
       if (message.kind !== 'notification' || message.method !== 'session/update' || !isRecord(message.params)) {
-        filtered.push(message)
-        continue
+        return true
       }
       const update = isRecord(message.params.update) ? message.params.update : undefined
       const kind = typeof update?.sessionUpdate === 'string' ? update.sessionUpdate : undefined
@@ -170,18 +185,16 @@ export class KimiAcpClient extends ClaudeAcpClient {
         const hasNonEmptyText = isText && (content.text as string).trim().length > 0
         const isImage = content?.type === 'image' && typeof content.mimeType === 'string' && typeof content.data === 'string'
         if (isText && hasUserChunkInTurn && KIMI_SYSTEM_REMINDER_RE.test(content.text as string)) {
-          continue
+          return false
         }
         if (hasNonEmptyText || isImage) hasUserChunkInTurn = true
-        filtered.push(message)
-        continue
+        return true
       }
       if (kind !== undefined && TURN_RESET_UPDATES.has(kind)) {
         hasUserChunkInTurn = false
       }
-      filtered.push(message)
+      return true
     }
-    return filtered
   }
 }
 

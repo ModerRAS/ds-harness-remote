@@ -72,8 +72,8 @@ export const MermaidBlock = memo(function MermaidBlock({ code }: { code: string 
     return <View>
       <CodeBlockView code={code} language="mermaid" />
       <Pressable accessibilityRole="button" onPress={() => setShowSource(false)} hitSlop={6} style={styles.backToDiagram}>
-        <Shapes size={14} color={colors.primary} />
-        <Text style={[styles.link, { color: colors.primary }]}>{t.diagram.showDiagram}</Text>
+        <Shapes size={14} color={colors.muted} />
+        <Text style={[styles.link, { color: colors.ink }]}>{t.diagram.showDiagram}</Text>
       </Pressable>
     </View>
   }
@@ -88,7 +88,7 @@ export const MermaidBlock = memo(function MermaidBlock({ code }: { code: string 
             <Code size={14} color={colors.muted} />
           </HeaderButton>
           <HeaderButton label={copied ? t.diagram.copied : t.diagram.copySource} onPress={copy}>
-            {copied ? <IconCheckOutline size={14} color="#10B981" /> : <IconCopyOutline size={14} color={colors.muted} />}
+            {copied ? <IconCheckOutline size={14} color={colors.success} /> : <IconCopyOutline size={14} color={colors.muted} />}
           </HeaderButton>
           {diagram !== undefined && <HeaderButton label={t.diagram.openFullScreen} onPress={() => setViewer(true)}>
             <Maximize2 size={14} color={colors.muted} />
@@ -98,7 +98,7 @@ export const MermaidBlock = memo(function MermaidBlock({ code }: { code: string 
       <View onLayout={onLayout} style={styles.body}>
         {diagram === undefined
           ? <View style={styles.placeholder}>
-            <ActivityIndicator color={colors.primary} />
+            <ActivityIndicator color={colors.muted} />
             <Text style={{ color: colors.muted }}>{t.diagram.rendering}</Text>
           </View>
           : <Pressable accessibilityRole="imagebutton" accessibilityLabel={`${t.diagram.label}. ${t.diagram.openFullScreen}`}
@@ -107,8 +107,8 @@ export const MermaidBlock = memo(function MermaidBlock({ code }: { code: string 
               ? <InlineDiagram diagram={diagram} xml={diagram.inline} width={width} />
               : diagram.inline !== undefined
                 ? <View style={styles.placeholder} />
-                : <View style={[styles.fullScreenCard, { backgroundColor: colors.primarySoft }]}>
-                  <Maximize2 size={18} color={colors.primary} />
+                : <View style={[styles.fullScreenCard, { backgroundColor: colors.surfaceStrong }]}>
+                  <Maximize2 size={18} color={colors.muted} />
                   <Text style={[styles.cardTitle, { color: colors.ink }]}>{t.diagram.fullScreenOnly}</Text>
                   <Text style={{ color: colors.muted }}>{t.diagram.tapToOpen}</Text>
                 </View>}
@@ -151,7 +151,7 @@ function DiagramViewer({ diagram, onClose, onCopy, copied }: { diagram: MermaidD
         </Pressable>
         <Text style={[styles.viewerTitle, { color: colors.ink }]}>{t.diagram.label}</Text>
         <Pressable onPress={onCopy} accessibilityRole="button" accessibilityLabel={copied ? t.diagram.copied : t.diagram.copySource} hitSlop={8} style={styles.viewerButton}>
-          {copied ? <IconCheckOutline size={20} color="#10B981" /> : <IconCopyOutline size={20} color={colors.ink} />}
+          {copied ? <IconCheckOutline size={20} color={colors.success} /> : <IconCopyOutline size={20} color={colors.ink} />}
         </Pressable>
       </View>
       <WebView source={{ html, baseUrl: 'about:blank' }} style={{ flex: 1, backgroundColor: colors.background }}

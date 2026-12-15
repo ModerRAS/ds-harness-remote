@@ -56,6 +56,11 @@ export function normalizeServerUrl(input: string): string {
   return url.toString().replace(/\/$/, '')
 }
 
+// Cached routes only carry an origin. Do not infer membership from its hostname.
+export function gatewayLane(baseUrl: string, gateway: string): string {
+  return gateway === baseUrl ? 'primary' : 'other'
+}
+
 export function websocketUrl(baseUrl: string): string {
   const url = new URL(normalizeServerUrl(baseUrl))
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'

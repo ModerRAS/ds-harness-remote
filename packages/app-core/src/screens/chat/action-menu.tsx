@@ -1,8 +1,8 @@
-import { Camera, ChevronRight, FileText, Folder, Images, Layers, MessageSquare, ShieldAlert, Terminal, X, type LucideIcon } from 'lucide-react-native'
+import { Camera, ChevronRight, FileText, Folder, Images, Layers, MessageSquare, ShieldAlert, Terminal, Users, X, type LucideIcon } from 'lucide-react-native'
 import { ActivityIndicator, Pressable, ScrollView, Text, View } from 'react-native'
 import { strings } from '../../locales/i18n'
 import { GroupCard, IconButton } from '../../ui/components'
-import { androidRipple } from '../../ui/platform-style'
+import { Toggle } from '../../ui/toggle'
 import { useTheme } from '../../ui/theme-context'
 import { useThemedStyles } from '../../ui/use-themed-styles'
 import { usePickerListMaxHeight } from './modal'
@@ -37,12 +37,17 @@ type Props = {
   onOpenMode: () => void
   onOpenTools: () => void
   onOpenPermissions: () => void
+  agentTeamAvailable?: boolean
+  agentTeamEnabled?: boolean
+  agentTeamToggling?: boolean
+  onToggleAgentTeam?: (enabled: boolean) => void
 }
 
 export function ChatActionMenu({ visible, onClose, anchor, attachmentPicking,
   takePhoto, pickImages, pickFiles, workspaceLabel, modeLabel, supportsModeSelection,
   agentPresetSelecting, toolsAvailable, permissionsAvailable, permissionSelecting,
   permissionDisabled, permissionLabel, onReferenceChat, onOpenWorkspace, onOpenMode, onOpenTools, onOpenPermissions,
+  agentTeamAvailable, agentTeamEnabled, agentTeamToggling, onToggleAgentTeam,
   onDismiss, runAfterClose }: Props) {
   const { colors } = useTheme()
   const styles = useThemedStyles(createStyles)
@@ -114,7 +119,6 @@ export function ChatActionMenu({ visible, onClose, anchor, attachmentPicking,
       onPress: () => runAction(onOpenPermissions),
     })
   }
-  const ripple = androidRipple(colors)
   return (
     // `sheet` keeps one form on wide windows: `anchor` is deliberately cleared
     // while the IME settles (chat-screen.tsx), and an adaptive promotion would
@@ -132,7 +136,6 @@ export function ChatActionMenu({ visible, onClose, anchor, attachmentPicking,
             accessibilityLabel={strings.chat.takePhoto}
             accessibilityState={{ disabled: attachmentPicking }}
             disabled={attachmentPicking}
-            android_ripple={ripple}
             onPress={() => runAction(() => { void takePhoto() })}
             style={({ pressed }) => [styles.plusCard, pressed && styles.plusMenuOptionPressed, attachmentPicking && styles.plusMenuOptionDisabled]}
           >
@@ -144,7 +147,6 @@ export function ChatActionMenu({ visible, onClose, anchor, attachmentPicking,
             accessibilityLabel={strings.chat.photos}
             accessibilityState={{ disabled: attachmentPicking }}
             disabled={attachmentPicking}
-            android_ripple={ripple}
             onPress={() => runAction(() => { void pickImages() })}
             style={({ pressed }) => [styles.plusCard, pressed && styles.plusMenuOptionPressed, attachmentPicking && styles.plusMenuOptionDisabled]}
           >
@@ -156,7 +158,6 @@ export function ChatActionMenu({ visible, onClose, anchor, attachmentPicking,
             accessibilityLabel={strings.chat.files}
             accessibilityState={{ disabled: attachmentPicking }}
             disabled={attachmentPicking}
-            android_ripple={ripple}
             onPress={() => runAction(() => { void pickFiles() })}
             style={({ pressed }) => [styles.plusCard, pressed && styles.plusMenuOptionPressed, attachmentPicking && styles.plusMenuOptionDisabled]}
           >
@@ -174,7 +175,6 @@ export function ChatActionMenu({ visible, onClose, anchor, attachmentPicking,
                 accessibilityLabel={row.accessibilityLabel}
                 accessibilityState={row.disabled ? { disabled: true } : undefined}
                 disabled={row.disabled}
-                android_ripple={ripple}
                 onPress={row.onPress}
                 style={({ pressed }) => [
                   styles.plusMenuOption,
@@ -197,6 +197,41 @@ export function ChatActionMenu({ visible, onClose, anchor, attachmentPicking,
               </Pressable>
             )
           })}
+          {agentTeamAvailable && onToggleAgentTeam !== undefined && (
+            <Pressable
+              key="agent-team"
+              accessibilityRole="switch"
+              accessibilityLabel={strings.chat.agentTeam}
+              accessibilityState={{
+                checked: agentTeamEnabled === true,
+                disabled: agentTeamToggling === true,
+                busy: agentTeamToggling === true,
+              }}
+              disabled={agentTeamToggling === true}
+              onPress={() => onToggleAgentTeam(!agentTeamEnabled)}
+              style={({ pressed }) => [
+                styles.plusMenuOption,
+                pressed && styles.plusMenuOptionPressed,
+                agentTeamToggling && styles.plusMenuOptionDisabled,
+              ]}
+            >
+              <View style={styles.plusMenuOptionIcon}>
+                <Users size={19} color={colors.ink} strokeWidth={1.8} />
+              </View>
+              <View style={[styles.plusMenuOptionBody, menuRows.length > 0 && styles.plusMenuOptionDivider]}>
+                <Text style={styles.plusMenuOptionText}>{strings.chat.agentTeam}</Text>
+                <View style={styles.plusMenuOptionValue}>
+                  {agentTeamToggling && <ActivityIndicator size="small" color={colors.muted} />}
+                  <Toggle
+                    value={agentTeamEnabled === true}
+                    disabled={agentTeamToggling === true}
+                    accessibilityLabel={strings.chat.agentTeam}
+                    onValueChange={onToggleAgentTeam}
+                  />
+                </View>
+              </View>
+            </Pressable>
+          )}
         </GroupCard>
       </ScrollView>
     </SheetModal>

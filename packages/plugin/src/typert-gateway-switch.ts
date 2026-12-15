@@ -1,5 +1,6 @@
 import { WORKSPACE_BINARY_ENDPOINTS } from './remote-typert-gateway.js'
 import { openRemoteTerminal } from './terminal-carrier-compat.js'
+import { remoteUnaryEndpoint } from './typert-unary-compat.js'
 import type {
   LegacyWireStreamOpen,
   LocalTypertGateway,
@@ -86,10 +87,13 @@ export class TypertGatewaySwitch {
   local(callingPeer?: unknown): LocalTypertGateway {
     // A local carrier always needs an owner Peer: the official Gateway reads
     // `peer.signal`, `peer.principal` and `peer.interactions` for streams and
-    // access decisions. Resolve the fallback once so every call through this
-    // gateway shares the same peer lifetime.
-    const peer = callingPeer ?? this.fallbackPeer?.()
-    const invoke: RemoteInvoke = request => this.localInvoke({ ...request, ...(peer === undefined ? {} : { peer }) })
+    // access decisions. Resolve the fallback lazily per call so cleared plugin
+    // fallback state takes effect immediately.
+    const resolvePeer = (): unknown => callingPeer ?? this.fallbackPeer?.()
+    const invoke: RemoteInvoke = request => {
+      const peer = resolvePeer()
+      return this.localInvoke({ ...request, ...(peer === undefined ? {} : { peer }) })
+    }
     const dispatch: CarrierDispatch = this.localDispatch === undefined ? (async (endpoint, payload, signal) => {
       try {
         const request = requestFromCarrier(endpoint, payload, signal)
@@ -97,15 +101,23 @@ export class TypertGatewaySwitch {
       } catch (error) {
         return { ok: false, error: this.failure(error) }
       }
-    }) : (endpoint, payload, signal) => this.localDispatch!(endpoint, payload, signal, peer)
+    }) : (endpoint, payload, signal) => this.localDispatch!(endpoint, payload, signal, resolvePeer())
     const open: CarrierOpen = this.localOpen === undefined ? (async (endpoint, payload, signal) => {
       if (this.localStream === undefined) throw new Error('The local Harness Gateway does not support Remote streams.')
+      const peer = resolvePeer()
       return this.localStream({ ...requestFromCarrier(endpoint, payload, signal), ...(peer === undefined ? {} : { peer }) })
-    }) : (endpoint, payload, signal, uplink) => this.localOpen!(endpoint, payload, signal, uplink, peer)
+    }) : (endpoint, payload, signal, uplink) => this.localOpen!(endpoint, payload, signal, uplink, resolvePeer())
     return {
       invoke,
-      peer,
-      ...(this.localStream === undefined ? {} : { stream: (request: TypertGatewayRequest) => this.localStream!({ ...request, ...(peer === undefined ? {} : { peer }) }) }),
+      get peer(): unknown {
+        return resolvePeer()
+      },
+      ...(this.localStream === undefined ? {} : {
+        stream: (request: TypertGatewayRequest) => {
+          const peer = resolvePeer()
+          return this.localStream!({ ...request, ...(peer === undefined ? {} : { peer }) })
+        },
+      }),
       dispatch,
       open,
       failure: error => this.failure(error),
@@ -138,7 +150,7 @@ export class TypertGatewaySwitch {
         // every carrier argument; Peer objects never cross the Remote tunnel.
         return this.remoteTarget === undefined || isLocalOnlyEndpoint(endpoint)
           ? this.localDispatch!(...args)
-          : this.remoteTarget.dispatch(endpoint, payload, signal).then(
+          : this.remoteTarget.dispatch(remoteUnaryEndpoint(endpoint), payload, signal).then(
             result => workspaceConnectionResult(endpoint, result),
             error => ({ ok: false, error: this.failure(error) }),
           )
@@ -227,8 +239,16 @@ export class TypertGatewaySwitch {
   }
 
   private selectInvoke(request: TypertGatewayRequest): Promise<unknown> {
-    if (isLocalOnlyEndpoint(endpointOf(request))) return this.localInvoke(request)
-    if (this.remoteTarget !== undefined) return this.remoteTarget.invoke(request).then(value => normalizeTerminalEnvironment(endpointOf(request), value))
+    const endpoint = endpointOf(request)
+    if (isLocalOnlyEndpoint(endpoint)) return this.localInvoke(request)
+    if (this.remoteTarget !== undefined) {
+      const remoteEndpoint = remoteUnaryEndpoint(endpoint)
+      if (remoteEndpoint === endpoint) {
+        return this.remoteTarget.invoke(request).then(value => normalizeTerminalEnvironment(endpoint, value))
+      }
+      const [namespace, method] = remoteEndpoint.split('/')
+      return this.remoteTarget.invoke({ ...request, namespace: namespace!, method: method! })
+    }
     if (request.namespace !== 'commands' || !isRemoteCommandMethod(request.method) || this.remoteInvoke === undefined) {
       return this.localInvoke(request)
     }
@@ -300,6 +320,15 @@ function linkControl(signal: AbortSignal): AbortController {
   return control
 }
 
+function hasPeerSignal(peer: unknown): boolean {
+  if (!isRecord(peer)) return false
+  const signal = peer.signal
+  return typeof signal === 'object'
+    && signal !== null
+    && typeof (signal as { aborted?: unknown }).aborted === 'boolean'
+    && typeof (signal as { addEventListener?: unknown }).addEventListener === 'function'
+}
+
 /**
  * Adapt the running release's carrier opener to the plugin's 3-argument
  * `(endpoint, payload, signal)` seam without leaking the argument displacement.
@@ -311,7 +340,7 @@ function createLocalOpen(gateway: TypertGatewayLike, runtime: RuntimeGateway): C
   const open = runtime.openWireStream
   if (open !== undefined) {
     return usesRc1Arity(open)
-      ? (endpoint, payload, signal, uplink, peer) => peer === undefined
+      ? (endpoint, payload, signal, uplink, peer) => !hasPeerSignal(peer)
         ? Promise.reject(missingPeerError(endpoint))
         : (open as Rc1OpenWireStream).call(runtime, endpoint, payload, uplink ?? endedUplink(), peer, signal, linkControl(signal))
       : (endpoint, payload, signal) => (open as CarrierOpen).call(runtime, endpoint, payload, signal)
@@ -321,7 +350,7 @@ function createLocalOpen(gateway: TypertGatewayLike, runtime: RuntimeGateway): C
   const wireOpen = wire.open
   if (usesRc1Arity(wireOpen)) {
     const rc1 = wireOpen as Rc1WireStreamOpen
-    return (endpoint, payload, signal, uplink, peer) => peer === undefined
+    return (endpoint, payload, signal, uplink, peer) => !hasPeerSignal(peer)
       ? Promise.reject(missingPeerError(endpoint))
       : rc1.call(wire, endpoint, payload, uplink ?? endedUplink(), peer, signal)
   }

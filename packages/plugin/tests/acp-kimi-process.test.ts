@@ -8,7 +8,6 @@ import { KimiAcpClient } from '../src/acp/adapters/kimi-process.js'
 import { AcpSessionModelState } from '../src/acp/adapters/session-models.js'
 import { ACP_CATALOG_BACKENDS, acpBackendLabel, acpBackendProvider, acpWorkspacePrefix } from '../src/acp/virtual-catalog.js'
 import { sessionPrefix } from '../src/acp/virtual-contract.js'
-import { remoteHostFeatures } from '../src/client-capabilities.js'
 import { ClientControl } from '../src/client-control.js'
 import { pendingWorkspaceSelectionKey, storedWorkspaceSelection } from '../src/client/navigation.js'
 
@@ -56,6 +55,25 @@ function setup(handle?: (message: Wire, child: ReturnType<typeof fakeProcess>) =
 }
 
 describe('KimiAcpClient', () => {
+  it('reads a locally evicted, still locked session on the owning process', async () => {
+    const { client, children, spawn } = setup((message, child) => {
+      if (message.method !== 'session/load') return false
+      child.update(message.params.sessionId, chunk('user_message_chunk', 'saved question'))
+      child.reply(message, {})
+      return true
+    })
+    try {
+      await client.start()
+      for (let i = 0; i < 31; i++) await client.call('session/load', { sessionId: `saved-${i}`, cwd: '/tmp' })
+      expect(client.isSessionLoaded('saved-0')).toBe(false)
+      const events = await client.history('saved-0', '/tmp')
+      expect(events).toContainEqual(expect.objectContaining({ event: expect.objectContaining({ type: 'user/message' }) }))
+      expect(spawn).toHaveBeenCalledOnce()
+      expect(client.isSessionLoaded('saved-0')).toBe(false)
+      expect(children[0].sent.filter(m => m.method === 'session/load' && m.params.sessionId === 'saved-0')).toHaveLength(2)
+    } finally { await client.close() }
+  })
+
   it('spawns `kimi acp`, exposes configOptions model/thinking and modes without interactive auth', async () => {
     let selectedModel = 'deepseek/deepseek-flash'
     let selectedThinking = 'high'
@@ -393,17 +411,6 @@ describe('KimiAcpClient', () => {
         false,
       ).loginCommand).toBeDefined()
     }
-    expect(remoteHostFeatures()).toEqual({
-      commandList: false,
-      fileViewer: false,
-      terminal: false,
-      remoteGateway: false,
-      codex: false,
-      cursor: false,
-      antigravity: false,
-      opencode: false,
-      pluginRoute: false,
-    })
 
     const store = new Map<string, string>()
     Object.defineProperty(globalThis, 'window', {
@@ -510,7 +517,7 @@ describe('KimiAcpClient', () => {
       // Trigger timeout in readLiveHistory (unresponded session/load).
       dropLoad = true
       const failedRead = client.history('kimi-meta-1', '/work/repo').catch(err => err)
-      await vi.advanceTimersByTimeAsync(65_000)
+      await vi.advanceTimersByTimeAsync(125_000)
       expect(await failedRead).toMatchObject({ code: 'KIMI_REQUEST_TIMEOUT' })
 
       dropLoad = false
@@ -668,5 +675,94 @@ describe('KimiAcpClient', () => {
       expect(inbound).not.toHaveBeenCalled()
       expect(children[0]!.sent.find(m => m.id === 'kimi-perm-1')?.result).toEqual({ outcome: { outcome: 'cancelled' } })
     } finally { await client.close() }
+  })
+
+  it('waits for temporary history process exit before returning so Kimi releases its session lock', async () => {
+    let releaseTempExit: (() => void) | undefined
+    const children: ReturnType<typeof fakeProcess>[] = []
+    const client = new KimiAcpClient(undefined, undefined, () => {
+      const child = fakeProcess()
+      const index = children.push(child) - 1
+      if (index === 1) {
+        child.child.kill = vi.fn(() => {
+          Object.assign(child.child, { killed: true })
+          releaseTempExit = () => {
+            Object.assign(child.child, { exitCode: 0 })
+            child.child.emit('exit', 0, null)
+          }
+          return true
+        })
+      }
+      child.stdin.on('data', data => {
+        for (const line of String(data).trim().split('\n')) {
+          if (!line) continue
+          const message = JSON.parse(line) as Wire
+          child.sent.push(message)
+          if (message.method === 'session/load') {
+            child.update('kimi-lock', chunk('user_message_chunk', 'hi'))
+          }
+          if (message.id !== undefined) child.reply(message, {})
+        }
+      })
+      return child.child
+    })
+    try {
+      await client.start()
+      let resolved = false
+      const pendingHistory = client.history('kimi-lock', '/work/repo').then(events => {
+        resolved = true
+        return events
+      })
+      await vi.waitFor(() => expect(releaseTempExit).toBeDefined())
+      await tick()
+      expect(resolved).toBe(false)
+      releaseTempExit!()
+      const events = await pendingHistory
+      expect(resolved).toBe(true)
+      expect(events.length).toBeGreaterThan(0)
+    } finally {
+      releaseTempExit?.()
+      await client.close()
+    }
+  })
+
+  it('streams createHistoryFilter across >8 MiB multi-turn FIFO eviction on unloaded and live reads', async () => {
+    const literalReminder = '<system-reminder>literal user prompt</system-reminder>'
+    const emitTurns = (child: ReturnType<typeof fakeProcess>, sid: string) => {
+      for (let turn = 0; turn < 5; turn++) {
+        child.update(sid, chunk('user_message_chunk', turn === 4 ? literalReminder : `q-${turn}`))
+        child.update(sid, chunk('user_message_chunk', `<system-reminder>synthetic-${turn}</system-reminder>`))
+        child.update(sid, chunk('agent_message_chunk', `a-${turn}:` + 'k'.repeat(2 * 1024 * 1024)))
+      }
+    }
+    const { client } = setup((message, child) => {
+      if (message.method === 'session/load') {
+        emitTurns(child, message.params.sessionId)
+        queueMicrotask(() => child.reply(message, {}))
+        return true
+      }
+      return false
+    })
+    try {
+      await client.start()
+      // Unloaded history() via temporary process
+      const unloaded = await client.history('kimi-fifo', '/work/repo') as Array<{ event: { type: string; data: any } }>
+      const unloadedUsers = unloaded.filter(e => e.event.type === 'user/message')
+      expect(unloadedUsers.length).toBeGreaterThanOrEqual(2)
+      expect(unloadedUsers.length).toBeLessThan(5)
+      expect(unloadedUsers.at(-1)?.event.data.content).toEqual([{ type: 'text', text: literalReminder }])
+      expect(JSON.stringify(unloaded)).not.toContain('synthetic-')
+
+      // Live readLiveHistory() via loaded session
+      await client.call('session/load', { sessionId: 'kimi-fifo-live', cwd: '/work/repo', mcpServers: [] })
+      const live = await client.history('kimi-fifo-live', '/work/repo') as Array<{ event: { type: string; data: any } }>
+      const liveUsers = live.filter(e => e.event.type === 'user/message')
+      expect(liveUsers.length).toBeGreaterThanOrEqual(2)
+      expect(liveUsers.length).toBeLessThan(5)
+      expect(liveUsers.at(-1)?.event.data.content).toEqual([{ type: 'text', text: literalReminder }])
+      expect(JSON.stringify(live)).not.toContain('synthetic-')
+    } finally {
+      await client.close()
+    }
   })
 })

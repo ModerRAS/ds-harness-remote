@@ -106,6 +106,8 @@ export const cryptoFramework = {
 interface StoreModule {
   SecureStore: new () => {
     init(context: any): Promise<void>
+    loadHostGateway(scope: string): string
+    saveHostGateway(scope: string, origin: string): Promise<void>
     loadIdentity(): Promise<{ privateKey: string } | undefined>
     saveIdentity(identity: object): Promise<void>
     loadCredentials(config?: typeof activeConfig): Promise<typeof pair | undefined>
@@ -114,6 +116,8 @@ interface StoreModule {
     resetIdentity(): Promise<void>
     saveConfig(config: typeof activeConfig): Promise<void>
     loadConfig(): Promise<typeof activeConfig | undefined>
+    loadTransportPreference(): number
+    saveTransportPreference(value: number): void
   }
   AppRuntime: new () => {
     store: InstanceType<StoreModule['SecureStore']>
@@ -203,6 +207,22 @@ beforeEach(() => {
   mod.assetState.failAdd = false
   mod.assetState.failAddsLeft = 0
   mod.preferenceRows.clear()
+})
+
+it('restores gateway assignments independently after recreating the store', async () => {
+  const store = new mod.SecureStore()
+  await store.init({})
+  await store.saveHostGateway('alice-host-1', 'https://pro.r2049.cn')
+  await store.saveHostGateway('alice-host-2', 'https://dsh.r2049.cn')
+  const restarted = new mod.SecureStore()
+  await restarted.init({})
+  expect(restarted.loadHostGateway('alice-host-1')).toBe('https://pro.r2049.cn')
+  expect(restarted.loadHostGateway('bob-host-1')).toBe('')
+  await restarted.saveHostGateway('alice-host-1', '')
+  expect(store.loadHostGateway('alice-host-1')).toBe('')
+  expect(store.loadHostGateway('alice-host-2')).toBe('https://dsh.r2049.cn')
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 301_000)
+  try { expect(restarted.loadHostGateway('alice-host-2')).toBe('') } finally { clock.mockRestore() }
 })
 
 describe('legacy private key migration', () => {
@@ -445,5 +465,31 @@ describe('account credential scope and legacy profile cleanup', () => {
     expect(prefs().has(KEY_CREDENTIALS)).toBe(false)
     expect(prefs().has(LEGACY_PROFILES)).toBe(false)
     expect(await store.loadCredentials(activeConfig)).toBeUndefined()
+  })
+})
+
+describe('connection mode preference', () => {
+  it('defaults to automatic and survives a store restart', async () => {
+    const store = new mod.SecureStore()
+    await store.init({})
+    expect(store.loadTransportPreference()).toBe(0)
+    store.saveTransportPreference(1)
+    expect(store.loadTransportPreference()).toBe(1)
+    const restarted = new mod.SecureStore()
+    await restarted.init({})
+    expect(restarted.loadTransportPreference()).toBe(1)
+    restarted.saveTransportPreference(2)
+    expect(restarted.loadTransportPreference()).toBe(2)
+  })
+
+  it('falls back to automatic for corrupt or out-of-range values', async () => {
+    const store = new mod.SecureStore()
+    await store.init({})
+    prefs().set('dshremote.transportPreference.v1', 'bogus')
+    expect(store.loadTransportPreference()).toBe(0)
+    prefs().set('dshremote.transportPreference.v1', '3')
+    expect(store.loadTransportPreference()).toBe(0)
+    prefs().set('dshremote.transportPreference.v1', '-1')
+    expect(store.loadTransportPreference()).toBe(0)
   })
 })

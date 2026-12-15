@@ -13,8 +13,8 @@ import type {
   RtcSessionDescriptionInit,
   RtcStats,
   RtcStatsEntry,
-} from '@dsh-remote/webrtc'
-import { normalizeSdpMLineIndex } from '@dsh-remote/protocol'
+} from '@ds-harness-remote/webrtc'
+import { normalizeSdpMLineIndex } from '@ds-harness-remote/protocol'
 
 interface HelperResponse {
   id: number
@@ -54,28 +54,57 @@ interface PendingRequest {
   reject: (error: Error) => void
 }
 
+export interface ExternalNativeCrashEvent {
+  code: number | null
+  signal: NodeJS.Signals | null
+  error?: Error
+}
+
+export interface ExternalNativeRtcOptions {
+  onUnexpectedCrash?: (event: ExternalNativeCrashEvent) => void
+}
+
+let externalNativeDisabled = false
+
+export function isExternalNativeRtcDisabled(): boolean {
+  return externalNativeDisabled
+}
+
+export function disableExternalNativeRtc(): void {
+  externalNativeDisabled = true
+  cachedExternalFactory = undefined
+}
+
+export function resetExternalNativeRtcCacheForTests(): void {
+  externalNativeDisabled = false
+  cachedExternalFactory = undefined
+  cachedExternalFactoryResolved = false
+}
+
 let cachedExternalFactory: RtcPeerConnectionFactory | undefined
 let cachedExternalFactoryResolved = false
 let cachedNodeBinary: string | undefined
 let cachedNodeBinaryResolved = false
 
 export async function loadExternalNativeRtcFactory(): Promise<RtcPeerConnectionFactory | undefined> {
+  if (externalNativeDisabled) return undefined
   if (cachedExternalFactory !== undefined) return cachedExternalFactory
   if (cachedExternalFactoryResolved) return undefined
   cachedExternalFactoryResolved = true
   const nodeBinary = resolveExternalNodeBinaryForRtc()
   if (nodeBinary === undefined) return undefined
-  cachedExternalFactory = buildExternalNativeRtcFactory(nodeBinary)
+  cachedExternalFactory = buildExternalNativeRtcFactory(nodeBinary, undefined, { onUnexpectedCrash: disableExternalNativeRtc })
   return cachedExternalFactory
 }
 
 export function buildExternalNativeRtcFactory(
   nodeBinary: string,
   requireFrom = resolveNativeRtcRequireFrom(),
+  options: ExternalNativeRtcOptions = {},
 ): RtcPeerConnectionFactory {
   return {
     create(configuration) {
-      return new ExternalNativePeerConnection(nodeBinary, requireFrom, configuration)
+      return new ExternalNativePeerConnection(nodeBinary, requireFrom, configuration, options.onUnexpectedCrash)
     },
   }
 }
@@ -98,17 +127,26 @@ export function resolveNativeRtcRequireFrom(moduleUrl = import.meta.url): string
   }
 }
 
+type ExternalNodeProbeResult = 'usable' | 'missing-package' | 'unusable'
+
 function resolveExternalNodeBinaryForRtc(): string | undefined {
   if (cachedNodeBinaryResolved) return cachedNodeBinary
   cachedNodeBinaryResolved = true
   const requireFrom = resolveNativeRtcRequireFrom()
   for (const candidate of nodeBinaryCandidates()) {
-    if (isUsableExternalNode(candidate, requireFrom)) {
+    const result = probeExternalNode(candidate, requireFrom)
+    if (result === 'usable') {
       cachedNodeBinary = candidate
       return candidate
     }
+    if (result === 'missing-package') return undefined
   }
   return undefined
+}
+
+function isElectronRuntime(): boolean {
+  const versions = process.versions as NodeJS.ProcessVersions & { electron?: string }
+  return typeof versions.electron === 'string' || process.env.ELECTRON_RUN_AS_NODE === '1'
 }
 
 function nodeBinaryCandidates(): string[] {
@@ -118,6 +156,7 @@ function nodeBinaryCandidates(): string[] {
     if (!candidates.includes(value)) candidates.push(value)
   }
   add(process.env.DSH_REMOTE_NODE)
+  if (!isElectronRuntime()) add(process.execPath)
   addBundledPrimaryRuntimeNode(candidates, process.env.DSH_PRIMARY_RUNTIME)
   addBundledPrimaryRuntimeNode(candidates, process.env.DSH_BUNDLED_PRIMARY_RUNTIME)
   add(process.env.NODE)
@@ -156,7 +195,11 @@ function nvmNodeCandidates(): string[] {
 }
 
 export function isUsableExternalNode(candidate: string, requireFrom: string): boolean {
-  if (!isExecutableFile(candidate)) return false
+  return probeExternalNode(candidate, requireFrom) === 'usable'
+}
+
+function probeExternalNode(candidate: string, requireFrom: string): ExternalNodeProbeResult {
+  if (!isExecutableFile(candidate)) return 'unusable'
   const env: NodeJS.ProcessEnv = { ...process.env, DSH_REMOTE_RTC_HELPER_REQUIRE_FROM: requireFrom }
   // A candidate can be the Desktop's Electron executable or a launcher for it.
   // Probe in Node mode so it cannot open a second Desktop and leave its Host
@@ -169,10 +212,17 @@ export function isUsableExternalNode(candidate: string, requireFrom: string): bo
       "import { createRequire } from 'node:module';",
       "const require = createRequire(process.env.DSH_REMOTE_RTC_HELPER_REQUIRE_FROM);",
       "if (process.versions.electron) throw new Error('electron-node');",
-      "const wrtc = require('@roamhq/wrtc');",
-      "const RTCPeerConnection = wrtc.RTCPeerConnection ?? wrtc.default?.RTCPeerConnection;",
-      "if (typeof RTCPeerConnection !== 'function') throw new Error('missing-rtc');",
-      "console.log(`node:${process.versions.node}`);",
+      'let resolved = true;',
+      "try { require.resolve('@roamhq/wrtc'); } catch (error) {",
+      "  if (error?.code === 'MODULE_NOT_FOUND') { resolved = false; console.log('missing-package:@roamhq/wrtc'); }",
+      '  else throw error;',
+      '}',
+      'if (resolved) {',
+      "  const wrtc = require('@roamhq/wrtc');",
+      "  const RTCPeerConnection = wrtc.RTCPeerConnection ?? wrtc.default?.RTCPeerConnection;",
+      "  if (typeof RTCPeerConnection !== 'function') throw new Error('missing-rtc');",
+      "  console.log(`node:${process.versions.node}`);",
+      '}',
     ].join(''),
   ], {
     cwd: dirname(requireFrom),
@@ -181,7 +231,9 @@ export function isUsableExternalNode(candidate: string, requireFrom: string): bo
     timeout: 3_000,
     windowsHide: true,
   })
-  return probe.status === 0 && probe.stdout.startsWith('node:')
+  if (probe.status === 0 && probe.stdout.startsWith('node:')) return 'usable'
+  if (probe.status === 0 && probe.stdout.startsWith('missing-package:')) return 'missing-package'
+  return 'unusable'
 }
 
 function isExecutableFile(candidate: string): boolean {
@@ -213,12 +265,17 @@ class ExternalNativePeerConnection implements RtcPeerConnection {
   private nextChannelId = 1
   private stdout = ''
   private closed = false
+  private closeInvoked = false
+  private closeRequestedByCaller = false
+  private failedNotified = false
+  private crashReported = false
   private readonly ready: Promise<void>
 
   constructor(
     private readonly nodeBinary: string,
     private readonly requireFrom: string,
     configuration: RtcPeerConnectionConfiguration,
+    private readonly onUnexpectedCrash?: (event: ExternalNativeCrashEvent) => void,
   ) {
     this.child = spawn(this.nodeBinary, ['--input-type=module', '--eval', HELPER_SOURCE], {
       cwd: dirname(this.requireFrom),
@@ -229,10 +286,14 @@ class ExternalNativePeerConnection implements RtcPeerConnection {
     this.child.stdout.setEncoding('utf8')
     this.child.stdout.on('data', chunk => this.handleStdout(String(chunk)))
     this.child.stderr.on('data', () => undefined)
-    this.child.on('exit', () => this.handleExit())
-    this.child.on('error', error => this.handleExit(error))
-    this.child.stdin.on('error', error => this.handleExit(error))
+    this.child.on('exit', (code, signal) => this.handleExit({ code, signal, reportCrash: true }))
+    this.child.on('error', error => this.handleExit({ error, reportCrash: true }))
+    this.child.stdin.on('error', error => this.handleExit({
+      error: new Error(`native rtc helper stdin is closed: ${error.message}`),
+      reportCrash: false,
+    }))
     this.ready = this.request('init', { iceServers: configuration.iceServers ?? [], iceTransportPolicy: configuration.iceTransportPolicy }).then(() => undefined)
+    void this.ready.catch(() => undefined)
   }
 
   createDataChannel(label: string, options?: RtcDataChannelInit): RtcDataChannel {
@@ -274,9 +335,12 @@ class ExternalNativePeerConnection implements RtcPeerConnection {
   }
 
   close(): void {
-    if (this.closed) return
+    if (this.closeInvoked) return
+    this.closeInvoked = true
+    const alreadyClosed = this.closed
+    if (!alreadyClosed) this.closeRequestedByCaller = true
     this.closed = true
-    this.notify('close', {})
+    if (!alreadyClosed) this.notify('close', {})
     const timer = setTimeout(() => {
       if (this.child.exitCode === null && this.child.signalCode === null) this.child.kill()
     }, 1_000)
@@ -313,7 +377,7 @@ class ExternalNativePeerConnection implements RtcPeerConnection {
     try {
       this.child.stdin.write(`${JSON.stringify(message)}\n`)
     } catch {
-      this.handleExit(new Error('native rtc helper stdin is closed'))
+      this.handleExit({ error: new Error('native rtc helper stdin is closed') })
     }
   }
 
@@ -328,7 +392,7 @@ class ExternalNativePeerConnection implements RtcPeerConnection {
       try {
         this.handleMessage(JSON.parse(line) as HelperResponse | HelperEvent)
       } catch {
-        this.handleExit(new Error('native rtc helper sent invalid JSON'))
+        this.handleExit({ error: new Error('native rtc helper sent invalid JSON') })
       }
     }
   }
@@ -386,12 +450,42 @@ class ExternalNativePeerConnection implements RtcPeerConnection {
     return channel
   }
 
-  private handleExit(error?: Error): void {
-    if (!this.closed) this.closed = true
-    const reason = error ?? new Error('native rtc helper exited')
+  private handleExit(options: {
+    error?: Error
+    code?: number | null
+    signal?: NodeJS.Signals | null
+    reportCrash?: boolean
+  } = {}): void {
+    const { error, code = null, signal = null, reportCrash = false } = options
+    const unexpected = !this.closeRequestedByCaller
+    this.closed = true
+    // Switch backends before channel callbacks can start another connection.
+    if (
+      reportCrash
+      && unexpected
+      && !this.crashReported
+      && (signal !== null || (code !== null && code !== 0) || error !== undefined)
+    ) {
+      this.crashReported = true
+      this.onUnexpectedCrash?.({ code, signal, error })
+    }
+    const reason = error
+      ?? (signal !== null
+        ? new Error(`native rtc helper crashed with signal ${signal}`)
+        : code !== null && code !== 0
+          ? new Error(`native rtc helper exited with code ${code}`)
+          : new Error('native rtc helper exited'))
     for (const pending of this.pending.values()) pending.reject(reason)
     this.pending.clear()
     for (const channel of this.channels.values()) channel.updateState('closed', 0)
+    if (unexpected && !this.failedNotified) {
+      this.failedNotified = true
+      this.connectionState = 'failed'
+      this.iceConnectionState = 'failed'
+      this.signalingState = 'closed'
+      this.onconnectionstatechange?.()
+      this.oniceconnectionstatechange?.()
+    }
   }
 }
 
@@ -620,7 +714,10 @@ async function handle(command) {
     }
     throw new Error('unknown method ' + method)
   } catch (error) {
-    respond(id, false, undefined, error)
+    if (id !== undefined) respond(id, false, undefined, error)
+    else if (typeof payload?.channelId === 'number') {
+      send({ event: 'channel-error', channelId: payload.channelId })
+    }
   }
 }
 

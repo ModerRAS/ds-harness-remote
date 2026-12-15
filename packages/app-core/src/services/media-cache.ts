@@ -1,4 +1,4 @@
-import { decryptFrame, encryptFrame, fromBase64Url, toBase64Url } from '@dsh-remote/crypto'
+import { decryptFrame, encryptFrame, fromBase64Url, toBase64Url } from '@ds-harness-remote/crypto'
 import { MAX_PDF_PREVIEW_BYTES, MAX_PREVIEW_BYTES } from './workspace-file-preview'
 
 const filesystem = () => import('expo-file-system/legacy')

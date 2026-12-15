@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useRef, useState } from 'react'
 import type { ComponentType, ReactNode } from 'react'
 import { BackHandler, Keyboard, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native'
-import { androidRipple, continuousRadius, elevationStyle } from './platform-style'
+import { continuousRadius, elevationStyle } from './platform-style'
 import { radius, spacing, type } from './theme'
 import { useTheme, type ThemeColors } from './theme-context'
 import { useThemedStyles } from './use-themed-styles'
@@ -101,12 +101,11 @@ export function MentionPopover({ groups, onDismiss, emptyText, active = true }: 
                       key={item.id}
                       accessibilityRole="button"
                       accessibilityLabel={item.title}
-                      android_ripple={androidRipple(colors)}
                       onPress={item.onPress}
                       style={({ pressed }) => [styles.row, item.highlighted === true && styles.rowActive, pressed && styles.rowActive]}
                     >
                       <View style={styles.iconWrap}>
-                        <Icon size={16} color={colors.primary} />
+                        <Icon size={16} color={colors.muted} />
                       </View>
                       <View style={styles.rowCopy}>
                         <View style={styles.rowLine}>
@@ -150,7 +149,7 @@ function createStyles(colors: ThemeColors) {
       width: 28,
       height: 28,
       ...continuousRadius(radius.sm),
-      backgroundColor: colors.primarySoft,
+      backgroundColor: colors.surfaceStrong,
       alignItems: 'center',
       justifyContent: 'center',
       flexShrink: 0,

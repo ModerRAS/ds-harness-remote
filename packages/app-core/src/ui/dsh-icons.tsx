@@ -8,6 +8,7 @@ import {
   classifyDshLinkPath,
   getDshCategoryTheme,
 } from './file-glyph'
+import { STATUS_GREEN } from './theme'
 
 export {
   type DshLinkIconKind,
@@ -216,7 +217,7 @@ export const IconCopyOutline = memo(function IconCopyOutline({ size = 14, color 
 })
 
 /** Official DSH IconCheckOutlineRegular from CodeToolbar.tsx */
-export const IconCheckOutline = memo(function IconCheckOutline({ size = 14, color = '#10B981' }: { size?: number; color?: string }) {
+export const IconCheckOutline = memo(function IconCheckOutline({ size = 14, color = STATUS_GREEN }: { size?: number; color?: string }) {
   return (
     <Svg width={size} height={size} viewBox="0 0 16 16" fill="none">
       <Path
@@ -324,6 +325,7 @@ export interface DshFileTypeIconProps {
   path?: string
   category?: DshFileCategory
   size?: number
+  scheme?: 'light' | 'dark'
 }
 
 /**
@@ -334,9 +336,10 @@ export const DshFileTypeIcon = memo(function DshFileTypeIcon({
   path,
   category: explicitCategory,
   size = 24,
+  scheme = 'light',
 }: DshFileTypeIconProps) {
   const category = explicitCategory ?? (path ? classifyDshFileType(path) : 'other')
-  const theme = getDshCategoryTheme(category)
+  const theme = getDshCategoryTheme(category, scheme)
 
   return (
     <Svg width={size} height={size} viewBox="0 0 28 28" fill="none">

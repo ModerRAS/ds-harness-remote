@@ -5,7 +5,7 @@ import { chmod, link, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symli
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { IdentityInvalidError, IdentityStore, prepareDefaultIdentityDirectory, resetDefaultIdentityRoles, serverStorageDirectory } from '../src/identity-store.js'
+import { IdentityInvalidError, IdentityStore, initializeCleanDefaultIdentityDirectory, prepareDefaultIdentityDirectory, resetDefaultIdentityRoles, serverStorageDirectory } from '../src/identity-store.js'
 
 import { ServerCredentialStore } from '../src/server-credentials.js'
 
@@ -34,6 +34,58 @@ afterEach(async () => {
 })
 
 describe('IdentityStore', () => {
+  it('keeps identities, credentials and the refresh gate together when moving Remote off DSH_HOME', async () => {
+    const home = await temporaryDirectory()
+    const storageHome = await temporaryDirectory()
+    const env = { DSH_HOME: home, DSH_REMOTE_STORAGE_HOME: storageHome }
+    const target = join(storageHome, 'ds-harness-remote')
+    const server = 'https://example.com'
+    const root = await prepareDefaultIdentityDirectory({ env: { DSH_HOME: home } })
+    const directory = serverStorageDirectory(root, server, 'host')
+    const identity = await new IdentityStore({ directory }).loadOrCreate('Host')
+    const credentials = new ServerCredentialStore(directory)
+    const record = await credentials.withRefreshLock(() => credentials.save({
+      serverUrl: server, deviceId: identity.deviceId, authorizationMethod: 'owned_device',
+      accessToken: 'fixture-access-token', accessTokenExpiresAt: 1,
+      refreshToken: 'fixture-refresh-token', refreshTokenExpiresAt: 2,
+    }))
+    const generation = await credentials.authorizationGeneration()
+
+    await expect(prepareDefaultIdentityDirectory({ env })).rejects.toMatchObject({ code: 'STORAGE_CONFLICT' })
+    expect(await readdir(storageHome)).toEqual([])
+    const coordination = '.ds-harness-remote-migration'
+    await rename(root, target)
+    await rename(join(home, coordination), join(storageHome, coordination))
+
+    expect(new IdentityStore({ env }).directory).toBe(target)
+    expect(await prepareDefaultIdentityDirectory({ env })).toBe(target)
+    const moved = serverStorageDirectory(target, server, 'host')
+    expect(await new IdentityStore({ directory: moved }).loadExisting()).toEqual(identity)
+    const movedCredentials = new ServerCredentialStore(moved)
+    expect(await movedCredentials.withRefreshLock(() => movedCredentials.load(server, identity.deviceId))).toEqual(record)
+    expect(await movedCredentials.authorizationGeneration()).toBe(generation)
+    expect(await readdir(home)).toEqual([])
+  })
+
+  it('rejects unusable Remote storage homes before creating state', async () => {
+    const home = await temporaryDirectory()
+    const storageHome = await temporaryDirectory()
+    const invalidHomes = ['relative', join(home, 'missing')]
+    if (process.platform !== 'win32') {
+      const linkHome = join(await temporaryDirectory(), 'alias')
+      await symlink(await temporaryDirectory(), linkHome)
+      await chmod(storageHome, 0o770)
+      invalidHomes.push(storageHome, linkHome)
+    }
+    for (const invalidHome of invalidHomes) {
+      await expect(prepareDefaultIdentityDirectory({
+        env: { DSH_HOME: home, DSH_REMOTE_STORAGE_HOME: invalidHome },
+      })).rejects.toMatchObject({ code: 'STORAGE_CONFLICT' })
+    }
+    expect(await readdir(home)).toEqual([])
+    expect(await readdir(storageHome)).toEqual([])
+  })
+
   it('moves all Server roles without changing identities, trust or credential bytes, and serializes repeated migration', async () => {
     const home = await temporaryDirectory()
     const env = { DSH_HOME: home }
@@ -509,8 +561,8 @@ describe('IdentityStore', () => {
     let releaseClear!: () => void
     const clearing = new Promise<void>(resolve => { enteredClear = resolve })
     const finishClear = new Promise<void>(resolve => { releaseClear = resolve })
-    const originalClear = ServerCredentialStore.prototype.clear
-    const clear = vi.spyOn(ServerCredentialStore.prototype, 'clear')
+    const originalClear = ServerCredentialStore.prototype.clearWhileLocked
+    const clear = vi.spyOn(ServerCredentialStore.prototype, 'clearWhileLocked')
     clear.mockImplementation(async function (this: ServerCredentialStore) {
       enteredClear()
       await finishClear
@@ -761,13 +813,15 @@ describe('IdentityStore', () => {
     await expect(readFile(residue, 'utf8')).resolves.toContain(original.privateKey)
   })
 
-  it('resets onto a fresh identity without leaving lock artifacts behind', async () => {
+  it('resets onto a fresh identity and retains only the credential generation and permanent lock marker', async () => {
     const directory = await temporaryDirectory()
     const first = await new IdentityStore({ directory }).loadOrCreate('Workstation')
     const second = await new IdentityStore({ directory }).reset('Workstation')
 
     expect(second.deviceId).not.toBe(first.deviceId)
-    expect((await readdir(directory)).sort()).toEqual(['device.json', 'device.key', 'trusted-peers.json'])
+    expect((await readdir(directory)).sort()).toEqual([
+      'authorization-generation.json', 'device.json', 'device.key', 'server-credentials.json.refresh-lock', 'trusted-peers.json',
+    ])
     await expect(new IdentityStore({ directory }).loadOrCreate('Workstation')).resolves.toMatchObject({
       deviceId: second.deviceId, publicKey: second.publicKey,
     })
@@ -1071,6 +1125,48 @@ describe('IdentityStore', () => {
     const healed = await new IdentityStore({ directory, role: 'client' }).loadOrCreate('Client')
     expect(healed.deviceId).not.toBe(original.deviceId)
     expect(await readFile(join(directory, 'device.json.bak-1793870140999'), 'utf8')).toBe('backup-bytes')
+  })
+
+  it('reports bounded multi-entry and tunnel-layout diagnostics and initializes clean storage when skipping foreign legacy dir', async () => {
+    const tunnelHome = await temporaryDirectory()
+    const tunnelSource = join(tunnelHome, 'remote')
+    await mkdir(join(tunnelSource, 'bin'), { recursive: true })
+    await writeFile(join(tunnelSource, 'access.json'), '{"owner":"other"}')
+    await writeFile(join(tunnelSource, 'machines.json'), '{"machines":[]}')
+
+    await expect(prepareDefaultIdentityDirectory({ env: { DSH_HOME: tunnelHome } })).rejects.toThrow(
+      'matches another Remote/tunnel plugin layout. Skip legacy migration in Remote settings to start with fresh ds-harness-remote storage. Unexpected entries "access.json", "bin", "machines.json" were found.',
+    )
+
+    const prepared = await initializeCleanDefaultIdentityDirectory({
+      env: { DSH_HOME: tunnelHome },
+      serverUrl: 'https://dsh.r2049.cn',
+      deviceName: 'Clean Host',
+      role: 'host',
+    })
+    expect(prepared).toBe(join(tunnelHome, 'ds-harness-remote'))
+    expect(await readFile(join(tunnelSource, 'access.json'), 'utf8')).toBe('{"owner":"other"}')
+    await expect(prepareDefaultIdentityDirectory({ env: { DSH_HOME: tunnelHome } })).resolves.toBe(prepared)
+
+    const crowdedHome = await temporaryDirectory()
+    const crowdedSource = join(crowdedHome, 'remote')
+    await mkdir(crowdedSource)
+    for (let index = 1; index <= 10; index += 1) {
+      await writeFile(join(crowdedSource, `item-${String(index).padStart(2, '0')}.json`), '{}')
+    }
+    await expect(prepareDefaultIdentityDirectory({ env: { DSH_HOME: crowdedHome } })).rejects.toThrow(
+      'Unexpected entries "item-01.json", "item-02.json", "item-03.json", "item-04.json", "item-05.json", "item-06.json", "item-07.json", "item-08.json" (and 2 more) were found.',
+    )
+
+    const ownedHome = await temporaryDirectory()
+    const ownedSource = join(ownedHome, 'remote')
+    await new IdentityStore({ directory: ownedSource }).loadOrCreate('Legacy Host')
+    await expect(initializeCleanDefaultIdentityDirectory({
+      env: { DSH_HOME: ownedHome },
+      deviceName: 'Should Fail',
+      role: 'host',
+    })).rejects.toMatchObject({ code: 'STORAGE_CONFLICT' })
+    await expect(stat(join(ownedHome, 'ds-harness-remote'))).rejects.toMatchObject({ code: 'ENOENT' })
   })
 })
 

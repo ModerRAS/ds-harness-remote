@@ -1,12 +1,20 @@
-import { createContext, useContext, useEffect, useMemo, useState } from 'react'
-import { ActivityIndicator, Image, Modal, Pressable, StyleSheet, Text, View } from 'react-native'
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { ActivityIndicator, Image, Modal, Platform, Pressable, StyleSheet, Text, View } from 'react-native'
+import * as Haptics from 'expo-haptics'
+import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { strings } from '../locales/i18n'
 import { browseScope } from '../services/browse-memory'
 import type { ChatImage } from '../types'
+import { chatImageError } from '../services/chat-image-error'
+import { createDefaultChatImageSaver } from '../services/chat-image-save-native'
 import type { ChatImageLoader } from '../services/chat-image-loader'
 import { cachedChatImageUri, isDefinitiveImageMiss, validatedImageDataUri } from '../services/chat-image-loader'
 import { useAppStore } from '../state/store'
+import { Alert } from './alert'
 import { useTheme } from './theme-context'
+import { PinchZoomView } from './pinch-zoom-view'
+import { IosFileActions, iosFileActionLabel } from './ios-file-actions'
+import { isPhotosPermissionDenied, type IosFileDestination } from '../services/ios-file-export'
 
 const imageLoaderContext = createContext<ChatImageLoader | undefined>(undefined)
 export const ChatImageProvider = imageLoaderContext.Provider
@@ -16,17 +24,64 @@ export function ChatImageView({ image, remoteSource = false }: { image: ChatImag
   const load = useContext(imageLoaderContext)
   const scope = useAppStore(state => browseScope(state))
   const { colors } = useTheme()
+  const insets = useSafeAreaInsets()
+  const ios = Platform.OS === 'ios'
   const [attempt, setAttempt] = useState(0)
   const [expanded, setExpanded] = useState(false)
+  const [saving, setSaving] = useState<IosFileDestination>()
+  const saveController = useRef<AbortController | undefined>(undefined)
+  const [notice, setNotice] = useState<string>()
+  const noticeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const source = useMemo(() => image, [image.sessionId, image.attachmentId, image.uri, image.name])
   const imageKey = `${image.sessionId ?? ''}\0${image.attachmentId ?? image.uri ?? ''}`
-  const [result, setResult] = useState<{ key: string; uri?: string; failed?: boolean }>()
+  const [result, setResult] = useState<{ key: string; uri?: string; originalUri?: () => string; error?: string }>()
   const cached = cachedChatImageUri(scope, image)
   const current = result?.key === imageKey ? result : cached !== undefined ? { key: imageKey, uri: cached } : undefined
   const label = image.name || strings.chat.unnamedImage
+  const saver = useMemo(() => createDefaultChatImageSaver(), [])
+  useEffect(() => () => {
+    if (noticeTimer.current !== undefined) clearTimeout(noticeTimer.current)
+  }, [])
+  const showNotice = useCallback((text: string) => {
+    if (noticeTimer.current !== undefined) clearTimeout(noticeTimer.current)
+    setNotice(text)
+    noticeTimer.current = setTimeout(() => setNotice(undefined), 2500)
+  }, [])
+  const exportImage = useCallback(async (destination: IosFileDestination) => {
+    if (current?.uri === undefined || saveController.current !== undefined) return
+    const controller = new AbortController()
+    saveController.current = controller
+    setSaving(destination)
+    try {
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {})
+      const outcome = await saver(current.originalUri?.() ?? current.uri, image.name, destination, controller.signal)
+      if (controller.signal.aborted) return
+      if (outcome === 'downloads') showNotice(strings.tools.savedToDownloads)
+      else if (outcome === 'saved' && destination !== 'share') {
+        showNotice(ios && destination === 'photos' ? strings.tools.savedToPhotos : strings.tools.downloaded)
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        Alert.alert(ios ? iosFileActionLabel[destination] : strings.chat.imageSaveFailed,
+          isPhotosPermissionDenied(error) ? strings.tools.photosPermissionDenied
+            : ios ? strings.tools.failed : error instanceof Error ? error.message : undefined)
+      }
+    } finally {
+      if (saveController.current === controller) {
+        saveController.current = undefined
+        setSaving(undefined)
+      }
+    }
+  }, [current?.originalUri, current?.uri, image.name, ios, saver, showNotice])
+  const saveImage = useCallback(() => void exportImage('photos'), [exportImage])
+  const closeImage = () => {
+    saveController.current?.abort()
+    setExpanded(false)
+  }
   useEffect(() => {
     const controller = new AbortController()
     setExpanded(false)
+    setNotice(undefined)
     const resolve = async () => {
       // Only optimistic picker images can use a device-local URI. Markdown never can.
       if (!remoteSource && /^(?:file|content):/u.test(image.uri ?? '')) return image.uri!
@@ -36,50 +91,72 @@ export function ChatImageView({ image, remoteSource = false }: { image: ChatImag
       if (remembered !== undefined) return remembered
       throw new Error('Image unavailable')
     }
-    void resolve().then(uri => {
-      if (!controller.signal.aborted) setResult({ key: imageKey, uri })
+    void resolve().then(value => {
+      if (!controller.signal.aborted) setResult({ key: imageKey, ...(typeof value === 'string' ? { uri: value } : value) })
     }).catch(error => {
       if (controller.signal.aborted) return
       if (isDefinitiveImageMiss(error)) {
-        setResult({ key: imageKey, failed: true })
+        setResult({ key: imageKey, error: chatImageError(error) })
         return
       }
       setResult(previous => {
         if (previous?.key === imageKey && previous.uri !== undefined) return previous
         const remembered = cachedChatImageUri(scope, image)
-        return remembered !== undefined ? { key: imageKey, uri: remembered } : { key: imageKey, failed: true }
+        return remembered !== undefined
+          ? { key: imageKey, uri: remembered }
+          : { key: imageKey, error: chatImageError(error) }
       })
     })
-    return () => controller.abort()
+    return () => {
+      controller.abort()
+      saveController.current?.abort()
+    }
   }, [source, load, attempt, remoteSource, imageKey, scope])
-  const fail = () => setResult({ key: imageKey, failed: true })
+  const fail = () => setResult({ key: imageKey, error: chatImageError(new Error('Image decode failed')) })
   return <View style={[styles.frame, { backgroundColor: colors.surface }]}>
-    <Pressable accessibilityRole="button" accessibilityLabel={current?.failed ? `${label} · ${strings.common.retry}` : label}
-      onPress={() => current?.uri ? setExpanded(true) : current?.failed && setAttempt(value => value + 1)} style={styles.frame}>
+    <Pressable accessibilityRole="button" accessibilityLabel={current?.error ? `${label} · ${current.error} · ${strings.common.retry}` : label}
+      onPress={() => current?.uri ? setExpanded(true) : current?.error !== undefined && setAttempt(value => value + 1)} style={styles.frame}>
       {current?.uri
         ? <Image source={{ uri: current.uri }} style={styles.frame} resizeMode="contain" onError={fail} />
         : <View style={styles.placeholder}>
-            {current?.failed ? <Text style={{ color: colors.muted }}>{strings.common.unavailable} · {strings.common.retry}</Text>
-              : <ActivityIndicator color={colors.primary} />}
+            {current?.error !== undefined
+              ? <Text numberOfLines={4} style={[styles.errorText, { color: colors.muted }]}>{current.error}</Text>
+              : <ActivityIndicator color={colors.muted} />}
             <Text numberOfLines={2} style={{ color: colors.muted }}>{label}</Text>
           </View>}
     </Pressable>
-    <Modal visible={expanded && current?.uri !== undefined} transparent onRequestClose={() => setExpanded(false)}>
-      <View style={styles.backdrop}>
-        <Pressable accessibilityRole="button" accessibilityLabel={strings.common.close} onPress={() => setExpanded(false)} style={styles.close}>
-          <Text style={styles.closeText}>{strings.common.close}</Text>
-        </Pressable>
-        {current?.uri && <Image accessibilityLabel={label} source={{ uri: current.uri }} resizeMode="contain" style={styles.full} onError={fail} />}
-      </View>
-    </Modal>
+    {expanded && current?.uri !== undefined && (
+      <Modal visible transparent statusBarTranslucent onRequestClose={closeImage}>
+        <View style={[styles.backdrop, ios && { paddingTop: insets.top + 44, paddingBottom: Math.max(insets.bottom, 12) }]}>
+          <PinchZoomView disabled={saving !== undefined} onLongPress={saveImage}>
+            <Image accessibilityLabel={label} source={{ uri: current.uri }} resizeMode="contain" style={styles.full} onError={fail} />
+          </PinchZoomView>
+          {ios && <View style={styles.fileActions}>
+            <IosFileActions image inverse busy={saving} onExport={destination => void exportImage(destination)} />
+          </View>}
+          {notice !== undefined && <View pointerEvents="none" accessibilityLiveRegion="polite"
+            style={ios ? styles.iosNoticeWrap : styles.noticeWrap}>
+            <Text style={styles.noticeText}>{notice}</Text>
+          </View>}
+          <Pressable accessibilityRole="button" accessibilityLabel={strings.common.close} onPress={closeImage} style={[styles.close, ios && { top: insets.top }]}>
+            <Text style={styles.closeText}>{strings.common.close}</Text>
+          </Pressable>
+        </View>
+      </Modal>
+    )}
   </View>
 }
 
 const styles = StyleSheet.create({
   frame: { width: 220, height: 160, borderRadius: 8, overflow: 'hidden' },
   placeholder: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 12, gap: 8 },
+  errorText: { fontSize: 12, lineHeight: 16, textAlign: 'center' },
   backdrop: { flex: 1, backgroundColor: '#000', paddingTop: 52, paddingBottom: 24 },
-  close: { alignSelf: 'flex-end', padding: 16 },
+  close: { position: 'absolute', top: 40, right: 0, padding: 16, zIndex: 2 },
   closeText: { color: '#fff', fontSize: 16 },
   full: { flex: 1, width: '100%' },
+  fileActions: { paddingHorizontal: 12, paddingTop: 8 },
+  iosNoticeWrap: { alignItems: 'center', marginTop: 8 },
+  noticeWrap: { position: 'absolute', left: 0, right: 0, bottom: 40, alignItems: 'center', zIndex: 3 },
+  noticeText: { color: '#fff', backgroundColor: 'rgba(0,0,0,0.75)', fontSize: 13, paddingHorizontal: 14, paddingVertical: 8, borderRadius: 999, overflow: 'hidden' },
 })

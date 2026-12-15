@@ -1,6 +1,6 @@
-import type { AgentAcpClient } from '@dsh-remote/client-core'
-import type { AgentAcpFrameData } from '@dsh-remote/protocol'
-import { loadAcpDirectoryCatalog, mergeAcpDirectoryCatalog, type AcpCatalogFilterOptions, type AcpManagedBackend } from '../lib/workspace-key'
+import type { AgentAcpClient } from '@ds-harness-remote/client-core'
+import { acpReplyImages, type AgentAcpFrameData } from '@ds-harness-remote/protocol'
+import type { AcpManagedBackend } from '../lib/workspace-key'
 import type {
   AgentBackend,
   ApprovalActivity,
@@ -15,8 +15,10 @@ import type {
   ToolActivity,
   WorkspaceView,
 } from '../types'
-import { foldHistory } from '../state/event-reducer'
-import { insertTerminalLocalMessages, isTerminalLocalMessage } from '../state/message-helpers'
+import { foldHistory, imageDataUri } from '../state/event-reducer'
+import { commandDescription, isCommandTool } from '../lib/command-description'
+import { createNativeRpcId } from './rpc-id'
+import { insertTerminalLocalMessages, isSettledEphemeralInteraction, isTerminalLocalMessage } from '../state/message-helpers'
 
 export function acpWorkspaceId(backend: AcpManagedBackend, path: string): string {
   return `${backend}:cwd:${encodeURIComponent(path)}`
@@ -91,232 +93,52 @@ export function createAcpSession(input: {
   }
 }
 
-export async function loadCursorCatalog(
-  client: AgentAcpClient,
-  remembered: WorkspaceView[] = [],
-  warmPath?: string,
-  options?: AcpCatalogFilterOptions,
-): Promise<{ workspaces: WorkspaceView[]; sessions: RemoteSession[]; pinnedSessionIds?: string[] }> {
-  return loadAcpDirectoryCatalog({
-    backend: 'cursor',
-    label: 'Cursor',
-    client,
-    remembered,
-    warmPath,
-    options,
-    createWorkspace: createCursorWorkspace,
-    createSession: createCursorSession,
-  })
-}
-
-export function mergeCursorCatalog(
-  catalog: { workspaces: WorkspaceView[]; sessions: RemoteSession[]; pinnedSessionIds?: string[] },
-  workspaces: WorkspaceView[],
-  sessions: RemoteSession[],
-  options?: AcpCatalogFilterOptions,
-): { workspaces: WorkspaceView[]; sessions: RemoteSession[]; pinnedSessionIds?: string[] } {
-  return mergeAcpDirectoryCatalog({
-    backend: 'cursor',
-    catalog,
-    workspaces,
-    sessions,
-    options,
-  })
-}
-
-export async function loadCustomAcpCatalog(
-  backend: AcpManagedBackend,
-  client: AgentAcpClient,
-  remembered: WorkspaceView[] = [],
-  warmPath?: string,
-  options?: AcpCatalogFilterOptions,
-): Promise<{ workspaces: WorkspaceView[]; sessions: RemoteSession[]; pinnedSessionIds?: string[] }> {
-  return loadAcpDirectoryCatalog({
-    backend,
-    label: backend,
-    client,
-    remembered,
-    warmPath,
-    options,
-    createWorkspace: (path, title) => createAcpWorkspace(backend, path, title),
-    createSession: input => createAcpSession({ backend, ...input }),
-  })
-}
-
-export function mergeCustomAcpCatalog(
-  backend: AcpManagedBackend,
-  catalog: { workspaces: WorkspaceView[]; sessions: RemoteSession[]; pinnedSessionIds?: string[] },
-  workspaces: WorkspaceView[],
-  sessions: RemoteSession[],
-  options?: AcpCatalogFilterOptions,
-): { workspaces: WorkspaceView[]; sessions: RemoteSession[]; pinnedSessionIds?: string[] } {
-  return mergeAcpDirectoryCatalog({
-    backend,
-    catalog,
-    workspaces,
-    sessions,
-    options,
-  })
-}
+export const ACP_BUILT_IN_BACKENDS = [
+  'cursor',
+  'antigravity',
+  'pi',
+  'opencode',
+  'claude',
+  'hermes',
+  'kimi',
+] as const
 
 export async function readAcpHistory(
   client: AgentAcpClient,
   sessionId: string,
   backend: AgentBackend,
   signal?: AbortSignal,
+  options?: { beforeSeq?: number; maxMessages?: number },
 ): Promise<{
   events: unknown[]
+  models?: unknown
   modes?: { currentModeId?: string; availableModes?: Array<{ id: string; name?: string; description?: string }> }
   availableCommands?: Array<{ name: string; description?: string; input?: { hint?: string } }>
   permissionPreset?: string
   running?: boolean
+  hasMore?: boolean
+  oldestSeq?: number
 }> {
   if (typeof client.loadSessionDetails === 'function') {
-    const details = await client.loadSessionDetails(sessionId, backend, signal)
+    const paginatedOptions = options !== undefined && client.supportsHistoryPagination?.() === true
+      ? options
+      : undefined
+    const details = paginatedOptions !== undefined
+      ? await client.loadSessionDetails(sessionId, backend, signal, paginatedOptions)
+      : await client.loadSessionDetails(sessionId, backend, signal)
     return {
       events: details.events,
+      ...(details.models !== undefined ? { models: details.models } : {}),
       ...(details.modes !== undefined ? { modes: details.modes } : {}),
       ...(details.commands !== undefined ? { availableCommands: details.commands } : {}),
       ...(details.permissionPreset !== undefined ? { permissionPreset: details.permissionPreset } : {}),
       ...(details.running !== undefined ? { running: details.running } : {}),
+      ...(details.hasMore !== undefined ? { hasMore: details.hasMore } : {}),
+      ...(details.oldestSeq !== undefined ? { oldestSeq: details.oldestSeq } : {}),
     }
   }
   const events = await client.loadSessionHistory(sessionId, backend, signal)
   return { events }
-}
-
-export function cursorWorkspaceId(path: string): string {
-  return `cursor:cwd:${encodeURIComponent(path)}`
-}
-
-export function cursorWorkspacePath(workspaceId: string): string | undefined {
-  if (!workspaceId.startsWith('cursor:cwd:')) return undefined
-  try {
-    return decodeURIComponent(workspaceId.slice('cursor:cwd:'.length))
-  } catch {
-    return undefined
-  }
-}
-
-export function antigravityWorkspaceId(path: string): string {
-  return `antigravity:cwd:${encodeURIComponent(path)}`
-}
-
-export function antigravityWorkspacePath(workspaceId: string): string | undefined {
-  if (!workspaceId.startsWith('antigravity:cwd:')) return undefined
-  try {
-    return decodeURIComponent(workspaceId.slice('antigravity:cwd:'.length))
-  } catch {
-    return undefined
-  }
-}
-
-export function piWorkspaceId(path: string): string {
-  return `pi:cwd:${encodeURIComponent(path)}`
-}
-
-export function piWorkspacePath(workspaceId: string): string | undefined {
-  if (!workspaceId.startsWith('pi:cwd:')) return undefined
-  try {
-    return decodeURIComponent(workspaceId.slice('pi:cwd:'.length))
-  } catch {
-    return undefined
-  }
-}
-
-export function opencodeWorkspaceId(path: string): string {
-  return `opencode:cwd:${encodeURIComponent(path)}`
-}
-
-export function claudeWorkspaceId(path: string): string {
-  return `claude:cwd:${encodeURIComponent(path)}`
-}
-
-export function hermesWorkspaceId(path: string): string {
-  return `hermes:cwd:${encodeURIComponent(path)}`
-}
-
-export function kimiWorkspaceId(path: string): string {
-  return `kimi:cwd:${encodeURIComponent(path)}`
-}
-
-export function opencodeWorkspacePath(workspaceId: string): string | undefined {
-  if (!workspaceId.startsWith('opencode:cwd:')) return undefined
-  try {
-    return decodeURIComponent(workspaceId.slice('opencode:cwd:'.length))
-  } catch {
-    return undefined
-  }
-}
-
-export function createCursorWorkspace(path: string, title?: string): WorkspaceView {
-  const now = new Date().toISOString()
-  const label = title?.trim() || path.split(/[\\/]/).filter(Boolean).at(-1) || path
-  return {
-    workspaceId: cursorWorkspaceId(path),
-    backend: 'cursor',
-    path,
-    title: label,
-    sessionIds: [],
-    createdAt: now,
-    updatedAt: now,
-  }
-}
-
-export function createPiWorkspace(path: string, title?: string): WorkspaceView {
-  const now = new Date().toISOString()
-  const label = title?.trim() || path.split(/[\\/]/).filter(Boolean).at(-1) || path
-  return {
-    workspaceId: piWorkspaceId(path),
-    backend: 'pi',
-    path,
-    title: label,
-    sessionIds: [],
-    createdAt: now,
-    updatedAt: now,
-  }
-}
-
-export function createAntigravityWorkspace(path: string, title?: string): WorkspaceView {
-  const now = new Date().toISOString()
-  const label = title?.trim() || path.split(/[\\/]/).filter(Boolean).at(-1) || path
-  return {
-    workspaceId: antigravityWorkspaceId(path),
-    backend: 'antigravity',
-    path,
-    title: label,
-    sessionIds: [],
-    createdAt: now,
-    updatedAt: now,
-  }
-}
-
-export function createOpencodeWorkspace(path: string, title?: string): WorkspaceView {
-  const now = new Date().toISOString()
-  const label = title?.trim() || path.split(/[\\/]/).filter(Boolean).at(-1) || path
-  return {
-    workspaceId: opencodeWorkspaceId(path),
-    backend: 'opencode',
-    path,
-    title: label,
-    sessionIds: [],
-    createdAt: now,
-    updatedAt: now,
-  }
-}
-
-export function createClaudeWorkspace(path: string, title?: string): WorkspaceView {
-  const now = new Date().toISOString()
-  const label = title?.trim() || path.split(/[\\/]/).filter(Boolean).at(-1) || path
-  return {
-    workspaceId: claudeWorkspaceId(path),
-    backend: 'claude',
-    path,
-    title: label,
-    sessionIds: [],
-    createdAt: now,
-    updatedAt: now,
-  }
 }
 
 export function cursorNativeId(session: RemoteSession): string {
@@ -324,184 +146,17 @@ export function cursorNativeId(session: RemoteSession): string {
   if (session.backend && session.backend !== 'harness' && session.sessionId.startsWith(`${session.backend}:`)) {
     return session.sessionId.slice(session.backend.length + 1)
   }
-  if (session.sessionId.startsWith('cursor:')) return session.sessionId.slice('cursor:'.length)
-  if (session.sessionId.startsWith('pi:')) return session.sessionId.slice('pi:'.length)
-  if (session.sessionId.startsWith('antigravity:')) return session.sessionId.slice('antigravity:'.length)
-  if (session.sessionId.startsWith('claude:')) return session.sessionId.slice('claude:'.length)
-  if (session.sessionId.startsWith('hermes:')) return session.sessionId.slice('hermes:'.length)
-  if (session.sessionId.startsWith('kimi:')) return session.sessionId.slice('kimi:'.length)
-  if (session.sessionId.startsWith('opencode:')) return session.sessionId.slice('opencode:'.length)
-  return session.sessionId
+  const matched = ACP_BUILT_IN_BACKENDS.find(backend => session.sessionId.startsWith(`${backend}:`))
+  return matched !== undefined ? session.sessionId.slice(matched.length + 1) : session.sessionId
 }
 
-export function createCursorSession(input: {
-  acpSessionId: string
-  cwd?: string
-  title?: string
-}): RemoteSession {
-  return {
-    sessionId: `cursor:${input.acpSessionId}`,
-    backend: 'cursor',
-    nativeId: input.acpSessionId,
-    updatedAt: Date.now(),
-    running: false,
-    blank: input.title === undefined,
-    ...(input.title === undefined ? {} : { title: input.title }),
-    ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
-    projections: {
-      values: { backend: 'cursor', permissions: acpPermissionsValue() },
-    },
-  }
+// Chat sections use the first item's ID as part of their key. Keep each
+// assistant segment's ID stable and track its lifetime by the ACP stream state.
+function isStreamingAcpAssistant(item: ChatItem): item is ChatMessage & { role: 'assistant'; streaming: true } {
+  return item.kind === 'message' && item.role === 'assistant' && item.streaming === true
+    && item.turnEnd === undefined && item.turn?.startsWith('acp-live:') === true
 }
 
-export function createPiSession(input: {
-  acpSessionId: string
-  cwd?: string
-  title?: string
-}): RemoteSession {
-  return {
-    sessionId: `pi:${input.acpSessionId}`,
-    backend: 'pi',
-    nativeId: input.acpSessionId,
-    updatedAt: Date.now(),
-    running: false,
-    blank: input.title === undefined,
-    ...(input.title === undefined ? {} : { title: input.title }),
-    ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
-    projections: {
-      values: { backend: 'pi', permissions: acpPermissionsValue() },
-    },
-  }
-}
-
-export function createAntigravitySession(input: {
-  acpSessionId: string
-  cwd?: string
-  title?: string
-}): RemoteSession {
-  return {
-    sessionId: `antigravity:${input.acpSessionId}`,
-    backend: 'antigravity',
-    nativeId: input.acpSessionId,
-    updatedAt: Date.now(),
-    running: false,
-    blank: input.title === undefined,
-    ...(input.title === undefined ? {} : { title: input.title }),
-    ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
-    projections: {
-      values: { backend: 'antigravity', permissions: acpPermissionsValue(), imageLimits: {
-        maxImageBytes: 8 * 1024 * 1024, maxImagesPerMessage: 4, maxMessageImageBytes: 32 * 1024 * 1024,
-        maxImagePixels: 40_000_000, maxImageDimension: 8192, mediaTypes: ['image/png', 'image/jpeg', 'image/webp', 'image/gif'],
-      } },
-    },
-  }
-}
-
-export function createOpencodeSession(input: {
-  acpSessionId: string
-  cwd?: string
-  title?: string
-}): RemoteSession {
-  return {
-    sessionId: `opencode:${input.acpSessionId}`,
-    backend: 'opencode',
-    nativeId: input.acpSessionId,
-    updatedAt: Date.now(),
-    running: false,
-    blank: input.title === undefined,
-    ...(input.title === undefined ? {} : { title: input.title }),
-    ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
-    projections: {
-      values: { backend: 'opencode', permissions: acpPermissionsValue() },
-    },
-  }
-}
-
-export function createHermesWorkspace(path: string, title?: string): WorkspaceView {
-  const now = new Date().toISOString()
-  const label = title?.trim() || path.split(/[\\/]/).filter(Boolean).at(-1) || path
-  return {
-    workspaceId: hermesWorkspaceId(path),
-    backend: 'hermes',
-    path,
-    title: label,
-    sessionIds: [],
-    createdAt: now,
-    updatedAt: now,
-  }
-}
-
-export function createHermesSession(input: {
-  acpSessionId: string
-  cwd?: string
-  title?: string
-}): RemoteSession {
-  return {
-    sessionId: `hermes:${input.acpSessionId}`,
-    backend: 'hermes',
-    nativeId: input.acpSessionId,
-    updatedAt: Date.now(),
-    running: false,
-    blank: input.title === undefined,
-    ...(input.title === undefined ? {} : { title: input.title }),
-    ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
-    projections: {
-      values: {
-        backend: 'hermes',
-        permissions: acpPermissionsValue(),
-        imageLimits: {
-          maxImageBytes: 8 * 1024 * 1024,
-          maxImagesPerMessage: 4,
-          maxMessageImageBytes: 32 * 1024 * 1024,
-          maxImagePixels: 40_000_000,
-          maxImageDimension: 8192,
-          mediaTypes: ['image/png', 'image/jpeg', 'image/webp', 'image/gif'],
-        },
-      },
-    },
-  }
-}
-
-export function createKimiWorkspace(path: string, title?: string): WorkspaceView {
-  return createAcpWorkspace('kimi', path, title)
-}
-
-export function createKimiSession(input: {
-  acpSessionId: string
-  cwd?: string
-  title?: string
-}): RemoteSession {
-  return createAcpSession({
-    backend: 'kimi',
-    acpSessionId: input.acpSessionId,
-    ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
-    ...(input.title === undefined ? {} : { title: input.title }),
-  })
-}
-
-export function createClaudeSession(input: {
-  acpSessionId: string
-  cwd?: string
-  title?: string
-}): RemoteSession {
-  return {
-    sessionId: `claude:${input.acpSessionId}`,
-    backend: 'claude',
-    nativeId: input.acpSessionId,
-    updatedAt: Date.now(),
-    running: false,
-    blank: input.title === undefined,
-    ...(input.title === undefined ? {} : { title: input.title }),
-    ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
-    projections: {
-      values: { backend: 'claude', permissions: acpPermissionsValue() },
-    },
-  }
-}
-
-/** In-flight assistant bubble; must be renamed on prompt_completed so turns do not merge. */
-const CURSOR_ASSISTANT_LIVE_ID = 'cursor-assistant-live'
-let cursorAssistantSeq = 0
 let acpTurnSeq = 0
 
 /** ACP has no native turn number; scope activity to one prompt in this session's projection. */
@@ -519,48 +174,16 @@ function acpTurn(messages: ChatItem[]): string {
   return activeAcpTurn(messages) ?? `acp-live:${++acpTurnSeq}`
 }
 
-export async function createCursorWorkspaceSession(
+export async function createAcpWorkspaceSession(
+  backend: AcpManagedBackend,
   client: AgentAcpClient,
   path: string,
   mode: 'agent' | 'plan' | 'ask' = 'agent',
 ): Promise<{ workspace: WorkspaceView; session: RemoteSession }> {
-  const created = await client.createSession(path, mode, 'cursor')
-  const workspace = createCursorWorkspace(path)
-  const session = createCursorSession({
-    acpSessionId: created.sessionId,
-    cwd: path,
-  })
-  return {
-    workspace: { ...workspace, sessionIds: [session.sessionId], updatedAt: new Date().toISOString() },
-    session,
-  }
-}
-
-export async function createAntigravityWorkspaceSession(
-  client: AgentAcpClient,
-  path: string,
-  mode: 'agent' | 'plan' | 'ask' = 'agent',
-): Promise<{ workspace: WorkspaceView; session: RemoteSession }> {
-  const created = await client.createSession(path, mode, 'antigravity')
-  const workspace = createAntigravityWorkspace(path)
-  const session = createAntigravitySession({
-    acpSessionId: created.sessionId,
-    cwd: path,
-  })
-  return {
-    workspace: { ...workspace, sessionIds: [session.sessionId], updatedAt: new Date().toISOString() },
-    session,
-  }
-}
-
-export async function createOpencodeWorkspaceSession(
-  client: AgentAcpClient,
-  path: string,
-  mode: 'agent' | 'plan' | 'ask' = 'agent',
-): Promise<{ workspace: WorkspaceView; session: RemoteSession }> {
-  const created = await client.createSession(path, mode, 'opencode')
-  const workspace = createOpencodeWorkspace(path)
-  const session = createOpencodeSession({
+  const created = await client.createSession(path, mode, backend)
+  const workspace = createAcpWorkspace(backend, path)
+  const session = createAcpSession({
+    backend,
     acpSessionId: created.sessionId,
     cwd: path,
   })
@@ -588,46 +211,86 @@ export function applyCursorFrame(messages: ChatItem[], sessionId: string, frame:
   return messages
 }
 
+export interface ReconcileAcpCachedPromptsOptions {
+  snapshotItems?: ReadonlySet<ChatItem> | WeakSet<ChatItem>
+  historyRunning?: boolean
+  historyHasMore?: boolean
+}
+
 /** Align pre-open prompts with their turns in the fresh transcript. */
-export function reconcileAcpCachedPrompts(history: ChatItem[], cached: ChatItem[]): {
+export function reconcileAcpCachedPrompts(
+  history: ChatItem[],
+  cached: ChatItem[],
+  options?: ReconcileAcpCachedPromptsOptions,
+): {
   history: ChatItem[]
   confirmedIds: Set<string>
   retainedIds: Set<string>
+  supersededIds: Set<string>
 } {
   const confirmedIds = new Set<string>()
   const retainedIds = new Set<string>()
-  if (!cached.some(item => item.id.startsWith('local:'))) return { history, confirmedIds, retainedIds }
+  const supersededIds = new Set<string>()
+  if (!cached.some(item => item.id.startsWith('local:'))) return { history, confirmedIds, retainedIds, supersededIds }
 
+  type ReconcileTurn = {
+    prompt: ChatMessage
+    index: number
+    reply: string
+    reasoning: string
+    replyImages: number
+    toolId?: string
+    completed: boolean
+    replyIds: string[]
+  }
   const turns = (items: ChatItem[]) => {
-    const result: Array<{ prompt: ChatMessage; index: number; reply: string; reasoning: string; toolId?: string; completed: boolean; replyIds: string[] }> = []
-    let turn: (typeof result)[number] | undefined
+    const result: ReconcileTurn[] = []
+    let turn: ReconcileTurn | undefined
     for (const [index, item] of items.entries()) {
       if (item.kind === 'message' && item.role === 'user') {
         if (turn?.prompt.id.startsWith('local:') && item.id.startsWith('cursor-user:')
-          && turn.replyIds.length === 0 && turn.prompt.text === item.text) continue
-        turn = { prompt: item, index, reply: '', reasoning: '', completed: false, replyIds: [] }
+          && turn.replyIds.length === 0 && turn.prompt.text.trim() === item.text.trim()) continue
+        turn = { prompt: item, index, reply: '', reasoning: '', replyImages: 0, completed: false, replyIds: [] }
         result.push(turn)
       } else if (turn && (item.kind === 'tool' || (item.kind === 'message' && item.role === 'assistant'))) {
-        if (item.kind === 'tool') turn.toolId ??= item.id.replace(/^cursor-tool:acp-live:\d+:/u, '')
-        else {
+        if (item.kind === 'tool') {
+          const rawToolId = item.id.replace(/^cursor-tool:acp-live:\d+:/u, '')
+          // AGY live tool calls use numeric step_index (`"5"`), while transcript replay appends `:<toolName>`.
+          turn.toolId ??= /^\d+$/u.test(rawToolId) && item.toolName ? `${rawToolId}:${item.toolName}` : rawToolId
+        } else {
           turn.reply += item.text
           turn.reasoning += item.reasoning ?? ''
+          turn.replyImages += item.images?.length ?? 0
         }
         turn.replyIds.push(item.id)
-        turn.completed ||= item.turnEnd?.reason === 'completed' || item.turnEnd?.reason === 'stopped'
+        turn.completed ||= item.turnEnd?.reason === 'completed' || item.turnEnd?.reason === 'stopped' || item.turnEnd?.reason === 'failed'
       }
     }
     return result
   }
-  const signature = (turn: ReturnType<typeof turns>[number]) => turn.reply || turn.reasoning || turn.toolId
-    ? JSON.stringify([turn.prompt.text, turn.prompt.images?.length ?? 0, turn.reply, turn.reply ? '' : turn.reasoning,
-      turn.reply || turn.reasoning ? '' : turn.toolId])
-    : undefined
+  const normalizeText = (value: string) => value.replace(/\s+/gu, '')
+  const signature = (turn: ReconcileTurn) => {
+    if (!turn.reply && !turn.reasoning && turn.replyImages === 0 && !turn.toolId) return undefined
+    // AGY transcript hydration trims each response/thought segment individually and omits
+    // thinking on tool-only steps, while live streaming emits raw chunks. Key tool-only
+    // turns by normalized toolId so live thinking does not break signature matching.
+    const reply = turn.completed ? normalizeText(turn.reply) : turn.reply
+    const reasoning = turn.completed ? normalizeText(turn.reasoning) : turn.reasoning
+    const hasReply = Boolean(reply || turn.replyImages > 0)
+    return JSON.stringify([
+      turn.prompt.text.trim(),
+      turn.prompt.images?.length ?? 0,
+      reply,
+      turn.replyImages,
+      !hasReply && !turn.toolId ? reasoning : '',
+      !hasReply ? (turn.toolId ?? '') : '',
+    ])
+  }
   const samePrompt = (local: ChatMessage, saved: ChatMessage) => {
     const images = saved.images ?? []
     const sentImages = local.promptImages ?? []
-    return local.text === saved.text && (local.images?.length ?? 0) === images.length
-      && (images.length === 0 || (sentImages.length === images.length && images.every((image, index) => {
+    return local.text.trim() === saved.text.trim() && (local.images?.length ?? 0) === images.length
+      && (images.length === 0 || sentImages.length === 0 || (sentImages.length === images.length && images.every((image, index) => {
         const sent = sentImages[index]!
         return image.uri === `data:${sent.mediaType};base64,${sent.data}`
       })))
@@ -637,8 +300,10 @@ export function reconcileAcpCachedPrompts(history: ChatItem[], cached: ChatItem[
   const cachedTurns = turns(cached)
   const historyTurnsById = new Map(historyTurns.map(turn => [turn.prompt.id, turn]))
   const cachedTurnsById = new Map(cachedTurns.map(turn => [turn.prompt.id, turn]))
+  const lastNativeTurnIndexInCached = cachedTurns.reduce((max, turn) =>
+    turn.prompt.nativeSeq !== undefined ? Math.max(max, turn.index) : max, -1)
   const historyTail = historyTurns.at(-1)
-  const candidates = new Map<string, typeof historyTurns>()
+  const candidates = new Map<string, ReconcileTurn[]>()
   for (const turn of historyTurns) {
     const key = signature(turn)
     if (key === undefined) continue
@@ -649,7 +314,102 @@ export function reconcileAcpCachedPrompts(history: ChatItem[], cached: ChatItem[
 
   let lastMatchedIndex = -1
   const claimedHistoryPrompts = new Set<string>()
-  const unmatchedTail: typeof historyTurns = []
+  const matchedHistoryTurnByCachedId = new Map<string, ReconcileTurn>()
+  const unmatchedTail: ReconcileTurn[] = []
+  // A later match places these completed turns before the live tail, even if
+  // pagination excluded them. They are not individual delivery confirmations.
+  const advanceHistory = (index: number) => {
+    if (index <= lastMatchedIndex) return
+    lastMatchedIndex = index
+    for (const turn of unmatchedTail) supersededIds.add(turn.prompt.id)
+    unmatchedTail.length = 0
+  }
+  const matchByAnchor = (turn: ReconcileTurn): ReconcileTurn | undefined => {
+    const prompt = turn.prompt
+    const after = prompt.acpPromptAfter
+    if (after === undefined || prompt.sendState !== undefined) return undefined
+    const anchor = after === null ? undefined : (historyTurnsById.get(after) ?? matchedHistoryTurnByCachedId.get(after))
+    const cachedAnchor = after === null || after.startsWith('local:') ? undefined : cachedTurnsById.get(after)
+    const anchorValid = after === null
+      ? historyTurns[0]?.index === 0 && lastMatchedIndex < 0
+      : anchor !== undefined && (
+        cachedAnchor === undefined
+        || (anchor.prompt.nativeSeq !== undefined
+          && anchor.prompt.nativeTime === cachedAnchor.prompt.nativeTime
+          && anchor.prompt.text.trim() === cachedAnchor.prompt.text.trim())
+      )
+    if (!anchorValid) return undefined
+    const next = after === null
+      ? historyTurns[0]
+      : historyTurns.find(candidate => candidate.index > anchor!.index && candidate.index > lastMatchedIndex)
+    if (!next) return undefined
+    if ((next !== historyTail || next.completed || !turn.completed)
+      && !claimedHistoryPrompts.has(next.prompt.id) && samePrompt(prompt, next.prompt)
+      && !historyTurns.some(candidate => candidate.index > next.index && samePrompt(prompt, candidate.prompt))) {
+      return next
+    }
+    return undefined
+  }
+  const earliestHistoryNativeTime = history.reduce<number | undefined>((min, item) =>
+    item.nativeTime !== undefined && item.nativeTime > 0
+      ? (min === undefined ? item.nativeTime : Math.min(min, item.nativeTime))
+      : min,
+    undefined)
+  const firstTurnPagedOut = options?.historyHasMore === true
+    || (historyTurns[0] !== undefined && historyTurns[0].index > 0)
+  const hasPersistedPredecessorInCached = (turn: ReconcileTurn): boolean => {
+    const prompt = turn.prompt
+    const after = prompt.acpPromptAfter
+    for (const earlier of cachedTurns) {
+      if (earlier.index >= turn.index) break
+      if (earlier.prompt.nativeSeq === undefined || !samePrompt(prompt, earlier.prompt)) continue
+      if (after === null) return true
+      if (after === undefined) {
+        const predatesNative = earlier.prompt.nativeTime !== undefined && earlier.prompt.nativeTime > 0
+          && prompt.createdAt > 0 && prompt.createdAt <= earlier.prompt.nativeTime
+        const strandedBeforeLaterTurns = earlier.index < lastNativeTurnIndexInCached
+        if (predatesNative || strandedBeforeLaterTurns) return true
+        continue
+      }
+      const anchorInCached = cachedTurnsById.get(after)
+      if (anchorInCached !== undefined && anchorInCached.index < earlier.index) return true
+      const anchorInHistory = historyTurnsById.get(after) ?? matchedHistoryTurnByCachedId.get(after)
+      const earlierInHistory = historyTurnsById.get(earlier.prompt.id)
+      if (anchorInHistory !== undefined && earlierInHistory !== undefined && anchorInHistory.index < earlierInHistory.index) {
+        return true
+      }
+    }
+    return false
+  }
+  const isStaleSnapshotZombie = (turn: ReconcileTurn): boolean => {
+    const prompt = turn.prompt
+    if (prompt.sendState !== undefined) return false
+    if (prompt.acpPromptAfter === null && firstTurnPagedOut && history.length > 0) return true
+    if (!options?.snapshotItems?.has(prompt)) return false
+    if (hasPersistedPredecessorInCached(turn)) return true
+    if (turn.replyIds.length > 0) return false
+    const after = prompt.acpPromptAfter
+    if (options.historyHasMore === true && options.historyRunning === false && after === undefined
+      && earliestHistoryNativeTime !== undefined && prompt.createdAt > 0
+      && prompt.createdAt < earliestHistoryNativeTime - 60_000) {
+      return true
+    }
+    if (historyTurns.length === 0) return false
+    const anchor = typeof after === 'string'
+      ? (historyTurnsById.get(after) ?? matchedHistoryTurnByCachedId.get(after))
+      : undefined
+    const matchingHistory = historyTurns.find(candidate =>
+      (anchor === undefined || candidate.index > anchor.index)
+      && !claimedHistoryPrompts.has(candidate.prompt.id)
+      && samePrompt(prompt, candidate.prompt),
+    )
+    if (matchingHistory === undefined) return false
+    if (anchor !== undefined && historyTurns.some(candidate => candidate.index > matchingHistory.index && samePrompt(prompt, candidate.prompt))) {
+      return false
+    }
+    claimedHistoryPrompts.add(matchingHistory.prompt.id)
+    return true
+  }
   const nextCandidate = new Map<string, number>()
   for (const turn of cachedTurns) {
     const prompt = turn.prompt
@@ -658,35 +418,22 @@ export function reconcileAcpCachedPrompts(history: ChatItem[], cached: ChatItem[
       // Previously loaded turns reserve their places, including when a later
       // user turn has exactly the same prompt and reply.
       const previous = historyTurnsById.get(prompt.id)
-      if (previous && signature(previous) === key && previous.prompt.text === prompt.text) {
-        lastMatchedIndex = Math.max(lastMatchedIndex, previous.index)
-        unmatchedTail.length = 0
+      if (previous && (signature(previous) === key || previous.prompt.text.trim() === prompt.text.trim())) {
+        matchedHistoryTurnByCachedId.set(prompt.id, previous)
+        claimedHistoryPrompts.add(previous.prompt.id)
+        advanceHistory(previous.index)
       }
       continue
     }
     if (prompt.sendState !== undefined || !turn.completed || key === undefined) {
-      // A later saved prompt marks the boundary even if the earlier reply has
-      // not been flushed. Use the predecessor recorded when the Host accepted
-      // the prompt, since a restore may already have inserted more history.
-      const after = prompt.acpPromptAfter
-      if (after !== undefined && prompt.sendState === undefined && turn.replyIds.length === 0
-        && !prompt.files?.length && !prompt.images?.length) {
-        const cachedAnchor = after === null ? undefined : cachedTurnsById.get(after)
-        const anchor = after === null ? undefined : historyTurnsById.get(after)
-        const anchored = anchor && cachedAnchor && anchor.prompt.nativeSeq !== undefined
-          && anchor.prompt.nativeTime === cachedAnchor.prompt.nativeTime
-          && anchor.prompt.text === cachedAnchor.prompt.text && signature(anchor) === signature(cachedAnchor)
-        const next = anchored ? historyTurns.find(candidate => candidate.index > anchor.index)
-          : after === null && historyTurns[0]?.index === 0 ? historyTurns[0] : undefined
-        if (next && (next !== historyTail || next.completed) && !claimedHistoryPrompts.has(next.prompt.id) && samePrompt(prompt, next.prompt)
-          && !historyTurns.some(candidate => candidate.index > next.index && samePrompt(prompt, candidate.prompt))) {
-          lastMatchedIndex = Math.max(lastMatchedIndex, next.index)
-          claimedHistoryPrompts.add(next.prompt.id)
-          // A confirmed successor proves the snapshot already reached past the
-          // locals buffered so far, so they are not a stale tail to retain.
-          unmatchedTail.length = 0
-          confirmedIds.add(prompt.id)
-        }
+      const anchored = matchByAnchor(turn)
+      if (anchored) {
+        advanceHistory(anchored.index)
+        claimedHistoryPrompts.add(anchored.prompt.id)
+        matchedHistoryTurnByCachedId.set(prompt.id, anchored)
+        confirmedIds.add(prompt.id)
+      } else if (isStaleSnapshotZombie(turn)) {
+        supersededIds.add(prompt.id)
       }
       continue
     }
@@ -699,21 +446,33 @@ export function reconcileAcpCachedPrompts(history: ChatItem[], cached: ChatItem[
     }
     const match = matches[offset]
     if (!match) {
+      const anchored = matchByAnchor(turn)
+      if (anchored && anchored.completed) {
+        advanceHistory(anchored.index)
+        claimedHistoryPrompts.add(anchored.prompt.id)
+        matchedHistoryTurnByCachedId.set(prompt.id, anchored)
+        confirmedIds.add(prompt.id)
+        continue
+      }
+      if (isStaleSnapshotZombie(turn)) {
+        supersededIds.add(prompt.id)
+        continue
+      }
       unmatchedTail.push(turn)
       continue
     }
     nextCandidate.set(key, offset + 1)
-    lastMatchedIndex = match.index
+    advanceHistory(match.index)
     claimedHistoryPrompts.add(match.prompt.id)
-    unmatchedTail.length = 0
+    matchedHistoryTurnByCachedId.set(prompt.id, match)
     confirmedIds.add(prompt.id)
   }
   const firstCachedTail = unmatchedTail[0]
-  if (historyTail && firstCachedTail && historyTail.toolId === undefined
+  if (historyTail && firstCachedTail
     && lastMatchedIndex === (historyTurns.at(-2)?.index ?? -1)
     && samePrompt(firstCachedTail.prompt, historyTail.prompt)
-    && firstCachedTail.reply.startsWith(historyTail.reply)
-    && firstCachedTail.reasoning.startsWith(historyTail.reasoning)) {
+    && firstCachedTail.reply.trimStart().startsWith(historyTail.reply.trimStart())
+    && firstCachedTail.reasoning.trimStart().startsWith(historyTail.reasoning.trimStart())) {
     // The read reached the next user message before its full reply was persisted.
     // Keep the completed local reply in place of the unfinished history rows.
     confirmedIds.add(firstCachedTail.prompt.id)
@@ -727,13 +486,27 @@ export function reconcileAcpCachedPrompts(history: ChatItem[], cached: ChatItem[
   }
   // A snapshot that ends at an earlier matched turn can lag the live stream.
   // Keep the completed local suffix so the next read still has its reply anchors.
-  if (history.length === 0 || (historyTail && lastMatchedIndex === historyTail.index)) {
+  const anchoredAfterTail = (turn: ReconcileTurn) =>
+    historyTail !== undefined && turn.prompt.acpPromptAfter === historyTail.prompt.id
+  if (history.length === 0 || (historyTail && lastMatchedIndex === historyTail.index)
+    || unmatchedTail.some(anchoredAfterTail)) {
     for (const turn of unmatchedTail) {
       retainedIds.add(turn.prompt.id)
       for (const id of turn.replyIds) retainedIds.add(id)
     }
+  } else if (historyTurns.length > 0 && lastMatchedIndex >= 0) {
+    // Another turn landed on Host after lastMatchedIndex, but these local turns
+    // completed locally and still await replay — keep them with their replies.
+    for (const turn of unmatchedTail) {
+      retainedIds.add(turn.prompt.id)
+      for (const id of turn.replyIds) retainedIds.add(id)
+    }
+  } else if (historyTurns.length > 0) {
+    for (const turn of unmatchedTail) {
+      if (isStaleSnapshotZombie(turn)) supersededIds.add(turn.prompt.id)
+    }
   }
-  return { history, confirmedIds, retainedIds }
+  return { history, confirmedIds, retainedIds, supersededIds }
 }
 
 /**
@@ -748,7 +521,7 @@ export function mergeAcpHistoryAndLive(history: ChatItem[], live: ChatItem[]): C
   for (const item of live) {
     if (isTerminalLocalMessage(item)) {
       if (!historyIds.has(item.id)) terminalLocals.push(item)
-    } else {
+    } else if (!isSettledEphemeralInteraction(item) || historyIds.has(item.id)) {
       nonTerminalLive.push(item)
     }
   }
@@ -847,24 +620,17 @@ export function foldAcpHistory(events: unknown[], sessionId: string): ChatItem[]
 function applySessionUpdate(messages: ChatItem[], sessionId: string, params: Record<string, unknown>): ChatItem[] {
   const update = isRecord(params.update) ? params.update : params
   const kind = stringValue(update.sessionUpdate) ?? stringValue(update.type)
-  if (kind === 'agent_message_chunk' || kind === 'agent_message') {
-    const text = extractText(update)
-    if (text === undefined || text.length === 0) return messages
-    messages = retireAssistantBeforeActivity(messages)
-    return appendAssistantDelta(messages, sessionId, text, CURSOR_ASSISTANT_LIVE_ID)
-  }
-  if (kind === 'agent_thought_chunk' || kind === 'agent_thought') {
-    const text = extractText(update)
-    if (text === undefined || text.length === 0) return messages
-    messages = retireAssistantBeforeActivity(messages)
-    return appendAssistantReasoningDelta(messages, sessionId, text, CURSOR_ASSISTANT_LIVE_ID)
+  const thought = kind === 'agent_thought_chunk' || kind === 'agent_thought'
+  if (thought || kind === 'agent_message_chunk' || kind === 'agent_message') {
+    const text = extractText(update) ?? ''
+    const images = thought ? [] : inlineImages(acpReplyImages(update))
+    if (!text && !images.length) return messages
+    return appendAssistantDelta(messages, sessionId, text, thought, images)
   }
   if (kind === 'prompt_completed' || kind === 'prompt_failed') {
     let next = messages
-    const live = next.find(item => item.kind === 'message' && item.id === CURSOR_ASSISTANT_LIVE_ID)
-    const hasLiveContent = live !== undefined
-      && live.kind === 'message'
-      && ((live.text?.length ?? 0) > 0 || (live.reasoning?.length ?? 0) > 0)
+    const live = next.findLast(isStreamingAcpAssistant)
+    const hasLiveContent = live !== undefined && (live.text.length > 0 || !!live.images?.length || (live.reasoning?.length ?? 0) > 0)
     if (!hasLiveContent && Array.isArray(update.catchUp)) {
       for (const item of update.catchUp) {
         if (!isRecord(item) || typeof item.method !== 'string') continue
@@ -874,13 +640,17 @@ function applySessionUpdate(messages: ChatItem[], sessionId: string, params: Rec
         })
       }
     }
-    // Retire the live id so the next turn opens a new left-side bubble instead
-    // of appending into the previous assistant message.
-    const reason = kind === 'prompt_failed' ? 'failed'
+    const reason: 'completed' | 'stopped' | 'failed' = kind === 'prompt_failed' ? 'failed'
       : update.stopReason === 'cancelled' || update.stopReason === 'aborted' || update.stopReason === 'interrupted'
         ? 'stopped' : 'completed'
     const turn = activeAcpTurn(next)
     const time = Date.now()
+    const hostTurnId = stringValue(update.turnId)
+    const turnEnd = {
+      reason,
+      time,
+      ...(hostTurnId === undefined ? {} : { turnId: hostTurnId }),
+    }
     const usage = normalizeAcpChatUsage(update.usage)
     const finalized = finalizeAssistantLive(next)
     const lastAssistantIdx = usage === undefined
@@ -895,25 +665,25 @@ function applySessionUpdate(messages: ChatItem[], sessionId: string, params: Rec
       if (withUsage.kind === 'tool') {
         return {
           ...withUsage,
-          turnEnd: { reason, time },
+          turnEnd,
           ...(withUsage.state === 'running' ? { state: reason === 'completed' ? 'finished' as const : 'failed' as const } : {}),
         }
       }
       if (withUsage.kind === 'approval') {
         return {
           ...withUsage,
-          turnEnd: { reason, time },
+          turnEnd,
           ...(withUsage.outcome === undefined ? { outcome: 'unavailable' as const } : {}),
         }
       }
       if (withUsage.kind === 'question') {
         return {
           ...withUsage,
-          turnEnd: { reason, time },
+          turnEnd,
           ...(withUsage.outcome === undefined ? { outcome: 'cancelled' as const } : {}),
         }
       }
-      return { ...withUsage, turnEnd: { reason, time } }
+      return { ...withUsage, turnEnd }
     })
   }
   if (kind === 'user_message_chunk') {
@@ -924,8 +694,8 @@ function applySessionUpdate(messages: ChatItem[], sessionId: string, params: Rec
   if (kind === 'tool_call' || kind === 'tool_call_update') {
     // A spoken reply closes the preceding activity range, as it does in DSH.
     // Retain its position when another tool starts instead of appending later text into it.
-    const live = messages.find(item => item.id === CURSOR_ASSISTANT_LIVE_ID)
-    if (kind === 'tool_call' && live?.kind === 'message' && live.text.trim() !== '') {
+    const live = messages.findLast(isStreamingAcpAssistant)
+    if (kind === 'tool_call' && live !== undefined && (live.text.trim() !== '' || !!live.images?.length)) {
       messages = finalizeAssistantLive(messages)
     }
     const callId = stringValue(update.toolCallId) ?? stringValue(update.callId) ?? stringValue(update.name) ?? 'tool'
@@ -945,17 +715,44 @@ function applySessionUpdate(messages: ChatItem[], sessionId: string, params: Rec
       || previous?.state === 'failed' ? 'failed'
       : exitCode !== undefined || statusStr === 'completed' || (kind === 'tool_call_update' && update.output !== undefined) ? 'finished'
         : previous?.state ?? 'running'
-    const argumentsText = boundedDetail(update.rawInput ?? update.parameters)
+    // OpenCode and native AGY send rawInput. AGY also mirrors it in args.
+    // Keep parameters for compatible ACP adapters. Kimi streams JSON in content instead.
+    const rawInput = update.rawInput ?? update.parameters ?? update.args
+    const kimiInput = rawInput == null ? kimiCommandInput(sessionId, previous, update) : undefined
+    const input = rawInput ?? kimiInput
+    const argumentsText = boundedDetail(input)
+    const toolKey = stringValue(update.toolName) ?? stringValue(update.name)
+      ?? previous?.toolKey ?? (update.kind === 'execute' ? 'bash' : undefined)
+    const description = update.kind === 'execute' || isCommandTool(toolKey ?? toolName)
+      ? commandDescription(input) ?? commandDescription(update) : undefined
     const delta = typeof terminalOutput.data === 'string' ? terminalOutput.data : undefined
-    const output = delta === undefined ? decodeAcpToolOutput(update)
+    const blocks = acpReplyImages(update)
+    const images = inlineImages(blocks)
+    const output = delta === undefined ? decodeAcpToolOutput(update, blocks.length > 0)
       : `${previous?.resultDetail?.text ?? ''}${delta}`.slice(-16_000)
+    // pi-acp reports bash as an `execute` call whose title is the command line and
+    // which carries no rawInput; keep that command visible as the call detail.
+    // Same rule as the Host (`commandTitleArguments`): a bare label such as
+    // `bash` is not a command line.
+    const commandTitle = argumentsText === undefined && update.kind === 'execute'
+      && typeof update.title === 'string' && /\s/.test(update.title.trim()) ? update.title.trim() : undefined
+    const titleFallback = commandTitle !== undefined && previous?.callDetail === undefined
+    const callArguments = titleFallback ? JSON.stringify({ command: commandTitle }) : argumentsText
+    const callDetail = argumentsText !== undefined
+      ? { text: argumentsText, format: 'code' as const }
+      : titleFallback ? { text: `$ ${commandTitle}`, format: 'code' as const } : previous?.callDetail
     const next: ToolActivity = {
       ...previous,
+      ...(description === undefined ? {} : { summary: description.slice(0, 16_000) }),
       kind: 'tool', id, sessionId, turn, toolName, state,
-      ...(stringValue(update.toolName) ?? stringValue(update.name) ? { toolKey: stringValue(update.toolName) ?? stringValue(update.name) } : {}),
+      ...(images.length ? { images } : {}),
+      ...(toolKey === undefined ? {} : { toolKey }),
       createdAt: previous?.createdAt ?? Date.now(),
-      ...(argumentsText === undefined ? {} : { arguments: argumentsText, callDetail: { text: argumentsText, format: 'code' } }),
-      ...(output === undefined ? {} : { resultDetail: { text: output, format: 'code' } }),
+      ...(callDetail === undefined ? {} : { callDetail }),
+      ...(callArguments === undefined ? {} : { arguments: callArguments }),
+      // Once recognized, the streamed input no longer belongs in the result pane.
+      ...(kimiInput !== undefined ? { resultDetail: undefined }
+        : output === undefined ? {} : { resultDetail: { text: output, format: 'code' } }),
     }
     if (existing >= 0) {
       const copy = messages.slice()
@@ -1103,78 +900,54 @@ function upsertApproval(
   return [...messages, item]
 }
 
-function appendAssistantDelta(messages: ChatItem[], sessionId: string, text: string, id: string): ChatItem[] {
-  const existing = messages.findIndex(item => item.kind === 'message' && item.id === id)
-  if (existing >= 0) {
-    const current = messages[existing] as ChatMessage
+function inlineImages(blocks: Record<string, unknown>[]): ChatImage[] {
+  return blocks.flatMap(block => {
+    const uri = imageDataUri(block)
+    return uri === undefined ? [] : [{ uri }]
+  })
+}
+
+function appendAssistantDelta(messages: ChatItem[], sessionId: string, delta: string, thought: boolean, images: ChatImage[]): ChatItem[] {
+  const index = messages.findLastIndex(isStreamingAcpAssistant)
+  if (index >= 0 && index === messages.length - 1) {
+    const current = messages[index] as ChatMessage
     const copy = messages.slice()
-    copy[existing] = {
-      ...current,
-      text: `${current.text ?? ''}${text}`,
-      streaming: true,
-      streamingPhase: 'text',
-    }
+    copy[index] = thought
+      ? { ...current, reasoning: (current.reasoning ?? '') + delta, streamingPhase: current.text ? 'text' : 'reasoning' }
+      : {
+          ...current, text: current.text + delta, streamingPhase: 'text',
+          ...(images.length ? { images: [...(current.images ?? []), ...images] } : {}),
+        }
     return copy
   }
+
+  // Activity after a live message starts a new segment in the same turn.
+  if (index >= 0) messages = finalizeAssistantLive(messages)
   return [...messages, {
     kind: 'message',
-    id,
+    id: `cursor-assistant:${createNativeRpcId()}`,
     sessionId,
     role: 'assistant',
     turn: acpTurn(messages),
-    text,
+    text: thought ? '' : delta,
+    ...(images.length ? { images } : {}),
+    ...(thought ? { reasoning: delta } : {}),
     createdAt: Date.now(),
     streaming: true,
-    streamingPhase: 'text',
+    streamingPhase: thought ? 'reasoning' : 'text',
   }]
-}
-
-/** Map ACP `agent_thought_chunk` onto the same live assistant bubble as Harness reasoning. */
-function appendAssistantReasoningDelta(
-  messages: ChatItem[],
-  sessionId: string,
-  text: string,
-  id: string,
-): ChatItem[] {
-  const existing = messages.findIndex(item => item.kind === 'message' && item.id === id)
-  if (existing >= 0) {
-    const current = messages[existing] as ChatMessage
-    const copy = messages.slice()
-    copy[existing] = {
-      ...current,
-      reasoning: `${current.reasoning ?? ''}${text}`,
-      streaming: true,
-      streamingPhase: current.text ? 'text' : 'reasoning',
-    }
-    return copy
-  }
-  return [...messages, {
-    kind: 'message',
-    id,
-    sessionId,
-    role: 'assistant',
-    turn: acpTurn(messages),
-    text: '',
-    reasoning: text,
-    createdAt: Date.now(),
-    streaming: true,
-    streamingPhase: 'reasoning',
-  }]
-}
-
-function retireAssistantBeforeActivity(messages: ChatItem[]): ChatItem[] {
-  const index = messages.findIndex(item => item.id === CURSOR_ASSISTANT_LIVE_ID)
-  return index >= 0 && index < messages.length - 1 ? finalizeAssistantLive(messages) : messages
 }
 
 export function finalizeAssistantLive(messages: ChatItem[]): ChatItem[] {
   let changed = false
   const next = messages.map(item => {
-    if (item.kind !== 'message' || (item.id !== CURSOR_ASSISTANT_LIVE_ID && item.id !== 'cursor-user-live')) return item
+    if (item.kind !== 'message') return item
+    const userEcho = item.id === 'cursor-user-live'
+    if (!userEcho && !isStreamingAcpAssistant(item)) return item
     changed = true
     return {
       ...item,
-      id: `${item.role === 'user' ? 'cursor-user' : 'cursor-assistant'}:${++cursorAssistantSeq}`,
+      ...(userEcho ? { id: `cursor-user:${createNativeRpcId()}` } : {}),
       streaming: false,
       streamingPhase: undefined,
     }
@@ -1200,6 +973,22 @@ function appendUserDelta(messages: ChatItem[], sessionId: string, text: string, 
   }]
 }
 
+// Kimi streams a progressively complete Bash input as text before the result.
+// Never interpret a final output, a partial fragment, or a second payload as input.
+function kimiCommandInput(sessionId: string, previous: ToolActivity | undefined, update: Record<string, unknown>) {
+  if (!sessionId.startsWith('kimi:') || previous?.toolKey !== 'bash' || previous.arguments !== undefined
+    || update.status !== 'in_progress' || update.output !== undefined || update.rawOutput !== undefined
+    || !Array.isArray(update.content) || update.content.length !== 1) return
+  const block: unknown = update.content[0]
+  if (!isRecord(block) || block.type !== 'content' || !isRecord(block.content) || block.content.type !== 'text') return
+  const text = block.content.text
+  if (typeof text !== 'string' || text.length > 16_000 || !text.trimEnd().endsWith('}')) return
+  try {
+    const input: unknown = JSON.parse(text)
+    if (isRecord(input) && typeof input.command === 'string' && input.command.trim()) return input
+  } catch { /* Incomplete streamed JSON. */ }
+}
+
 function boundedDetail(value: unknown): string | undefined {
   if (value === undefined) return undefined
   try {
@@ -1208,7 +997,7 @@ function boundedDetail(value: unknown): string | undefined {
   } catch { return undefined }
 }
 
-function decodeAcpToolOutput(update: Record<string, unknown>): string | undefined {
+function decodeAcpToolOutput(update: Record<string, unknown>, hasImageBlocks: boolean): string | undefined {
   if (Array.isArray(update.content)) {
     const decoded = update.content.flatMap(item => {
       if (!isRecord(item)) return []
@@ -1229,6 +1018,10 @@ function decodeAcpToolOutput(update: Record<string, unknown>): string | undefine
       return []
     })
     if (decoded.length > 0) return decoded.join('\n\n').slice(0, 16_000)
+    // A bare `{ type: 'terminal' }` reference is a live-terminal handle, not
+    // result text; its JSON dump must never leak into the result detail. An
+    // empty array keeps falling through to rawOutput/output like before.
+    if (update.content.length > 0 && update.content.every(item => isRecord(item) && item.type === 'terminal')) return undefined
   }
   if (isRecord(update.rawOutput) && Array.isArray(update.rawOutput.content)) {
     const textParts = update.rawOutput.content
@@ -1236,6 +1029,7 @@ function decodeAcpToolOutput(update: Record<string, unknown>): string | undefine
       .map(item => (item as { text: string }).text)
     if (textParts.length > 0) return textParts.join('\n\n').slice(0, 16_000)
   }
+  if (hasImageBlocks) return typeof update.output === 'string' ? boundedDetail(update.output) : undefined
   if (update.rawOutput !== undefined) return boundedDetail(update.rawOutput)
   if (update.output !== undefined) return boundedDetail(update.output)
   if (Array.isArray(update.content) && update.content.length === 0) return undefined
@@ -1253,19 +1047,6 @@ function extractText(update: Record<string, unknown>): string | undefined {
     return parts.length === 0 ? undefined : parts.join('')
   }
   return typeof update.text === 'string' ? update.text : undefined
-}
-
-function summarizeTodos(params: Record<string, unknown>): string | undefined {
-  if (!Array.isArray(params.todos)) return undefined
-  const lines = params.todos
-    .map(todo => {
-      if (!isRecord(todo)) return undefined
-      const content = stringValue(todo.content)
-      const status = stringValue(todo.status) ?? 'pending'
-      return content === undefined ? undefined : `- [${status}] ${content}`
-    })
-    .filter((line): line is string => line !== undefined)
-  return lines.length === 0 ? undefined : `Todos:\n${lines.join('\n')}`
 }
 
 function summarizeQuestions(params: Record<string, unknown>): string | undefined {

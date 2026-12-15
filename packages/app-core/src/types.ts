@@ -1,6 +1,6 @@
-import type { AttentionDigest, TransportStats } from '@dsh-remote/protocol'
-import type { HarnessRemoteSession } from '@dsh-remote/client-core'
-import type { AdaptiveConnectionDetails } from '@dsh-remote/webrtc'
+import type { AttentionDigest, TransportStats } from '@ds-harness-remote/protocol'
+import type { CodexSubagentActivity, HarnessRemoteSession } from '@ds-harness-remote/client-core'
+import type { AdaptiveConnectionDetails } from '@ds-harness-remote/webrtc'
 import { strings as zhCN } from './locales/i18n'
 
 export type AgentBackend = 'harness' | 'codex' | 'cursor' | 'antigravity' | 'pi' | 'opencode' | 'claude' | 'hermes' | 'kimi' | (string & {})
@@ -21,7 +21,7 @@ export type ConnectionStage =
 
 export type ConnectionProbeTransport = 'lan' | 'p2p' | 'turn' | 'relay'
 
-export type LoginMethod = 'oauth' | 'github-oauth' | 'google-oauth' | 'password'
+export type LoginMethod = 'oauth' | 'github-oauth' | 'google-oauth' | 'qq-oauth' | 'password'
 
 export type RedirectLoginMethod = Exclude<LoginMethod, 'password'>
 
@@ -122,6 +122,7 @@ export interface DirectoryEntry {
 }
 
 export interface DirectoryListing {
+  canCreateDirectory?: boolean
   path: string
   home: string
   crumbs: DirectoryEntry[]
@@ -201,7 +202,8 @@ export interface TeamTaskSnapshot {
 
 /** Team state published through the `agentTeam` session projection. */
 export interface AgentTeamState {
-  id: string
+  id?: string
+  enabled?: boolean
   members: TeamMemberSnapshot[]
   tasks: TeamTaskSnapshot[]
   failure?: string
@@ -216,6 +218,7 @@ export interface RemoteSession {
   blank: boolean
   title?: string
   parentSessionId?: string
+  codexSubagent?: { agentPath: string; kind?: CodexSubagentActivity['kind'] }
   origin?: HarnessRemoteSession['origin']
   cwd?: string
   agentPreset?: string
@@ -275,7 +278,7 @@ export interface ChatItemBase {
   nativeRevisionSeq?: number
   turn?: string
   /** Authoritative turn/end evidence; no reply sequence is replaced by this event. */
-  turnEnd?: { reason: 'completed' | 'stopped' | 'failed'; time: number; detail?: string }
+  turnEnd?: { reason: 'completed' | 'stopped' | 'failed'; time: number; detail?: string; turnId?: string }
 }
 
 export interface ChatMessage extends ChatItemBase {
@@ -543,4 +546,4 @@ export type {
   ScheduleTimingChange,
   ScheduleUpdateRequest,
   ScheduleUpdateResult,
-} from '@dsh-remote/client-core'
+} from '@ds-harness-remote/client-core'

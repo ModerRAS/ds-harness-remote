@@ -3,9 +3,9 @@ import { connectionLog } from './connection-log'
 // equal expo.version in both apps/android/app.json and apps/ios/app.json, so
 // this stays correct for either platform without importing an app's config.
 import appPackage from '../../package.json'
-import { MAX_DEVICE_NAME_LENGTH, attentionDigestSchema, deviceTokenPairSchema, type AttentionDigest, type DeviceTokenPair as TokenPair } from '@dsh-remote/protocol'
+import { MAX_DEVICE_NAME_LENGTH, attentionDigestSchema, deviceTokenPairSchema, parseRtcIceServers, parseGatewayRoute, type AttentionDigest, type DeviceTokenPair as TokenPair } from '@ds-harness-remote/protocol'
 import { RemoteApiError } from '../lib/errors'
-import { normalizeServerUrl } from '../lib/server-url'
+import { gatewayLane, normalizeServerUrl } from '../lib/server-url'
 import type {
   DeviceCredentials,
   DeviceIdentity,
@@ -338,12 +338,26 @@ export class RemoteServerApi {
     }
   }
 
-  async turnCredentials(connectionId: string): Promise<RtcIceServer[]> {
+  async discoverHostGateway(hostId: string): Promise<string> {
+    let route: unknown
+    try {
+      route = await this.request('/api/v1/routing/hosts/' + encodeURIComponent(hostId), { redirect: 'error', cache: 'no-store' })
+    } catch (error) {
+      if (error instanceof RemoteApiError && error.status === 404 &&
+        ['METHOD_NOT_FOUND', 'NOT_FOUND', 'REQUEST_FAILED', 'INVALID_MESSAGE'].includes(error.code)) return this.baseUrl
+      throw error
+    }
+    const gateway = parseGatewayRoute(this.baseUrl, route)
+    if (!gateway) invalidResponse('Host gateway')
+    return gateway.origin
+  }
+
+  async turnCredentials(connectionId: string, gateway = this.baseUrl): Promise<RtcIceServer[]> {
     const body = await this.request<unknown>(
-      `/api/v1/turn/credentials?connection_id=${encodeURIComponent(connectionId)}`,
+      `/api/v1/turn/credentials?connection_id=${encodeURIComponent(connectionId)}`, { redirect: 'error' }, true, undefined, gateway,
     )
-    if (!isRecord(body) || !Array.isArray(body.iceServers)) return []
-    return body.iceServers.flatMap(parseIceServer)
+    if (!isRecord(body)) return []
+    return parseRtcIceServers(body.iceServers)
   }
 
   private async request<TResult>(
@@ -351,6 +365,7 @@ export class RemoteServerApi {
     init: RequestInit = {},
     authenticated = true,
     accountToken?: string,
+    origin = this.baseUrl,
   ): Promise<TResult> {
     const bearer = accountToken ?? this.accessToken
     if (authenticated && bearer === undefined) {
@@ -359,11 +374,11 @@ export class RemoteServerApi {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), this.timeoutMs)
     const requestGroup = path.split('/')[3]
-    const request = ['auth', 'devices', 'account', 'turn'].includes(requestGroup ?? '') ? requestGroup : 'other'
+    const request = ['auth', 'devices', 'account', 'turn', 'routing'].includes(requestGroup ?? '') ? requestGroup : 'other'
     const startedAt = Date.now()
     let response: Response
     try {
-      response = await this.fetchImplementation(`${this.baseUrl}${path}`, {
+      response = await this.fetchImplementation(`${origin}${path}`, {
         ...init,
         signal: controller.signal,
         headers: {
@@ -375,7 +390,7 @@ export class RemoteServerApi {
       })
     } catch (error) {
       const timedOut = error instanceof Error && error.name === 'AbortError'
-      connectionLog('http', { request, method: init.method ?? 'GET', reason: timedOut ? 'timeout' : 'network', durationMs: Date.now() - startedAt })
+      connectionLog('http', { request, lane: gatewayLane(this.baseUrl, origin), method: init.method ?? 'GET', reason: timedOut ? 'timeout' : 'network', durationMs: Date.now() - startedAt })
       throw new RemoteApiError(
         'CONNECTION_FAILED',
         timedOut ? 'The server request timed out.' : error instanceof Error ? error.message : 'Server request failed.',
@@ -386,7 +401,7 @@ export class RemoteServerApi {
       clearTimeout(timer)
     }
 
-    connectionLog('http', { request, method: init.method ?? 'GET', status: response.status, durationMs: Date.now() - startedAt })
+    connectionLog('http', { request, lane: gatewayLane(this.baseUrl, origin), method: init.method ?? 'GET', status: response.status, durationMs: Date.now() - startedAt })
     const text = await response.text()
     let body: unknown = undefined
     if (text.length > 0) {
@@ -406,7 +421,9 @@ export class RemoteServerApi {
       const detail = typeof errorBody.error?.message === 'string'
         ? errorBody.error.message
         : typeof errorBody.detail === 'string' ? errorBody.detail : 'The server rejected the request.'
-      const code = mapStatus(response.status, errorBody.error?.code ?? errorBody.code)
+      const serverCode = errorBody.error?.code ?? errorBody.code
+      const code = response.status === 404 && requestGroup === 'routing' && !serverCode
+        ? 'NOT_FOUND' : mapStatus(response.status, serverCode)
       throw new RemoteApiError(code, detail, response.status, errorBody.error?.retryable === true || response.status >= 500 || response.status === 429)
     }
     return body as TResult
@@ -480,17 +497,6 @@ function parseAuthorizedPeer(input: unknown): AuthorizedPeerDevice {
     ...(typeof input.harnessVersion === 'string' ? { harnessVersion: input.harnessVersion } : {}),
     ...(attentionDigest !== undefined ? { attentionDigest } : {}),
   }
-}
-
-function parseIceServer(input: unknown): RtcIceServer[] {
-  if (!isRecord(input)) return []
-  const urls = input.urls
-  if (typeof urls !== 'string' && !(Array.isArray(urls) && urls.every(url => typeof url === 'string'))) return []
-  return [{
-    urls,
-    ...(typeof input.username === 'string' ? { username: input.username } : {}),
-    ...(typeof input.credential === 'string' ? { credential: input.credential } : {}),
-  }]
 }
 
 function invalidResponse(name: string): never {

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { followSnapshotHash } from '@dsh-remote/protocol'
+import { followSnapshotHash } from '@ds-harness-remote/protocol'
 import { HarnessRemoteBridge } from '../src/harness-remote-bridge.js'
 import { outlineLine, projectOutline } from '../src/session-outline.js'
 

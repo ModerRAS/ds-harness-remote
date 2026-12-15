@@ -2,6 +2,7 @@ import { hostname } from 'node:os'
 import type { Volatile, VolatileSnapshot } from '@deepseek-ai/cordis'
 import s from '@deepseek-ai/schemastery'
 import { z } from 'zod'
+import { DEFAULT_SIDEBAR_ENTRY, type SidebarEntryStyle } from './sidebar-entry.js'
 
 export const DEFAULT_REMOTE_SERVER_URL = 'https://dsh.r2049.cn'
 export const DEFAULT_DETACHED_APPROVAL_GRACE_SEC = 300
@@ -22,7 +23,7 @@ export interface Config {
   terminal?: { enabled?: boolean }
   remoteTools?: { enabled?: boolean }
   /** Where the Desktop client shows the Remote entry: beside Settings or in the account row. */
-  sidebar?: { entry?: 'standard' | 'compact' }
+  sidebar?: { entry?: SidebarEntryStyle }
   hostControl?: { enabled?: boolean }
   loopback?: { ports?: number[] }
   forceRelay?: boolean
@@ -53,6 +54,15 @@ export interface Config {
   cursor?: {
     enabled?: boolean
     binary?: string
+  }
+  // optional master switch; upstream has no such key.
+  /**
+   * Turn the cross-device model lending/borrowing surface on.
+   * Grants and borrowed sources live in the plugin's own JSON store; this
+   * switch only decides whether the feature participates at all.
+   */
+  modelShare?: {
+    enabled?: boolean
   }
   acp?: { enabled?: boolean; backends?: Array<{ id:string; enabled?: boolean; command?: string; args?: string[]; cwd?: string }>; backend?: string; command?: string; args?: string[]; cwd?: string }
 }
@@ -98,12 +108,15 @@ export interface ResolvedConfig {
   }
   terminal: { enabled: boolean }
   remoteTools?: { enabled: boolean }
-  sidebar: { entry: 'standard' | 'compact' }
+  sidebar: { entry: SidebarEntryStyle }
   hostControl?: { enabled: boolean }
   loopback: { ports: number[] }
   codex: ResolvedCodexConfig
   cursor: ResolvedCursorConfig
   acp?: ResolvedAcpConfig
+  // required field; readers assume it is always present.
+  /** Master switch for the lending/borrowing surface. */
+  modelShare: { enabled: boolean }
 }
 
 /** The entry's volatile Cordis config: one stable reference for the whole section. */
@@ -120,7 +133,7 @@ export type ConfigInput = Config | VolatileSnapshot<Config>
  * `cordis.patch.yml` under this entry id. On older hosts the helper above keeps
  * the plain schema required by the namespace-registration API.
  */
-export const entryConfigSchema = s.object({
+export const entryConfigSchema: s<Config> = s.object({
   enabled: s.boolean(),
   role: s.union(['host', 'client', 'both'] as const),
   serverUrl: s.string(),
@@ -150,6 +163,9 @@ export const entryConfigSchema = s.object({
   cursor: s.object({
     enabled: s.boolean(),
     binary: s.string(),
+  }),
+  modelShare: s.object({
+    enabled: s.boolean(),
   }),
   acp: s.object({ enabled: s.boolean(), backends: s.array(s.object({ id:s.string(), enabled:s.boolean(), command:s.string(), args:s.array(s.string()), cwd:s.string() })) }),
 })
@@ -203,6 +219,9 @@ const configSchema = z.object({
     binary: z.string().trim().min(1).max(4096).optional(),
   }).strict().optional(),
   acp: z.object({ enabled:z.boolean().optional(), backends:z.array(z.object({ id:z.string().trim().regex(/^[a-z0-9][a-z0-9._-]{0,31}$/i), enabled:z.boolean().optional(), command:z.string().trim().min(1).max(4096).optional(), args:z.array(z.string().max(4096)).max(32).optional(), cwd:z.string().max(4096).optional() }).strict()).max(12).optional(), backend:z.string().trim().regex(/^[a-z0-9][a-z0-9._-]{0,31}$/i).optional(), command:z.string().trim().min(1).max(4096).optional(), args:z.array(z.string().max(4096)).max(32).optional(), cwd:z.string().max(4096).optional() }).strict().optional(),
+  // .strict() would reject a config carrying this key.
+  // Master switch only; grants live in the feature's own store.
+  modelShare: z.object({ enabled: z.boolean().optional() }).strict().optional(),
 }).strict()
 
 export function resolveConfig(input: ConfigInput = {}, env: NodeJS.ProcessEnv = process.env): ResolvedConfig {
@@ -236,7 +255,7 @@ export function resolveConfig(input: ConfigInput = {}, env: NodeJS.ProcessEnv = 
     hostControl: { enabled: parsed.hostControl?.enabled ?? true },
     terminal: { enabled: parsed.terminal?.enabled ?? (env.DSH_REMOTE_TERMINAL_ENABLED === undefined || env.DSH_REMOTE_TERMINAL_ENABLED === 'true') },
     remoteTools: { enabled: parsed.remoteTools?.enabled ?? true },
-    sidebar: { entry: parsed.sidebar?.entry === 'compact' ? 'compact' : 'standard' },
+    sidebar: { entry: parsed.sidebar?.entry ?? DEFAULT_SIDEBAR_ENTRY },
     loopback: { ports: [...new Set(parsed.loopback?.ports ?? [])] },
     forceRelay: parsed.forceRelay ?? false,
     detachedApprovalGraceSec: clampDetachedApprovalGraceSec(parsed.detachedApprovalGraceSec),
@@ -279,6 +298,10 @@ export function resolveConfig(input: ConfigInput = {}, env: NodeJS.ProcessEnv = 
         }
       }),
     },
+    // default value; index.ts dereferences .enabled.
+    // On by default: the surface stays inert until the store
+    // enables a grant on the lending side or a source on the borrowing side.
+    modelShare: { enabled: parsed.modelShare?.enabled !== false },
   }
 }
 

@@ -1,11 +1,13 @@
+import { codexImagePath } from '@ds-harness-remote/protocol'
+import { isImageBase64, isInlineImageUrl } from '@ds-harness-remote/client-core'
+import { PREVIEW_IMAGE_MIMES } from '../services/image-preview-metadata'
 import type { HistoryEntry, ApprovalOutcome, ChatFile, ChatItem, ChatMessage, MuxStreamFrame, NativeSessionEvent, ToolActivity, ToolDisplayDetail } from '../types'
 import { parseMessageFileAttachmentBlock } from '../screens/chat/submitted-files'
 
 type UnknownRecord = Record<string, unknown>
 
 const MAX_TOOL_DETAIL_CHARS = 64_000
-const IMAGE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
-const DATA_IMAGE_URL = /^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/]+={0,2})$/u
+const VISIBLE_MESSAGE_CHAR_RE = /[^\s\u00AD\u034F\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/u
 
 /** Fold a native history event window into ordered chat items. */
 export function foldHistory(events: HistoryEntry[], sessionId: string, captureContext = false): ChatItem[] {
@@ -82,8 +84,15 @@ function applyNativeEvent(
     // Official shape: `error: { kind: 'error', error: LlmFailure }` and hook
     // interruptions carry `reason: { reason }` — dig into both.
     const detail = turnEndDetail(reasonData)
+    const eventTurnId = nonEmptyString(event.data.turnId) ?? nonEmptyString(event.data.nativeTurnId)
+    const turnEnd = {
+      reason,
+      time: event.time,
+      ...(detail === undefined ? {} : { detail }),
+      ...(eventTurnId === undefined ? {} : { turnId: eventTurnId }),
+    }
     const settled: ChatItem[] = settleTurnItems(current, turn).map(item => item.turn === turn || (item.kind === 'message' && item.replyGroup === turn)
-      ? { ...item, turnEnd: { reason, time: event.time, ...(detail === undefined ? {} : { detail }) } } : item)
+      ? { ...item, turnEnd } : item)
     // User bubbles do not render turn-end state, and context/usage-only rows are hidden.
     // A turn with only those rows still needs a process row to carry the failure.
     const owned = settled.some(item => (item.kind !== 'message' || (item.role === 'assistant' && !item.context && !item.usageOnly))
@@ -100,7 +109,7 @@ function applyNativeEvent(
       text: '',
       createdAt: event.time,
       turn,
-      turnEnd: { reason, time: event.time, ...(detail === undefined ? {} : { detail }) },
+      turnEnd,
     }
     return [...settled, failureRow]
   }
@@ -115,26 +124,62 @@ function applyNativeEvent(
   const time = typeof event.time === 'number' && Number.isFinite(event.time) && event.time > 0 ? event.time : undefined
   const usage = nativeUsage(event.data)
   const eventTurn = replyGroup(event.data)
+  const hasUnownedPendingRequest = eventTurn !== undefined && current.some(
+    item => item.turn === undefined && (item.kind === 'approval' || item.kind === 'question') && item.outcome === undefined,
+  )
+  if (next === current && !hasUnownedPendingRequest) return current
+  if (!hasUnownedPendingRequest && isAppendedSingleItem(current, next)) {
+    const appended = next[current.length]!
+    const previous = current.find(old => old.id === appended.id)
+    const enriched = finalizeNativeItem(appended, previous, event, time, eventTurn, usage)
+    return enriched === appended ? next : [...current, enriched]
+  }
+  const currentSet = new Set(current)
+  let previousById: Map<string, ChatItem> | undefined
   return next.map(item => {
-    if (current.includes(item)) {
+    if (currentSet.has(item)) {
       if (eventTurn !== undefined && item.turn === undefined && (item.kind === 'approval' || item.kind === 'question') && item.outcome === undefined) {
         return { ...item, turn: eventTurn }
       }
       return item
     }
-    const previous = current.find(old => old.id === item.id)
-    const previousSeq = previous?.nativeRevisionSeq ?? previous?.nativeSeq
-    if (previousSeq !== undefined && event.seq <= previousSeq) return previous!
-    return {
-      ...item,
-      ...(Number.isSafeInteger(event.seq) && event.seq >= 0 ? { nativeSeq: event.seq } : {}),
-      ...(Number.isFinite(event.seq) && event.seq >= 0 ? { nativeOrderSeq: item.nativeOrderSeq ?? event.seq } : {}),
-      ...(Number.isFinite(event.seq) && event.seq >= 0 ? { nativeRevisionSeq: event.seq } : {}),
-      ...(time === undefined ? {} : { createdAt: time, nativeTime: time }),
-      ...(eventTurn === undefined ? {} : { turn: item.turn ?? eventTurn }),
-      ...(item.kind === 'message' && usage !== undefined ? { usage } : {}),
+    if (!previousById) {
+      previousById = new Map()
+      for (const old of current) {
+        if (!previousById.has(old.id)) previousById.set(old.id, old)
+      }
     }
+    return finalizeNativeItem(item, previousById.get(item.id), event, time, eventTurn, usage)
   })
+}
+
+function isAppendedSingleItem(current: readonly ChatItem[], next: readonly ChatItem[]): boolean {
+  if (next.length !== current.length + 1) return false
+  for (let index = 0; index < current.length; index += 1) {
+    if (next[index] !== current[index]) return false
+  }
+  return true
+}
+
+function finalizeNativeItem(
+  item: ChatItem,
+  previous: ChatItem | undefined,
+  event: NativeSessionEvent,
+  time: number | undefined,
+  eventTurn: string | undefined,
+  usage: ChatMessage['usage'] | undefined,
+): ChatItem {
+  const previousSeq = previous?.nativeRevisionSeq ?? previous?.nativeSeq
+  if (previousSeq !== undefined && event.seq <= previousSeq) return previous!
+  return {
+    ...item,
+    ...(Number.isSafeInteger(event.seq) && event.seq >= 0 ? { nativeSeq: event.seq } : {}),
+    ...(Number.isFinite(event.seq) && event.seq >= 0 ? { nativeOrderSeq: item.nativeOrderSeq ?? event.seq } : {}),
+    ...(Number.isFinite(event.seq) && event.seq >= 0 ? { nativeRevisionSeq: event.seq } : {}),
+    ...(time === undefined ? {} : { createdAt: time, nativeTime: time }),
+    ...(eventTurn === undefined ? {} : { turn: item.turn ?? eventTurn }),
+    ...(item.kind === 'message' && usage !== undefined ? { usage } : {}),
+  }
 }
 
 /** Best-effort Host failure detail from the official turn/end reason shape. */
@@ -208,6 +253,22 @@ export function settleTurnItems(current: ChatItem[], turn?: string, exceptTurn?:
     const owner = item.turn ?? (item.kind === 'message' ? item.replyGroup : undefined)
     return owner !== undefined && owner !== turn
   })
+  let changed = false
+  for (const item of current) {
+    const owner = item.turn ?? (item.kind === 'message' ? item.replyGroup : undefined)
+    if ((turn !== undefined && ((owner !== undefined && owner !== turn) || (owner === undefined && hasOtherOpenTurn)))
+      || (exceptTurn !== undefined && owner === exceptTurn)) continue
+    if ((turn === undefined && exceptTurn !== undefined && owner === undefined
+      && (item.kind === 'approval' || item.kind === 'question') && item.outcome === undefined)
+      || (item.kind === 'message' && item.streaming)
+      || (item.kind === 'tool' && item.state === 'running')
+      || (item.kind === 'approval' && item.outcome === undefined)
+      || (item.kind === 'question' && item.callId === undefined && item.outcome === undefined)) {
+      changed = true
+      break
+    }
+  }
+  if (!changed) return current
   return current.map(item => {
     const owner = item.turn ?? (item.kind === 'message' ? item.replyGroup : undefined)
     if ((turn !== undefined && ((owner !== undefined && owner !== turn) || (owner === undefined && hasOtherOpenTurn)))
@@ -377,7 +438,7 @@ function applyAssistantChunk(
 
 /** True when text contains something that can produce visible chat content. */
 export function hasVisibleMessageText(text: string): boolean {
-  return text.replace(/[\s\u00AD\u034F\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/gu, '').length > 0
+  return VISIBLE_MESSAGE_CHAR_RE.test(text)
 }
 
 function applyToolCall(
@@ -396,7 +457,11 @@ function applyToolCall(
   const view = entryView?.for === expectedView && isRecord(entryView.view) ? entryView.view : undefined
   const name = stringValue(view?.title) ?? stringValue(data.name) ?? stringValue(data.toolName) ?? 'Tool'
   const argumentsText = stringValue(data.arguments) ?? stringValue(data.argumentsDelta) ?? ''
-  const summary = stringValue(view?.description) ?? stringValue(view?.cwd) ?? stringValue(data.summary)
+  // Harness Bash puts the command in view.title and its purpose in view.description.
+  // Preserve the call's description when the result arrives. Keep cwd in the detail.
+  const summary = view?.card === 'terminal'
+    ? (state === 'running' ? stringValue(view.description)?.trim() || stringValue(data.summary) : undefined)
+    : stringValue(view?.description) ?? stringValue(view?.cwd) ?? stringValue(data.summary)
   const detail = state === 'running'
     ? toolCallDetail(view, argumentsText)
     : toolResultDetail(view, data)
@@ -404,6 +469,7 @@ function applyToolCall(
   const failed = state === 'finished' && toolResultFailed(data)
   const uiMeta = state === 'finished' && !failed && ['ui_render', 'ui_patch', 'ui_render_widget', 'ui_compose'].includes(stringValue(data.name) ?? stringValue(data.toolName) ?? (current.find(item => item.id === id && item.kind === 'tool') as ToolActivity | undefined)?.toolKey ?? '')
     ? data.meta : undefined
+  const toolKey = stringValue(data.toolName) ?? stringValue(data.name)
   const next: ToolActivity = {
     kind: 'tool',
     id,
@@ -412,7 +478,7 @@ function applyToolCall(
     ...(isRecord(data.remoteDetail) && typeof data.remoteDetail.threadId === 'string' && typeof data.remoteDetail.detailId === 'string'
       ? {remoteDetail: {threadId: data.remoteDetail.threadId, detailId: data.remoteDetail.detailId}} : {}),
     ...(outlineBodyRef(data) === undefined ? {} : { outlineBody: outlineBodyRef(data) }),
-    ...(stringValue(data.name) ?? stringValue(data.toolName) ? { toolKey: stringValue(data.name) ?? stringValue(data.toolName) } : {}),
+    ...(toolKey === undefined ? {} : { toolKey }),
     ...(argumentsText.length > 0 ? { arguments: argumentsText } : {}),
     ...(summary === undefined ? {} : { summary }),
     ...(uiMeta === undefined ? {} : { uiResultMeta: uiMeta }),
@@ -433,6 +499,7 @@ function applyToolCall(
         ...(next.callDetail === undefined ? {} : { callDetail: next.callDetail }),
         ...(next.resultDetail === undefined ? {} : { resultDetail: next.resultDetail }),
         ...(state === 'finished' ? {remoteDetail: next.remoteDetail} : {}),
+        ...(next.outlineBody === undefined ? {} : { outlineBody: next.outlineBody }),
         // A new terminal result must not inherit an earlier success marker.
         ...(state === 'finished' ? { uiResultMeta: next.uiResultMeta } : {}),
         ...(state === 'finished' ? { images: next.images } : {}),
@@ -767,7 +834,8 @@ function messageImages(data: UnknownRecord, sessionId: string): NonNullable<Chat
     if (!isRecord(block) || block.type !== 'image') return []
     const attachment: Record<string, unknown> = isRecord(block.attachment) ? block.attachment : {}
     const attachmentId = stringValue(block.attachmentId) ?? stringValue(attachment.attachmentId)
-    const uri = imageDataUri(block)
+    const uri = imageDataUri(block) ?? (sessionId.startsWith('codex:')
+      ? codexImagePath({ type: 'imageView', path: block.workspacePath }) : undefined)
     if (uri === undefined && attachmentId === undefined) return []
     // Image attachments have been recorded under several field names across
     // Harness releases; accept whichever variant the Host persisted.
@@ -820,30 +888,15 @@ function firstNumber(source: Record<string, unknown>, keys: string[]): number | 
   return undefined
 }
 
-function imageDataUri(block: UnknownRecord): string | undefined {
+export function imageDataUri(block: UnknownRecord): string | undefined {
   const url = stringValue(block.url) ?? stringValue(block.uri)
-  const parsed = url === undefined ? undefined : parseDataImageUrl(url)
-  if (parsed !== undefined) return parsed
+  if (url !== undefined && isInlineImageUrl(url, PREVIEW_IMAGE_MIMES)) return url
   const data = stringValue(block.data)
   const mediaType = stringValue(block.mediaType) ?? stringValue(block.mimeType)
-  if (data === undefined || mediaType === undefined || !IMAGE_MEDIA_TYPES.has(mediaType) || !isCanonicalBase64(data)) {
+  if (data === undefined || mediaType === undefined || !PREVIEW_IMAGE_MIMES.has(mediaType) || !isImageBase64(data)) {
     return undefined
   }
   return `data:${mediaType};base64,${data}`
-}
-
-function parseDataImageUrl(value: string): string | undefined {
-  const match = DATA_IMAGE_URL.exec(value)
-  if (match === null) return undefined
-  const mediaType = match[1]!
-  const data = match[2]!
-  if (!IMAGE_MEDIA_TYPES.has(mediaType) || !isCanonicalBase64(data)) return undefined
-  return `data:${mediaType};base64,${data}`
-}
-
-function isCanonicalBase64(value: string): boolean {
-  return value.length >= 4 && value.length % 4 === 0
-    && /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u.test(value)
 }
 
 function messageRequestRpcId(data: UnknownRecord): string | undefined {
@@ -877,6 +930,10 @@ function keyPart(value: unknown): string {
 
 function stringValue(value: unknown): string | undefined {
   return typeof value === 'string' ? value : undefined
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

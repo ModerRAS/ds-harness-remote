@@ -43,7 +43,7 @@ vi.mock('../src/services/storage', () => ({
   saveRecentWorkspaces: vi.fn(async () => undefined),
   saveCodexPermissionPreset: vi.fn(async () => undefined),
   loadCodexPermissionPresets: vi.fn(async () => ({})),
-  saveLastConnectedDeviceId: vi.fn(async () => undefined),
+  loadHostGateway: vi.fn(async (_key: string): Promise<string | null> => null), saveHostGateway: vi.fn(async (_key: string, _origin: string | null) => undefined), saveLastConnectedDeviceId: vi.fn(async () => undefined),
 }))
 
 vi.mock('../src/services/network-route', () => ({
@@ -53,7 +53,7 @@ vi.mock('../src/services/network-route', () => ({
 vi.mock('../src/services/server-session', () => ({
   serverSession: {
     authenticate: vi.fn(async () => ({
-      api: { turnCredentials: vi.fn(async () => []) },
+      api: { discoverHostGateway: vi.fn(async () => 'https://remote.example.com'), turnCredentials: vi.fn(async () => []) },
       credentials: { accessToken: 'test-token' },
     })),
   },
@@ -223,6 +223,7 @@ describe('pinned session persistence across Host reconnect (#627)', () => {
       refreshBackends: vi.fn(async () => undefined),
       hasSessionEvents: vi.fn(() => true),
       hasWorkspaceGit: vi.fn(() => false),
+      hasWorkspaceGitTurns: vi.fn(() => false),
       hasCodex: vi.fn(() => false),
       hasCursor: vi.fn(() => false),
       hasAntigravity: vi.fn(() => false),
@@ -242,8 +243,10 @@ describe('pinned session persistence across Host reconnect (#627)', () => {
       sessionReadAbort: undefined,
       clearHarnessCatalogSync: vi.fn(),
       flushPendingMuxFrames: vi.fn(),
+      flushPendingCursorFrames: vi.fn(),
       clearPendingMuxFrames: vi.fn(),
-      webRtcFallbackStreak: 0,
+      offlineOnlySessionIds: new Set<string>(),
+      clearCompletedCodexTurns: vi.fn(),
       closeActiveCodexStream: vi.fn(async () => undefined),
       closeActiveCursorStream: vi.fn(async () => undefined),
       enqueueMuxFrame: vi.fn(),
