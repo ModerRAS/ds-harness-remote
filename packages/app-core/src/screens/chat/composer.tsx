@@ -1,16 +1,16 @@
-import { ArrowUp, CircleStop, Plus, X, Zap } from 'lucide-react-native'
+import { ArrowUp, CircleStop, Plus, Zap } from 'lucide-react-native'
 import { useMemo, useState, type ReactNode, type RefObject } from 'react'
 import { ActivityIndicator, Pressable, Text, TextInput, View } from 'react-native'
 import { strings } from '../../locales/i18n'
 import type { RemoteSession } from '../../types'
+import { useComposerDraftMirror } from './composer-input-mirror'
+import { ComposerQuoteList } from './composer-quote-list'
 import { MentionPopover, splitDraftSegments, type MentionGroup } from '../../ui/mention-popover'
-import { formatQuoteDraftSnippet } from '../../ui/quote-helpers'
-import { QuoteMarkIcon } from '../../ui/quote-preview'
 import { useTheme } from '../../ui/theme-context'
 import { useThemedStyles } from '../../ui/use-themed-styles'
 import { ExpandCornerIcon } from '../../ui/composer-expand-icons'
 import { triggerLightHaptic } from '../../ui/haptics'
-import { composerActionLayout, nextStackedOverflowLength, shouldShowExpandCorner, shouldUseStackedComposer } from './composer-gate'
+import { composerActionLayout, shouldShowExpandCorner } from './composer-gate'
 import { createStyles } from './styles'
 
 type BackendChatTextKeys = Record<
@@ -108,7 +108,10 @@ export function ChatComposer({ backend, draft, quotes, onRemoveQuote, headerSlot
   const { colors } = useTheme()
   const styles = useThemedStyles(createStyles)
   const { composerInputRef, mentionType, mentionGroups, selection, closeMention, onChangeText, onSelectionChange } = input
-  const draftSegments = useMemo(() => (highlightMentionTokens ? splitDraftSegments(draft) : []), [draft, highlightMentionTokens])
+  // Display mirror: the store round-trip can commit a frame late, and on
+  // Android a late commit flashes the pre-edit text back into the field.
+  const { localDraft, localDraftRef, report } = useComposerDraftMirror(draft, onChangeText)
+  const draftSegments = useMemo(() => (highlightMentionTokens ? splitDraftSegments(localDraft) : []), [localDraft, highlightMentionTokens])
   const hasTokens = useMemo(
     () => highlightMentionTokens && draftSegments.some(segment => segment.token),
     [draftSegments, highlightMentionTokens],
@@ -129,17 +132,12 @@ export function ChatComposer({ backend, draft, quotes, onRemoveQuote, headerSlot
   const resolvedLabel = accessibilityLabel ?? strings.chat[backendTextKeys.messageLabel]
   const resolvedPlaceholder = placeholder ?? strings.chat[backendTextKeys.placeholder]
   const [contentHeight, setContentHeight] = useState(0)
-  const [stackedOverflowLength, setStackedOverflowLength] = useState<number | null>(null)
+  const [wrapsInline, setWrapsInline] = useState(false)
   const hasQuotes = quotes !== undefined && quotes.length > 0
-  const effectiveContentHeight = draft.length === 0 ? 0 : contentHeight
-  const effectiveOverflowLength = draft.length === 0 ? null : stackedOverflowLength
-  const isStacked = shouldUseStackedComposer({
-    draft,
-    hasQuotes,
-    overflowLength: effectiveOverflowLength,
-  })
+  const effectiveContentHeight = localDraft.length === 0 ? 0 : contentHeight
+  const isStacked = hasQuotes || localDraft.includes('\n') || (localDraft.length > 0 && wrapsInline)
   const showExpand = isStacked && onOpenExpand !== undefined && shouldShowExpandCorner({
-    draft,
+    draft: localDraft,
     contentHeight: effectiveContentHeight,
   })
   const actions = composerActionLayout({ replyActive, commandRunning })
@@ -161,29 +159,28 @@ export function ChatComposer({ backend, draft, quotes, onRemoveQuote, headerSlot
           <View style={styles.composerTray}>
             {headerSlot}
             {hasQuotes && (
-              <View style={styles.composerQuotesWrap}>
-                {quotes.map((quoteText, index) => (
-                  <Pressable
-                    key={`inline-quote-${index}`}
-                    accessibilityRole="button"
-                    accessibilityLabel={`${strings.chat.removeQuote ?? '删除引用'}: ${quoteText}`}
-                    onPress={() => onRemoveQuote?.(index)}
-                    hitSlop={4}
-                    style={styles.composerQuotePill}
-                  >
-                    <QuoteMarkIcon size={12} color={colors.primary} />
-                    <Text numberOfLines={1} style={styles.composerQuotePillText}>
-                      “{formatQuoteDraftSnippet(quoteText, 18)}”
-                    </Text>
-                    <X size={12} color={colors.primary} />
-                  </Pressable>
-                ))}
-              </View>
+              <ComposerQuoteList
+                quotes={quotes}
+                onRemoveQuote={onRemoveQuote}
+                maxListHeight={168}
+              />
             )}
           </View>
         )}
-        {/* Keep Child 0 (TextInput) and Child 1 (action bar) in fixed React tree positions so inline <-> stacked promotion never unmounts the input or drops IME focus. */}
+        {/* Keep the TextInput and action bar in fixed React tree positions so inline <-> stacked promotion never unmounts the input or drops IME focus. */}
         <View style={styles.composerBody}>
+          {/* Measure at the actual inline width even when the input is stacked.
+              Changing layout therefore cannot feed back into the wrap decision. */}
+          <Text
+            accessible={false}
+            importantForAccessibility="no-hide-descendants"
+            accessibilityElementsHidden
+            pointerEvents="none"
+            numberOfLines={2}
+            textBreakStrategy="simple"
+            style={[styles.composerInput, { position: 'absolute', left: 44, right: rightInlineReserve + 4, opacity: 0 }]}
+            onTextLayout={event => setWrapsInline(event.nativeEvent.lines.length > 1)}
+          >{localDraft}</Text>
           <View
             style={[
               isStacked ? styles.composerInputSlotStacked : [styles.composerInputSlotInline, { marginLeft: 40, marginRight: rightInlineReserve }],
@@ -192,27 +189,20 @@ export function ChatComposer({ backend, draft, quotes, onRemoveQuote, headerSlot
           >
             <TextInput
               ref={composerInputRef}
+              textBreakStrategy="simple"
               accessibilityLabel={resolvedLabel}
               style={[
                 styles.composerInput,
                 isStacked && styles.composerInputStacked,
-                draft.length === 0 && styles.composerInputEmpty,
+                localDraft.length === 0 && styles.composerInputEmpty,
                 compactComposer && { maxHeight: composerInputMaxHeight },
               ]}
-              value={!hasTokens ? draft : undefined}
-              onChangeText={onChangeText}
+              value={!hasTokens ? localDraft : undefined}
+              onChangeText={report}
               onSelectionChange={onSelectionChange}
-              onContentSizeChange={(event) => {
-                const nextHeight = event.nativeEvent.contentSize.height
-                setContentHeight(nextHeight)
-                setStackedOverflowLength(prev => nextStackedOverflowLength({
-                  draft,
-                  contentHeight: nextHeight,
-                  currentOverflowLength: prev,
-                }))
-              }}
+              onContentSizeChange={event => setContentHeight(event.nativeEvent.contentSize.height)}
               onKeyPress={({ nativeEvent }) => {
-                if (nativeEvent.key === 'Backspace' && draft.length === 0 && quotes && quotes.length > 0) {
+                if (nativeEvent.key === 'Backspace' && localDraftRef.current.length === 0 && quotes && quotes.length > 0) {
                   onRemoveQuote?.(quotes.length - 1)
                 }
               }}
@@ -268,11 +258,11 @@ export function ChatComposer({ backend, draft, quotes, onRemoveQuote, headerSlot
                 disabled={sendDisabled}
                 onPress={onSubmit}
                 hitSlop={6}
-                style={({ pressed }) => [styles.sendButton, pressed && styles.sendPressed, !sending && sendDisabled && styles.sendDisabled]}
+                style={({ pressed }) => [styles.sendButton, pressed && !sendDisabled && styles.sendPressed, !sending && sendDisabled && styles.sendDisabled]}
               >
                 {sending
-                  ? <ActivityIndicator size="small" color={colors.onInverse ?? colors.white} />
-                  : <ArrowUp size={18} color={sendDisabled ? colors.subtle : (colors.onInverse ?? colors.white)} strokeWidth={2.4} />}
+                  ? <ActivityIndicator size="small" color={colors.onPrimary ?? colors.white} />
+                  : <ArrowUp size={18} color={sendDisabled ? colors.subtle : (colors.onPrimary ?? colors.white)} strokeWidth={2.4} />}
               </Pressable>
             </View>
           </View>
@@ -290,12 +280,12 @@ export function ChatComposer({ backend, draft, quotes, onRemoveQuote, headerSlot
         </View>
       </View>
     </View>
-    {draft.length > LONG_DRAFT_HINT && (
-      <Text style={styles.composerHint}>{strings.chat.draftLong(draft.length)}</Text>
+    {localDraft.length > LONG_DRAFT_HINT && (
+      <Text style={styles.composerHint}>{strings.chat.draftLong(localDraft.length)}</Text>
     )}
     {/* The draft survives a carrier drop; say so instead of silently
         swallowing an offline send tap (the primary action stays disabled). */}
-    {!connected && (draft.length > 0 || hasComposerContent) && (
+    {!connected && (localDraft.length > 0 || hasComposerContent) && (
       <Text accessibilityLiveRegion="polite" style={[styles.composerHint, styles.composerHintWarning]}>{strings.chat.offlineSendBlocked}</Text>
     )}
   </>

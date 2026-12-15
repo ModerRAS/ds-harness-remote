@@ -45,23 +45,26 @@ import {
   IconButton,
   SectionTitle,
 } from '../../ui/components'
-import { radius, spacing, type } from '../../ui/theme'
+import { activityHeatmapScale, chartSeriesPalette, radius, spacing } from '../../ui/theme'
 import { useTheme, type ThemeColors } from '../../ui/theme-context'
 import { useThemedStyles } from '../../ui/use-themed-styles'
 import { ModalSurface } from '../chat/modal'
 import { BotAvatar } from './avatar'
+import { createDsBotSettingsSharedStyles } from './ds-bot-settings-styles'
 import {
   DS_BOT_CONNECTOR_CATALOG,
   DS_BOT_CONNECTOR_CATEGORIES,
   DS_BOT_IM_PLATFORMS,
   DS_BOT_RECOMMENDED_CONNECTOR_IDS,
+  accessibleBrandBadgeTextColor,
+  brandBadgeBackgroundColor,
   type ActivityYearSummary,
   type ConnectorCatalogItem,
   type ImPlatformCatalogItem,
   type UsageRangeId,
   type UsageViewSummary,
 } from './ds-bot-usage-data'
-import { formatCompactTokens, type BotPerformFn } from './shared-panels'
+import { formatCompactTokens, type BotPerformFn } from './panel-utils'
 
 export function DsBotConnectorsSubpage({
   effectiveState,
@@ -74,8 +77,9 @@ export function DsBotConnectorsSubpage({
   busy?: boolean
   perform?: BotPerformFn
 }) {
-  const { colors } = useTheme()
+  const { colors, scheme } = useTheme()
   const styles = useThemedStyles(createSubStyles)
+  const sharedStyles = useThemedStyles(createDsBotSettingsSharedStyles)
   const [connectorQuery, setConnectorQuery] = useState('')
   const [connectorCat, setConnectorCat] = useState('all')
   const [selectedConnector, setSelectedConnector] = useState<ConnectorCatalogItem | null>(null)
@@ -89,15 +93,15 @@ export function DsBotConnectorsSubpage({
     const isConnected = Boolean(live && (live.connected === true || text(live.status) === 'connected' || text(live.state) === 'ready'))
     const toolCount = Number(live?.toolCount ?? live?.tools ?? 0)
     return (
-      <View key={conn.id} style={[styles.connectorRow, !first && styles.topHairline]}>
-        <View style={[styles.brandBadge, { backgroundColor: `${conn.color}18` }]}>
-          <Text style={[styles.brandBadgeText, { color: conn.color }]}>
+      <View key={conn.id} style={[styles.connectorRow, !first && sharedStyles.topHairline]}>
+        <View style={[styles.brandBadge, { backgroundColor: brandBadgeBackgroundColor(conn.color, colors.card) }]}>
+          <Text style={[styles.brandBadgeText, { color: accessibleBrandBadgeTextColor(conn.color, scheme, colors.card) }]}>
             {conn.name.slice(0, 2).toUpperCase()}
           </Text>
         </View>
         <View style={{ flex: 1, minWidth: 0 }}>
-          <Text style={styles.rowTitle} numberOfLines={1}>{conn.name}</Text>
-          <Text style={styles.rowSub} numberOfLines={1}>
+          <Text style={sharedStyles.rowTitle} numberOfLines={1}>{conn.name}</Text>
+          <Text style={sharedStyles.rowSub} numberOfLines={1}>
             {isConnected && toolCount > 0 ? s.dsBotSettings.connectedTools(toolCount) : conn.desc}
           </Text>
         </View>
@@ -111,7 +115,7 @@ export function DsBotConnectorsSubpage({
             pressed && { opacity: 0.75 },
           ]}
         >
-          <Text style={[styles.connectBtnText, isConnected && { color: colors.primary }]}>
+          <Text style={[styles.connectBtnText, isConnected && { color: colors.ink }]}>
             {isConnected ? s.dsBotSettings.connected : s.dsBotSettings.connect}
           </Text>
         </Pressable>
@@ -127,6 +131,7 @@ export function DsBotConnectorsSubpage({
         <View style={styles.searchBox}>
           <Search size={16} color={colors.muted} />
           <TextInput
+            selectionColor={colors.primary}
             value={connectorQuery}
             onChangeText={setConnectorQuery}
             placeholder={s.dsBotSettings.searchConnectors}
@@ -142,10 +147,10 @@ export function DsBotConnectorsSubpage({
         <Pressable
           accessibilityRole="button"
           onPress={() => setCustomConnectorGuideOpen(true)}
-          style={({ pressed }) => [styles.inlineCreateBtn, pressed && { opacity: 0.75 }]}
+          style={({ pressed }) => [sharedStyles.inlineCreateBtn, pressed && { opacity: 0.75 }]}
         >
           <Plus size={15} color={colors.ink} />
-          <Text style={styles.inlineCreateBtnText}>{s.dsBotSettings.custom}</Text>
+          <Text style={sharedStyles.inlineCreateBtnText}>{s.dsBotSettings.custom}</Text>
         </Pressable>
       </View>
 
@@ -160,9 +165,9 @@ export function DsBotConnectorsSubpage({
             <Pressable
               key={cat.id}
               onPress={() => setConnectorCat(cat.id)}
-              style={[styles.smallPill, on && styles.smallPillActive]}
+              style={[sharedStyles.smallPill, on && sharedStyles.smallPillActive]}
             >
-              <Text style={[styles.smallPillText, on && styles.smallPillTextActive]}>
+              <Text style={[sharedStyles.smallPillText, on && sharedStyles.smallPillTextActive]}>
                 {cat.label}
               </Text>
             </Pressable>
@@ -204,8 +209,8 @@ export function DsBotConnectorsSubpage({
           if (filtered.length === 0) {
             return (
               <GroupCard>
-                <View style={styles.emptyCardBox}>
-                  <Text style={styles.mutedText}>{s.dsBotSettings.noMatchingConnectors}</Text>
+                <View style={sharedStyles.emptyCardBox}>
+                  <Text style={sharedStyles.mutedText}>{s.dsBotSettings.noMatchingConnectors}</Text>
                 </View>
               </GroupCard>
             )
@@ -231,10 +236,10 @@ export function DsBotConnectorsSubpage({
             <ModalSurface onClose={() => setSelectedConnector(null)}>
               <View style={{ gap: 12 }}>
                 <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-                  <Text style={styles.sheetTitle}>{selectedConnector.name}</Text>
+                  <Text style={sharedStyles.sheetTitle}>{selectedConnector.name}</Text>
                   <IconButton label={s.common.close} icon={X} onPress={() => setSelectedConnector(null)} />
                 </View>
-                <Text style={styles.rowSub}>{selectedConnector.desc}</Text>
+                <Text style={sharedStyles.rowSub}>{selectedConnector.desc}</Text>
                 <GroupCard>
                   <GroupRow
                     first
@@ -302,10 +307,10 @@ export function DsBotConnectorsSubpage({
           <ModalSurface onClose={() => setCustomConnectorGuideOpen(false)}>
             <View style={{ gap: 12 }}>
               <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-                <Text style={styles.sheetTitle}>{s.dsBotSettings.addCustomConnector}</Text>
+                <Text style={sharedStyles.sheetTitle}>{s.dsBotSettings.addCustomConnector}</Text>
                 <IconButton label={s.common.close} icon={X} onPress={() => setCustomConnectorGuideOpen(false)} />
               </View>
-              <Text style={styles.rowSub}>
+              <Text style={sharedStyles.rowSub}>
                 {s.dsBotSettings.customConnectorIntro}
               </Text>
               <GroupCard>
@@ -323,7 +328,7 @@ export function DsBotConnectorsSubpage({
                   chevron={false}
                 />
               </GroupCard>
-              <Text style={styles.helperNote}>
+              <Text style={sharedStyles.helperNote}>
                 {s.dsBotSettings.customConnectorNote}
               </Text>
               <Button label={s.common.close} variant="secondary" onPress={() => setCustomConnectorGuideOpen(false)} />
@@ -342,8 +347,9 @@ export function DsBotImSubpage({
   effectiveState: BotState
   mainBotName: string
 }) {
-  const { colors } = useTheme()
+  const { colors, scheme } = useTheme()
   const styles = useThemedStyles(createSubStyles)
+  const sharedStyles = useThemedStyles(createDsBotSettingsSharedStyles)
   const [selectedImPlatform, setSelectedImPlatform] = useState<ImPlatformCatalogItem | null>(null)
   const connectedImList = objects(effectiveState.im?.connections ?? effectiveState.im?.bots)
 
@@ -383,13 +389,13 @@ export function DsBotImSubpage({
         {DS_BOT_IM_PLATFORMS.map((plat, idx) => {
           const configuredCount = connectedImList.filter(b => text(b.platform) === plat.id).length
           return (
-            <View key={plat.id} style={[styles.connectorRow, idx > 0 && styles.topHairline]}>
-              <View style={[styles.brandBadge, { backgroundColor: `${plat.color}18` }]}>
-                <Text style={[styles.brandBadgeText, { color: plat.color }]}>{plat.glyph}</Text>
+            <View key={plat.id} style={[styles.connectorRow, idx > 0 && sharedStyles.topHairline]}>
+              <View style={[styles.brandBadge, { backgroundColor: brandBadgeBackgroundColor(plat.color, colors.card) }]}>
+                <Text style={[styles.brandBadgeText, { color: accessibleBrandBadgeTextColor(plat.color, scheme, colors.card) }]}>{plat.glyph}</Text>
               </View>
               <View style={{ flex: 1, minWidth: 0 }}>
-                <Text style={styles.rowTitle}>{plat.name}</Text>
-                <Text style={styles.rowSub} numberOfLines={1}>{plat.sub}</Text>
+                <Text style={sharedStyles.rowTitle}>{plat.name}</Text>
+                <Text style={sharedStyles.rowSub} numberOfLines={1}>{plat.sub}</Text>
               </View>
               <Pressable
                 accessibilityRole="button"
@@ -401,7 +407,7 @@ export function DsBotImSubpage({
                   pressed && { opacity: 0.75 },
                 ]}
               >
-                <Text style={[styles.connectBtnText, configuredCount > 0 && { color: colors.primary }]}>
+                <Text style={[styles.connectBtnText, configuredCount > 0 && { color: colors.ink }]}>
                   {configuredCount > 0 ? s.dsBotSettings.imConnectedCount(configuredCount) : s.dsBotSettings.connect}
                 </Text>
               </Pressable>
@@ -415,10 +421,10 @@ export function DsBotImSubpage({
           <ModalSurface onClose={() => setSelectedImPlatform(null)}>
             <View style={{ gap: 12 }}>
               <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-                <Text style={styles.sheetTitle}>{s.dsBotSettings.connectName(selectedImPlatform.name)}</Text>
+                <Text style={sharedStyles.sheetTitle}>{s.dsBotSettings.connectName(selectedImPlatform.name)}</Text>
                 <IconButton label={s.common.close} icon={X} onPress={() => setSelectedImPlatform(null)} />
               </View>
-              <Text style={styles.rowSub}>{selectedImPlatform.sub}</Text>
+              <Text style={sharedStyles.rowSub}>{selectedImPlatform.sub}</Text>
               <GroupCard>
                 <GroupRow
                   first
@@ -453,7 +459,7 @@ export function DsBotCapabilitiesSubpage({
   perform: BotPerformFn
 }) {
   const { colors } = useTheme()
-  const styles = useThemedStyles(createSubStyles)
+  const styles = useThemedStyles(createDsBotSettingsSharedStyles)
   const [capabilityBotId, setCapabilityBotId] = useState<string>(
     effectiveState.mainBotId ?? effectiveState.bots[0]?.id ?? '',
   )
@@ -610,7 +616,7 @@ export function DsBotComputerSubpage({
 }: {
   effectiveState: BotState
 }) {
-  const styles = useThemedStyles(createSubStyles)
+  const styles = useThemedStyles(createDsBotSettingsSharedStyles)
   return (
     <>
       <GroupCard>
@@ -673,9 +679,12 @@ export function DsBotUsageSubpage({
   usageView: UsageViewSummary
   activityYear: ActivityYearSummary
 }) {
-  const { colors } = useTheme()
+  const { colors, scheme } = useTheme()
   const styles = useThemedStyles(createSubStyles)
+  const sharedStyles = useThemedStyles(createDsBotSettingsSharedStyles)
   const [usageChartGroup, setUsageChartGroup] = useState<'owner' | 'model'>('owner')
+  const defaultSeriesColor = chartSeriesPalette(scheme)[0] ?? '#2563EB'
+  const heatmapColors = activityHeatmapScale(scheme)
 
   return (
     <>
@@ -691,9 +700,9 @@ export function DsBotUsageSubpage({
             <Pressable
               key={id}
               onPress={() => onChangeRange(id)}
-              style={[styles.smallPill, on && styles.smallPillActive]}
+              style={[sharedStyles.smallPill, on && sharedStyles.smallPillActive]}
             >
-              <Text style={[styles.smallPillText, on && styles.smallPillTextActive]}>{label}</Text>
+              <Text style={[sharedStyles.smallPillText, on && sharedStyles.smallPillTextActive]}>{label}</Text>
             </Pressable>
           )
         })}
@@ -701,9 +710,9 @@ export function DsBotUsageSubpage({
 
       {usageLoading && !usageData ? (
         <GroupCard>
-          <View style={styles.loadingCardRow}>
-            <ActivityIndicator size="small" color={colors.primary} />
-            <Text style={styles.mutedText}>{s.dsBotSettings.loadingUsage}</Text>
+          <View style={sharedStyles.loadingCardRow}>
+            <ActivityIndicator size="small" color={colors.muted} />
+            <Text style={sharedStyles.mutedText}>{s.dsBotSettings.loadingUsage}</Text>
           </View>
         </GroupCard>
       ) : (
@@ -749,18 +758,18 @@ export function DsBotUsageSubpage({
           <GroupCard style={{ padding: 15, gap: 10 }}>
             {usageView.scanning && (
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingBottom: 4 }}>
-                <ActivityIndicator size="small" color={colors.primary} />
-                <Text style={styles.rowSub}>{s.dsBotSettings.usageScanning}</Text>
+                <ActivityIndicator size="small" color={colors.muted} />
+                <Text style={sharedStyles.rowSub}>{s.dsBotSettings.usageScanning}</Text>
               </View>
             )}
             <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
               <View style={{ flexDirection: 'row', alignItems: 'baseline', gap: 8, flexWrap: 'wrap', flex: 1 }}>
-                <Text style={styles.rowTitle}>{s.dsBotSettings.tokenTrend}</Text>
-                <Text style={styles.rowSub}>{`${formatCompactTokens(usageView.current.tokens)} Token`}</Text>
+                <Text style={sharedStyles.rowTitle}>{s.dsBotSettings.tokenTrend}</Text>
+                <Text style={sharedStyles.rowSub}>{`${formatCompactTokens(usageView.current.tokens)} Token`}</Text>
                 {usageView.deltaPct !== null && (
                   <Text
                     style={[
-                      styles.rowSub,
+                      sharedStyles.rowSub,
                       {
                         fontWeight: '600',
                         color: usageView.deltaPct > 0 ? colors.warning : colors.success,
@@ -773,7 +782,7 @@ export function DsBotUsageSubpage({
                   </Text>
                 )}
               </View>
-              <View style={styles.inlinePills}>
+              <View style={sharedStyles.inlinePills}>
                 {([
                   ['owner', s.dsBotSettings.byBot],
                   ['model', s.dsBotSettings.byModel],
@@ -783,9 +792,9 @@ export function DsBotUsageSubpage({
                     <Pressable
                       key={id}
                       onPress={() => setUsageChartGroup(id)}
-                      style={[styles.smallPill, on && styles.smallPillActive]}
+                      style={[sharedStyles.smallPill, on && sharedStyles.smallPillActive]}
                     >
-                      <Text style={[styles.smallPillText, on && styles.smallPillTextActive]}>{label}</Text>
+                      <Text style={[sharedStyles.smallPillText, on && sharedStyles.smallPillTextActive]}>{label}</Text>
                     </Pressable>
                   )
                 })}
@@ -815,7 +824,7 @@ export function DsBotUsageSubpage({
                                 style={{
                                   width: '100%',
                                   height: `${Math.max(4, Math.round((segTokens / b.tokens) * 100))}%`,
-                                  backgroundColor: colorByKey.get(segKey) ?? colors.primary,
+                                  backgroundColor: colorByKey.get(segKey) ?? defaultSeriesColor,
                                 }}
                               />
                             ))}
@@ -826,7 +835,7 @@ export function DsBotUsageSubpage({
                               styles.chartBarFill,
                               {
                                 height: `${Math.round(totalRatio * 100)}%`,
-                                backgroundColor: colors.primary,
+                                backgroundColor: defaultSeriesColor,
                               },
                             ]}
                           />
@@ -855,7 +864,7 @@ export function DsBotUsageSubpage({
                   .map(item => (
                     <View key={item.key} style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                       <View style={[styles.legendDot, { backgroundColor: item.color }]} />
-                      <Text style={styles.rowSub}>{item.name}</Text>
+                      <Text style={sharedStyles.rowSub}>{item.name}</Text>
                     </View>
                   ))}
               </View>
@@ -863,9 +872,9 @@ export function DsBotUsageSubpage({
           </GroupCard>
 
           <GroupCard style={{ padding: 15, gap: 12 }}>
-            <Text style={styles.rowTitle}>{s.dsBotSettings.byBot}</Text>
+            <Text style={sharedStyles.rowTitle}>{s.dsBotSettings.byBot}</Text>
             {usageView.byOwner.length === 0 ? (
-              <Text style={styles.rowSub}>{s.dsBotSettings.noUsageInRange}</Text>
+              <Text style={sharedStyles.rowSub}>{s.dsBotSettings.noUsageInRange}</Text>
             ) : (
               usageView.byOwner.map(item => {
                 const matchedBot = effectiveState.bots.find(b => b.id === item.id || b.name === item.name)
@@ -879,12 +888,12 @@ export function DsBotUsageSubpage({
                       )}
                       <View style={{ flex: 1 }}>
                         <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-                          <Text style={styles.rowTitle}>{item.name}</Text>
-                          <Text style={styles.rowTitle}>
+                          <Text style={sharedStyles.rowTitle}>{item.name}</Text>
+                          <Text style={sharedStyles.rowTitle}>
                             {`${formatCompactTokens(item.tokens)} · ${item.sharePct}%`}
                           </Text>
                         </View>
-                        <Text style={styles.rowSub}>
+                        <Text style={sharedStyles.rowSub}>
                           {s.dsBotSettings.callsInputOutput(item.calls, formatCompactTokens(item.input + item.cacheRead + item.cacheWrite), formatCompactTokens(item.output))}
                         </Text>
                       </View>
@@ -904,9 +913,9 @@ export function DsBotUsageSubpage({
           </GroupCard>
 
           <GroupCard style={{ padding: 15, gap: 12 }}>
-            <Text style={styles.rowTitle}>{s.dsBotSettings.byModel}</Text>
+            <Text style={sharedStyles.rowTitle}>{s.dsBotSettings.byModel}</Text>
             {usageView.byModel.length === 0 ? (
-              <Text style={styles.rowSub}>{s.dsBotSettings.noUsageInRange}</Text>
+              <Text style={sharedStyles.rowSub}>{s.dsBotSettings.noUsageInRange}</Text>
             ) : (
               usageView.byModel.map(item => (
                 <View key={item.key} style={{ gap: 6 }}>
@@ -915,18 +924,18 @@ export function DsBotUsageSubpage({
                     <View style={{ flex: 1 }}>
                       <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
-                          <Text style={styles.rowTitle} numberOfLines={1}>{item.name}</Text>
+                          <Text style={sharedStyles.rowTitle} numberOfLines={1}>{item.name}</Text>
                           {Boolean(item.sub) && (
-                            <View style={styles.tagChip}>
-                              <Text style={styles.tagChipText}>{item.sub}</Text>
+                            <View style={sharedStyles.tagChip}>
+                              <Text style={sharedStyles.tagChipText}>{item.sub}</Text>
                             </View>
                           )}
                         </View>
-                        <Text style={styles.rowTitle}>
+                        <Text style={sharedStyles.rowTitle}>
                           {`${formatCompactTokens(item.tokens)} · ${item.sharePct}%`}
                         </Text>
                       </View>
-                      <Text style={styles.rowSub}>
+                      <Text style={sharedStyles.rowSub}>
                         {s.dsBotSettings.callsInputOutput(item.calls, formatCompactTokens(item.input + item.cacheRead + item.cacheWrite), formatCompactTokens(item.output))}
                       </Text>
                     </View>
@@ -946,32 +955,23 @@ export function DsBotUsageSubpage({
 
           <GroupCard style={{ padding: 15, gap: 10 }}>
             <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-              <Text style={styles.rowTitle}>{s.dsBotSettings.activity}</Text>
-              <Text style={styles.rowSub}>{s.dsBotSettings.activeDays(activityYear.activeDays)}</Text>
+              <Text style={sharedStyles.rowTitle}>{s.dsBotSettings.activity}</Text>
+              <Text style={sharedStyles.rowSub}>{s.dsBotSettings.activeDays(activityYear.activeDays)}</Text>
             </View>
 
             <ScrollView horizontal showsHorizontalScrollIndicator={false}>
               <View style={{ flexDirection: 'row', gap: 3 }}>
                 {activityYear.weeks.map((week, wIdx) => (
                   <View key={wIdx} style={{ gap: 3 }}>
-                    {week.map(cell => {
-                      const cellColors = [
-                        colors.grouped,
-                        `${colors.primary}38`,
-                        `${colors.primary}70`,
-                        `${colors.primary}B0`,
-                        colors.primary,
-                      ]
-                      return (
-                        <View
-                          key={cell.date}
-                          style={[
-                            styles.heatCell,
-                            { backgroundColor: cellColors[cell.level] },
-                          ]}
-                        />
-                      )
-                    })}
+                    {week.map(cell => (
+                      <View
+                        key={cell.date}
+                        style={[
+                          styles.heatCell,
+                          { backgroundColor: heatmapColors[cell.level] },
+                        ]}
+                      />
+                    ))}
                   </View>
                 ))}
               </View>
@@ -979,21 +979,12 @@ export function DsBotUsageSubpage({
 
             <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 4 }}>
               <Text style={styles.chartAxisLabel}>{s.dsBotSettings.less}</Text>
-              {[0, 1, 2, 3, 4].map(lvl => {
-                const cellColors = [
-                  colors.grouped,
-                  `${colors.primary}38`,
-                  `${colors.primary}70`,
-                  `${colors.primary}B0`,
-                  colors.primary,
-                ]
-                return (
-                  <View
-                    key={lvl}
-                    style={[styles.heatCell, { backgroundColor: cellColors[lvl] }]}
-                  />
-                )
-              })}
+              {[0, 1, 2, 3, 4].map(lvl => (
+                <View
+                  key={lvl}
+                  style={[styles.heatCell, { backgroundColor: heatmapColors[lvl] }]}
+                />
+              ))}
               <Text style={styles.chartAxisLabel}>{s.dsBotSettings.more}</Text>
             </View>
           </GroupCard>
@@ -1015,7 +1006,7 @@ export function DsBotSecretsSubpage({
   perform?: BotPerformFn
 }) {
   const { colors } = useTheme()
-  const styles = useThemedStyles(createSubStyles)
+  const styles = useThemedStyles(createDsBotSettingsSharedStyles)
   const secrets = effectiveState.secrets ?? []
   const hasExternal = secrets.some(sec => text(sec.kind) === 'external') || object(effectiveState.prefs).secretProviders !== undefined
   const canEdit = Boolean(isLiveState && !effectiveState.readOnly && perform)
@@ -1105,78 +1096,6 @@ export function DsBotSecretsSubpage({
 
 const createSubStyles = (colors: ThemeColors) =>
   StyleSheet.create({
-    loadingCardRow: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      justifyContent: 'center',
-      gap: 10,
-      paddingVertical: 20,
-      paddingHorizontal: 16,
-    },
-    rowTitle: {
-      ...type.bodyStrong,
-      fontSize: 15,
-      color: colors.ink,
-    },
-    rowSub: {
-      ...type.small,
-      fontSize: 12.5,
-      color: colors.muted,
-      marginTop: 2,
-    },
-    topHairline: {
-      borderTopWidth: StyleSheet.hairlineWidth,
-      borderTopColor: colors.separator,
-    },
-    inlinePills: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 6,
-    },
-    smallPill: {
-      paddingHorizontal: 12,
-      paddingVertical: 6,
-      borderRadius: radius.pill,
-      backgroundColor: colors.grouped,
-    },
-    smallPillActive: {
-      backgroundColor: colors.primary,
-    },
-    smallPillText: {
-      fontSize: 12.5,
-      fontWeight: '500',
-      color: colors.ink,
-    },
-    smallPillTextActive: {
-      color: colors.white,
-      fontWeight: '600',
-    },
-    inlineCreateBtn: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 5,
-      paddingHorizontal: 12,
-      paddingVertical: 6,
-      borderRadius: radius.lg,
-      backgroundColor: colors.surface,
-      borderWidth: StyleSheet.hairlineWidth,
-      borderColor: colors.separator,
-    },
-    inlineCreateBtnText: {
-      fontSize: 13,
-      fontWeight: '600',
-      color: colors.ink,
-    },
-    tagChip: {
-      paddingHorizontal: 9,
-      paddingVertical: 4,
-      borderRadius: 8,
-      backgroundColor: colors.grouped,
-    },
-    tagChipText: {
-      fontSize: 12,
-      color: colors.ink,
-    },
     searchToolbar: {
       flexDirection: 'row',
       alignItems: 'center',
@@ -1227,35 +1146,12 @@ const createSubStyles = (colors: ThemeColors) =>
       borderColor: colors.separator,
     },
     connectBtnConnected: {
-      backgroundColor: colors.primarySoft,
-      borderColor: colors.primarySoft,
+      backgroundColor: colors.surfaceStrong,
+      borderColor: colors.border,
     },
     connectBtnText: {
       fontSize: 12.5,
       fontWeight: '600',
-      color: colors.ink,
-    },
-    emptyCardBox: {
-      paddingVertical: 24,
-      paddingHorizontal: 16,
-      alignItems: 'center',
-      justifyContent: 'center',
-      gap: 4,
-    },
-    mutedText: {
-      fontSize: 13.5,
-      color: colors.muted,
-      textAlign: 'center',
-    },
-    helperNote: {
-      fontSize: 13,
-      lineHeight: 19,
-      color: colors.muted,
-      paddingHorizontal: 4,
-    },
-    sheetTitle: {
-      ...type.heading,
-      fontSize: 18,
       color: colors.ink,
     },
     kpiGrid: {

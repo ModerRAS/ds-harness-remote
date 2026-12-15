@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { RemoteClientCore } from '@dsh-remote/client-core'
+import type { RemoteClientCore } from '@ds-harness-remote/client-core'
 import { RemoteTypertGateway } from '../src/remote-typert-gateway.js'
 import { RemoteMediaCache, isDefinitiveAttachmentMiss } from '../src/remote-media-cache.js'
 import { RemoteSessionHistoryCache } from '../src/session-history-cache.js'

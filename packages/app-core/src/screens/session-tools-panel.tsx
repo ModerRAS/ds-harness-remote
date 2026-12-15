@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Modal, Pressable, StyleSheet, Text, View } from 'react-native'
 import { Folder, GitCompareArrows, Terminal } from 'lucide-react-native'
+import type { DiffReviewComment } from '../lib/unified-diff'
 import { strings as t } from '../locales/i18n'
 import { KeyboardInset } from '../ui/keyboard-inset'
 import { radius, spacing, type } from '../ui/theme'
@@ -16,23 +17,42 @@ export function SessionToolsPanel({
   sessionId,
   initialFile,
   initialPath,
-  showTabs = true,
+  initialTurnId,
+  turnsSupported = false,
+  showTabs = false,
   changesSupported = true,
   onClose,
   onQuoteToComposer,
+  onInsertToComposer,
+  reviewComments,
+  onAddReviewComment,
+  onUpdateReviewComment,
+  onDeleteReviewComment,
+  onClearReviewComments,
+  onSubmitReviewComments,
 }: {
   mode: SessionToolsMode
   sessionId: string
   initialFile?: string
   initialPath?: string
+  initialTurnId?: string
+  turnsSupported?: boolean
   showTabs?: boolean
   changesSupported?: boolean
   onClose: () => void
   onQuoteToComposer?: (reference: string) => void
+  onInsertToComposer?: (prompt: string) => void
+  reviewComments?: readonly DiffReviewComment[]
+  onAddReviewComment?: (draft: Omit<DiffReviewComment, 'id' | 'createdAt'>) => void
+  onUpdateReviewComment?: (id: string, body: string) => void
+  onDeleteReviewComment?: (id: string) => void
+  onClearReviewComments?: () => void
+  onSubmitReviewComments?: (prompt: string) => Promise<boolean> | boolean | void
 }) {
   const { colors } = useTheme()
   const [activeMode, setActiveMode] = useState<SessionToolsMode>(mode)
   const filesBackHandlerRef = useRef<(() => boolean) | undefined>(undefined)
+  const changesBackHandlerRef = useRef<(() => boolean) | undefined>(undefined)
 
   useEffect(() => {
     setActiveMode(mode)
@@ -61,7 +81,7 @@ export function SessionToolsPanel({
               onPress={() => setActiveMode(tab.id)}
               style={({ pressed }) => [
                 styles.tabItem,
-                selected && [styles.tabItemSelected, { backgroundColor: colors.surface, borderColor: colors.border }],
+                selected && [styles.tabItemSelected, { backgroundColor: colors.primarySoft, borderColor: colors.primary }],
                 pressed && !selected && styles.tabPressed,
               ]}
             >
@@ -70,7 +90,7 @@ export function SessionToolsPanel({
                 numberOfLines={1}
                 style={[
                   styles.tabLabel,
-                  { color: selected ? colors.ink : colors.muted },
+                  { color: selected ? (colors.primaryStrong ?? colors.primary) : colors.muted },
                   selected && styles.tabLabelSelected,
                 ]}
               >
@@ -88,6 +108,7 @@ export function SessionToolsPanel({
       visible
       onRequestClose={() => {
         if (effectiveMode === 'files' && filesBackHandlerRef.current?.()) return
+        if (effectiveMode === 'changes' && changesBackHandlerRef.current?.()) return
         onClose()
       }}
       animationType="slide"
@@ -107,8 +128,18 @@ export function SessionToolsPanel({
           ) : effectiveMode === 'changes' ? (
             <WorkspaceChangesPanel
               sessionId={sessionId}
+              initialTurnId={initialTurnId}
+              turnsSupported={turnsSupported}
               onClose={onClose}
+              onRegisterBackHandler={handler => { changesBackHandlerRef.current = handler }}
               onQuoteToComposer={onQuoteToComposer}
+              onInsertToComposer={onInsertToComposer}
+              reviewComments={reviewComments}
+              onAddReviewComment={onAddReviewComment}
+              onUpdateReviewComment={onUpdateReviewComment}
+              onDeleteReviewComment={onDeleteReviewComment}
+              onClearReviewComments={onClearReviewComments}
+              onSubmitReviewComments={onSubmitReviewComments}
               headerAccessory={tabBar}
             />
           ) : (

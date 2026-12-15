@@ -84,7 +84,7 @@ export function HostSwitcherSheet({ visible, onClose, onSelectDevice, onManageHo
             <Text style={styles.title} numberOfLines={1}>{strings.remoteHosts.switchTitle}</Text>
             <View style={styles.headerActions}>
               {refreshing
-                ? <ActivityIndicator size='small' color={colors.primary} style={{ marginHorizontal: 8 }} />
+                ? <ActivityIndicator size='small' color={colors.muted} style={{ marginHorizontal: 8 }} />
                 : <IconButton label={strings.common.refresh} icon={RefreshCw} disabled={busy} onPress={() => void refreshDevices()} />}
               <IconButton label={strings.common.close} icon={X} onPress={dismiss} />
             </View>
@@ -94,6 +94,7 @@ export function HostSwitcherSheet({ visible, onClose, onSelectDevice, onManageHo
               message={error}
               onRetry={() => void refreshDevices()}
               onDismiss={clearError}
+              style={styles.errorBanner}
             />
           )}
           {connectingDevice !== undefined ? (
@@ -153,7 +154,7 @@ export function HostSwitcherSheet({ visible, onClose, onSelectDevice, onManageHo
                               <View style={styles.trailingGroup}>
                                 <View style={styles.statusLine}>
                                   <View style={[styles.statusDot, { backgroundColor: status.dot }]} />
-                                  <Text numberOfLines={1} style={[styles.statusText, isConnected && { color: colors.primary }]}>{status.label}</Text>
+                                  <Text numberOfLines={1} style={styles.statusText}>{status.label}</Text>
                                   <View style={styles.checkSlot}>
                                     {isConnected ? <Check size={19} color={colors.primary} strokeWidth={2.2} /> : null}
                                   </View>
@@ -191,9 +192,9 @@ interface HostStatus {
 function hostStatus(device: RemoteDevice, isCurrent: boolean, phase: ConnectionPhase, colors: ThemeColors, s: Messages): HostStatus {
   const connected = isCurrent && phase === 'connected'
   const connecting = isCurrent && (phase === 'connecting' || phase === 'reconnecting')
-  if (connected) return { dot: colors.success, label: s.status.online }
+  if (connected) return { dot: colors.onlineDot, label: s.status.online }
   if (connecting) return { dot: colors.warning, label: s.status.waiting }
-  if (device.online) return { dot: colors.success, label: s.status.online }
+  if (device.online) return { dot: colors.onlineDot, label: s.status.online }
   return { dot: colors.disabled, label: s.status.offline }
 }
 
@@ -208,6 +209,7 @@ function createStyles(colors: ThemeColors) {
       gap: spacing.md,
     },
     sheetHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.xs, paddingHorizontal: spacing.lg },
+    errorBanner: { marginHorizontal: spacing.lg },
     headerActions: { flexDirection: 'row', alignItems: 'center', gap: 4 },
     title: { ...type.heading, fontSize: 18, fontWeight: '700', color: colors.ink, flex: 1 },
     // Match GroupCard at the viewport edge when the list is taller than the sheet.

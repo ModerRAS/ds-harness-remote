@@ -9,7 +9,7 @@ import { radius, spacing, type, type ThemeColors } from '../ui/theme'
 import { useResponsiveLayout } from '../ui/responsive'
 import { useTheme } from '../ui/theme-context'
 import { useThemedStyles } from '../ui/use-themed-styles'
-import { MessageActions, messageClock, messageTime } from './message-actions'
+import { MessageActions, messageDateTime, messageTime } from './message-actions'
 
 type Category = 'all' | 'system' | 'user' | 'context' | 'assistant' | 'tool'
 const CATEGORIES = ['all', 'system', 'user', 'context', 'assistant', 'tool'] as const
@@ -68,7 +68,7 @@ export function ChatTrajectory({ items, renderItem, renderImages, hasMore, loadi
         {hasMore && <Pressable accessibilityRole="button" accessibilityLabel={strings.chat.older}
           accessibilityState={{ disabled: loading, busy: loading }} disabled={loading} onPress={loadOlder}
           style={({ pressed }) => [styles.loadOlder, pressed && styles.pressed]}>
-          {loading ? <ActivityIndicator color={colors.primary} /> : <Text style={styles.loadOlderText}>{strings.chat.older}</Text>}
+          {loading ? <ActivityIndicator color={colors.muted} /> : <Text style={styles.loadOlderText}>{strings.chat.older}</Text>}
         </Pressable>}
       </View>}
       ListEmptyComponent={<View style={styles.empty}><Search size={24} color={colors.muted} /><Text style={styles.emptyText}>{strings.trajectory.empty}</Text></View>}
@@ -94,7 +94,7 @@ const TrajectoryEntry = memo(function TrajectoryEntry({ item, renderItem, render
     <Icon size={14} color={colors.muted} />
     <Text style={styles.role}>{label}</Text>
     {item.turn !== undefined && <Text numberOfLines={1} style={styles.turn}>{strings.trajectory.turn} {item.turn}</Text>}
-    {time !== undefined && <Text style={styles.time}>{messageClock(time)}</Text>}
+    {time !== undefined && <Text numberOfLines={1} style={styles.time}>{messageDateTime(time)}</Text>}
     {message !== undefined && (expanded ? <ChevronDown size={16} color={colors.muted} /> : <ChevronRight size={16} color={colors.muted} />)}
   </View>
   return <View style={styles.entry}>
@@ -140,12 +140,12 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
   listHeader: { paddingTop: spacing.sm, paddingBottom: spacing.xxs },
   hint: { ...type.caption, color: colors.muted },
   loadOlder: { minHeight: 48, alignItems: 'center', justifyContent: 'center', marginTop: spacing.xs },
-  loadOlderText: { ...type.small, color: colors.primary },
+  loadOlderText: { ...type.small, color: colors.ink },
   entry: { paddingVertical: spacing.md, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.separator },
   meta: { flexDirection: 'row', alignItems: 'center', gap: spacing.xs, minHeight: 24, marginBottom: spacing.xs },
   role: { ...type.caption, color: colors.muted },
   turn: { ...type.caption, color: colors.muted, flexShrink: 1 },
-  time: { ...type.caption, color: colors.muted, marginLeft: 'auto', fontVariant: ['tabular-nums'] },
+  time: { ...type.caption, color: colors.muted, marginLeft: 'auto', flexShrink: 1, fontVariant: ['tabular-nums'] },
   messageHeader: { minHeight: 48 },
   preview: { ...type.small, color: colors.ink },
   attachmentHint: { ...type.caption, color: colors.muted, marginTop: spacing.xs },

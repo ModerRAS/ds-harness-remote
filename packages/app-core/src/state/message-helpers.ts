@@ -11,6 +11,7 @@ import type {
   ToolActivity,
   ToolDisplayDetail,
 } from '../types'
+import { hasVisibleMessageText } from './event-reducer'
 
 export function findQuestion(messages: Record<string, ChatItem[]>, itemId: string) {
   for (const items of Object.values(messages)) {
@@ -127,6 +128,26 @@ export function removeInboxQueueItem(inbox: unknown, itemId: string, rpcId?: str
   return { ...record, 'next-turn': filtered }
 }
 
+/** True for an interactive approval/question row that still awaits resolution or delivery. */
+export function isPendingInteraction(item: ChatItem): boolean {
+  if (item.kind === 'approval') return item.outcome === undefined
+  if (item.kind === 'question') return item.outcome === undefined || item.outcome === 'queued'
+  return false
+}
+
+/**
+ * True for a client-only settled approval/question row without authoritative
+ * history ordering (`nativeSeq` / `nativeOrderSeq`). Backends do not persist
+ * approval prompts in history, so carrying these across an authoritative
+ * reload sorts/appends them after completed replies as orphan process groups.
+ */
+export function isSettledEphemeralInteraction(item: ChatItem): boolean {
+  if (item.nativeSeq !== undefined || item.nativeOrderSeq !== undefined) return false
+  if (item.kind === 'approval') return item.outcome !== undefined
+  if (item.kind === 'question') return item.outcome !== undefined && item.outcome !== 'queued'
+  return false
+}
+
 /** True for local optimistic rows in a terminal/settled state without native ordering. */
 export function isTerminalLocalMessage(item: ChatItem): boolean {
   return item.kind === 'message'
@@ -215,7 +236,12 @@ export function reconcileDeliveryStates(
   })
 }
 
-export function mergeHistoryAndLive(history: ChatItem[], live: ChatItem[], throughSeq?: number): ChatItem[] {
+export function mergeHistoryAndLive(
+  history: ChatItem[],
+  live: ChatItem[],
+  throughSeq?: number,
+  options?: { preserveSettledInteractions?: boolean },
+): ChatItem[] {
   const liveById = new Map(live.map(item => [item.id, item]))
   const liveByRpcId = new Map(live.flatMap(item =>
     item.kind === 'message' && item.role === 'user' && item.requestRpcId !== undefined
@@ -272,6 +298,7 @@ export function mergeHistoryAndLive(history: ChatItem[], live: ChatItem[], throu
     }),
     ...live.filter(item => {
       if (historyIds.has(item.id)) return false
+      if (options?.preserveSettledInteractions !== true && isSettledEphemeralInteraction(item)) return false
       if (item.kind === 'message' && item.requestRpcId !== undefined && requests.has(item.requestRpcId)) return false
       // A follow snapshot replaces transient chunks already covered by its cursor.
       if (item.kind === 'message' && item.streaming && (item.nativeRevisionSeq ?? item.nativeSeq ?? item.nativeOrderSeq ?? Infinity) <= boundary) return false
@@ -441,6 +468,18 @@ export function chatSections(items: ChatItem[], previous?: readonly ChatSection[
   for (const section of previous) reusable.set(section.key, section)
   const sections: ChatSection[] = []
   for (const draft of drafts) {
+    // A page can fill in the beginning of a partial turn. Keep the previous
+    // section (and its Markdown chunks) anchored to the same member even when
+    // it is no longer first. A turn alone is ambiguous across user rows.
+    if (draft.kind === 'process' && !reusable.has(draft.key)) {
+      for (let i = 1; i < draft.items.length; i++) {
+        const key = `process:${draft.turn}:${draft.items[i]!.id}`
+        if (reusable.get(key)?.kind === 'process') {
+          draft.key = key
+          break
+        }
+      }
+    }
     const old = reusable.get(draft.key)
     if (old === undefined || old.kind !== draft.kind) {
       sections.push(draft)
@@ -487,8 +526,8 @@ export function mergeReplyReasoning(items: ChatItem[]): ChatItem[] {
 
     const group = groups.get(item.replyGroup) ?? { reasoning: [] }
     groups.set(item.replyGroup, group)
-    const textVisible = hasVisibleText(item.text) || (item.images?.length ?? 0) > 0
-    const reasoningVisible = hasVisibleText(item.reasoning ?? '')
+    const textVisible = hasVisibleMessageText(item.text) || (item.images?.length ?? 0) > 0
+    const reasoningVisible = hasVisibleMessageText(item.reasoning ?? '')
 
     if (reasoningVisible) group.reasoning.push(item.reasoning!)
 
@@ -549,17 +588,13 @@ export function mergeReplyReasoning(items: ChatItem[]): ChatItem[] {
   return output
 }
 
-function hasVisibleText(value: string): boolean {
-  return value.replace(/[\s\u00AD\u034F\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/gu, '').length > 0
-}
-
 function joinReasoning(parts: string[]): string {
-  return parts.filter(hasVisibleText).join('\n\n')
+  return parts.filter(hasVisibleMessageText).join('\n\n')
 }
 
 /** Prepend an older history page in front of the current chat items, deduplicated by id. */
 export function prependHistory(older: ChatItem[], current: ChatItem[]): ChatItem[] {
-  return mergeHistoryAndLive(older, current)
+  return mergeHistoryAndLive(older, current, undefined, { preserveSettledInteractions: true })
 }
 
 /** Smallest event seq in a history page; drives the next `session.history` beforeSeq. */
@@ -620,7 +655,7 @@ function sameOptionalArray<T>(
 function sameTurnEnd(a: ChatItem['turnEnd'], b: ChatItem['turnEnd']): boolean {
   if (a === b) return true
   if (a === undefined || b === undefined) return false
-  return a.reason === b.reason && a.time === b.time && a.detail === b.detail
+  return a.reason === b.reason && a.time === b.time && a.detail === b.detail && a.turnId === b.turnId
 }
 
 function sameChatImage(a: ChatImage, b: ChatImage): boolean {

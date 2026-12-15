@@ -1,7 +1,8 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { Buffer } from 'node:buffer'
-import { spawnCommand } from '../acp/windows-spawn.js'
+import { isPromiseLike, spawnCommandAsync } from '../acp/windows-spawn.js'
 import type { SafeLogger } from '../logging.js'
+import { attachSessionUpstreamFailure } from '../session-upstream-failure.js'
 import { PLUGIN_VERSION } from '../version.js'
 
 const APP_SERVER_REQUEST_TIMEOUT_MS = 60_000
@@ -32,7 +33,7 @@ export interface CodexAppServerRequest {
 export type CodexAppServerInbound = CodexAppServerNotification | CodexAppServerRequest
 export type CodexAppServerInboundHandler = (message: CodexAppServerInbound) => void
 export type CodexAppServerUnavailableHandler = (code: string) => void
-export type SpawnCodexAppServer = (binary: string) => ChildProcessWithoutNullStreams
+export type SpawnCodexAppServer = (binary: string, signal?: AbortSignal) => ChildProcessWithoutNullStreams | Promise<ChildProcessWithoutNullStreams>
 
 export interface CodexAppServerLike {
   start(): Promise<void>
@@ -70,6 +71,8 @@ export class CodexAppServerClient implements CodexAppServerLike {
   private closed = false
   private failureNotified = false
   private startPromise?: Promise<void>
+  private closePromise?: Promise<void>
+  private readonly startupAbort = new AbortController()
   private readonly exitedChildren = new WeakSet<ChildProcessWithoutNullStreams>()
   private readonly childExitPromises = new WeakMap<ChildProcessWithoutNullStreams, Promise<void>>()
   private readonly terminatingChildren = new WeakMap<ChildProcessWithoutNullStreams, Promise<void>>()
@@ -78,10 +81,10 @@ export class CodexAppServerClient implements CodexAppServerLike {
   constructor(
     private readonly binary: string,
     private readonly logger?: SafeLogger,
-    private readonly spawnAppServer: SpawnCodexAppServer = binary => spawnCommand(binary, ['app-server', '-c', 'thread_unload_delay_secs=0'], {
+    private readonly spawnAppServer: SpawnCodexAppServer = (binary, signal) => spawnCommandAsync(binary, ['app-server', '-c', 'thread_unload_delay_secs=0'], {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
-    }),
+    }, signal ? { signal } : {}),
   ) {}
 
   start(): Promise<void> {
@@ -116,16 +119,24 @@ export class CodexAppServerClient implements CodexAppServerLike {
     return () => this.unavailableHandlers.delete(handler)
   }
 
-  async close(): Promise<void> {
-    if (!this.closed) {
-      this.closed = true
-      this.ready = false
-      this.resetStdoutBuffer()
-      this.failPending(new CodexAppServerError('CODEX_CLOSED', 'Codex App Server was closed.'))
-      const child = this.process
-      this.process = undefined
-      await this.terminateChild(child)
-    }
+  close(): Promise<void> {
+    return this.closePromise ??= this.closeInternal()
+  }
+
+  private async closeInternal(): Promise<void> {
+    this.closed = true
+    this.startupAbort.abort()
+    this.ready = false
+    this.resetStdoutBuffer()
+    this.failPending(new CodexAppServerError('CODEX_CLOSED', 'Codex App Server was closed.'))
+    const inFlightStart = this.startPromise
+    const child = this.process
+    this.process = undefined
+    await Promise.all([
+      this.terminateChild(child),
+      this.pendingTermination,
+      inFlightStart?.catch(() => undefined),
+    ])
     await this.pendingTermination
   }
 
@@ -136,11 +147,20 @@ export class CodexAppServerClient implements CodexAppServerLike {
     this.failureNotified = false
     let child: ChildProcessWithoutNullStreams
     try {
-      child = this.spawnAppServer(this.binary)
+      const maybeChild = this.spawnAppServer(this.binary, this.startupAbort.signal)
+      child = isPromiseLike(maybeChild) ? await maybeChild : maybeChild
     } catch (error) {
+      if (this.closed || this.startupAbort.signal.aborted) {
+        throw new CodexAppServerError('CODEX_CLOSED', 'Codex App Server was closed.')
+      }
       const cause = error instanceof Error ? error : new Error(String(error))
       this.handleProcessFailure('CODEX_BINARY_UNAVAILABLE', cause)
       throw new CodexAppServerError('CODEX_BINARY_UNAVAILABLE', 'Codex App Server binary is unavailable.', { cause })
+    }
+    if (this.closed || this.startupAbort.signal.aborted) {
+      child.on('error', () => undefined)
+      await this.terminateChild(child)
+      throw new CodexAppServerError('CODEX_CLOSED', 'Codex App Server was closed.')
     }
     let resolveExit!: () => void
     const exitPromise = new Promise<void>(resolve => { resolveExit = resolve })
@@ -395,7 +415,10 @@ export const CODEX_UNMATERIALIZED_THREAD_MESSAGE = 'Codex thread has no turns ye
 
 function safeUpstreamError(value: unknown, method: string): CodexAppServerError {
   if (!isRecord(value) || typeof value.message !== 'string') {
-    return new CodexAppServerError('CODEX_UPSTREAM_ERROR', 'Codex App Server rejected the request.')
+    return attachSessionUpstreamFailure(
+      new CodexAppServerError('CODEX_UPSTREAM_ERROR', 'Codex App Server rejected the request.'),
+      value,
+    )
   }
   // Upstream messages may contain paths or prompt fragments. Only retain a
   // short generic category for the Remote boundary.
@@ -413,11 +436,17 @@ function safeUpstreamError(value: unknown, method: string): CodexAppServerError 
     return new CodexAppServerError(CODEX_THREAD_UNMATERIALIZED, CODEX_UNMATERIALIZED_THREAD_MESSAGE)
   }
   if (message.includes('no rollout found')) {
-    return new CodexAppServerError('CODEX_UPSTREAM_ERROR', 'Codex thread state is not persisted yet.')
+    return attachSessionUpstreamFailure(
+      new CodexAppServerError('CODEX_UPSTREAM_ERROR', 'Codex thread state is not persisted yet.'),
+      value,
+    )
   }
-  return new CodexAppServerError(
-    'CODEX_UPSTREAM_ERROR',
-    message.includes('not initialized') ? 'Codex App Server is not initialized.' : 'Codex App Server rejected the request.',
+  return attachSessionUpstreamFailure(
+    new CodexAppServerError(
+      'CODEX_UPSTREAM_ERROR',
+      message.includes('not initialized') ? 'Codex App Server is not initialized.' : 'Codex App Server rejected the request.',
+    ),
+    value,
   )
 }
 

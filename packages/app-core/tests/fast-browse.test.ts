@@ -20,6 +20,7 @@ const { client, proxy } = vi.hoisted(() => ({
     sessionFork: vi.fn(),
     sessionList: vi.fn(),
     workspaceList: vi.fn(),
+    supportsSessionListArchiveFilter: vi.fn(() => false),
     supportsAsyncCompaction: false,
     compactSessionTracked: vi.fn(),
   },
@@ -35,6 +36,7 @@ import { SessionRuntime } from '../src/state/session-runtime'
 import { createSessionActions } from '../src/state/session-actions'
 import { createPromptActions } from '../src/state/prompt-actions'
 import { createSessionEventActions } from '../src/state/session-event-actions'
+import { mergeHarnessActiveSessions, mergeHarnessArchivedSessions } from '../src/lib/workspace-sessions'
 import { saveCodexPermissionPreset } from '../src/services/storage'
 
 describe('Tracked /compact', () => {
@@ -277,6 +279,44 @@ describe('fast browsing without changing writer ownership', () => {
     expect(client.request).not.toHaveBeenCalled()
   })
 
+
+  it('shows the tail first, caps background reads at three and resumes to the human prompt', async () => {
+    const target = session('long', false)
+    const history = (seq: number, type: string): HistoryEntry => ({
+      event: { ...event(seq).event, type, data: {
+        turn: 1, message: { id: `m${seq}`, source: { kind: 'user' }, content: [{ type: 'text', text: 'entry' }] },
+      } },
+    })
+    const firstOlder = deferred<{ events: HistoryEntry[]; hasMore: boolean }>()
+    proxy.sessionHistory.mockResolvedValueOnce({ events: [event(300), history(301, 'turn/end')], hasMore: true })
+      .mockReturnValueOnce(firstOlder.promise)
+    for (const seq of [180, 120, 60]) proxy.sessionHistory.mockResolvedValueOnce({ events: [event(seq)], hasMore: true })
+    proxy.sessionHistory.mockResolvedValueOnce({ events: [history(30, 'user/message')], hasMore: true })
+
+    expect(await state.openSession(target)).toBe(true)
+    expect(state.oldestLoadedSeq).toBe(300)
+    expect(state.busyAction).toBeUndefined()
+    await vi.waitFor(() => expect(state.historyLoadingOlder).toBe(true))
+    firstOlder.resolve({ events: [event(240)], hasMore: true })
+    await vi.waitFor(() => expect(state.historyLoadingOlder).toBe(false))
+    expect(proxy.sessionHistory).toHaveBeenCalledTimes(4)
+    expect(state.historyTurnIncomplete).toBe(true)
+    await state.loadOlderHistory()
+    expect(state.oldestLoadedSeq).toBe(60)
+    expect(state.historyTurnIncomplete).toBe(true)
+    await state.loadOlderHistory('turn')
+    expect(state.oldestLoadedSeq).toBe(30)
+    expect(state.historyTurnIncomplete).toBe(false)
+    expect(state.historyHasMore).toBe(true)
+  })
+
+  it.each(['turn/start', 'assistant/message'])('requires confirmed completion before backfilling: %s', async type => {
+    const target = session('unfinished', false)
+    proxy.sessionHistory.mockResolvedValue({ events: [{ event: { ...event(50).event, type } }], hasMore: true })
+    await state.openSession(target)
+    expect(state.historyTurnIncomplete).toBe(false)
+    expect(proxy.sessionHistory).toHaveBeenCalledTimes(1)
+  })
 
   it.each([true, false])('keeps cached pagination only with overlapping history: %s', async overlap => {
     const a = session('a'), b = session('b')
@@ -898,6 +938,129 @@ describe('Codex stream recovery and turn lifecycle', () => {
           expect(runtime.activeCodexTimeline?.activeTurnId).toBeUndefined()
           expect(runtime.activeCodexTimeline?.session.status).toBe('idle')
           expect(state.busyAction).toBeUndefined()
+        },
+      },
+    ], prepareScenario)
+  })
+})
+
+describe('Harness archived sessions on-demand loading & merge helpers', () => {
+  it('reloads a stale archive read after archive mutations without replaying the mutation', async () => {
+    await runScenarios(['archive', 'unarchive', 'rename'].map(operation => ({
+      name: operation,
+      run: async () => {
+        const a = session('a', false), b = session('b', false)
+        state.sessions = [a, b]
+        state.workspaces = []
+        state.archivedSessionIds = operation === 'archive' ? ['a'] : ['a', 'b']
+        proxy.supportsSessionListArchiveFilter.mockReturnValue(true)
+        const oldRead = deferred<RemoteSession[]>()
+        const freshRead = deferred<RemoteSession[]>()
+        proxy.sessionList.mockReturnValueOnce(oldRead.promise).mockReturnValueOnce(freshRead.promise)
+        const loading = state.loadArchivedSessions()
+        if (operation === 'archive') {
+          proxy.workspaceArchiveSession.mockResolvedValueOnce(['a', 'b'])
+          expect(await state.archiveSession('b')).toBe(true)
+        } else if (operation === 'unarchive') {
+          proxy.workspaceUnarchiveSession.mockResolvedValueOnce(['a'])
+          expect(await state.unarchiveSession('b')).toBe(true)
+          state.sessions = [a, { ...b, title: 'Current active title' }]
+        } else {
+          proxy.sessionRename.mockResolvedValueOnce({ title: 'Renamed archived session' })
+          expect(await state.renameSession('b', 'Renamed archived session')).toBe(true)
+        }
+        // The drawer observes the changed archive IDs while the first read is pending.
+        const overlapping = state.loadArchivedSessions()
+        oldRead.resolve(operation === 'archive' ? [a] : [a, b])
+        await tick()
+        expect(state.sessions.map(item => item.sessionId)).toEqual(['a', 'b'])
+        if (operation === 'unarchive') expect(state.sessions[1]?.title).toBe('Current active title')
+        if (operation === 'rename') expect(state.sessions[1]?.title).toBe('Renamed archived session')
+        expect(proxy.sessionList).toHaveBeenCalledTimes(2)
+        freshRead.resolve(operation === 'archive' ? [a, b] : operation === 'rename' ? [a, { ...b, title: 'Renamed archived session' }] : [a])
+        await Promise.all([loading, overlapping])
+        expect(state.sessions.map(item => item.sessionId).sort()).toEqual(['a', 'b'])
+        expect(state.archivedSessionsLoading).toBe(false)
+        await state.loadArchivedSessions()
+        expect(proxy.sessionList).toHaveBeenCalledTimes(2)
+        expect(operation === 'archive' ? proxy.workspaceArchiveSession : operation === 'rename' ? proxy.sessionRename : proxy.workspaceUnarchiveSession).toHaveBeenCalledTimes(1)
+      },
+    })), prepareScenario)
+  })
+
+  it('retains loaded archived sessions across active refreshes, loads archived sessions on demand when capable, and syncs catalog when unarchiving an unloaded session', async () => {
+    await runScenarios([
+      {
+        name: 'mergeHarnessActiveSessions and mergeHarnessArchivedSessions preserve active, archived, and non-harness rows',
+        run: async () => {
+          const codex = session('c1', true)
+          const active = session('h-active', false)
+          const archived = session('h-arch', false)
+          const staleArchived = session('h-old-arch', false)
+          const mergedActive = mergeHarnessActiveSessions(
+            [codex, archived, staleArchived],
+            [active],
+            ['h-arch'],
+          )
+          expect(mergedActive.map(item => item.sessionId)).toEqual(['codex:c1', 'h-active', 'h-arch'])
+
+          const mergedArchived = mergeHarnessArchivedSessions(
+            [codex, active, archived, staleArchived],
+            [archived],
+            ['h-arch', 'h-old-arch'],
+          )
+          expect(mergedArchived.map(item => item.sessionId)).toEqual(['codex:c1', 'h-active', 'h-arch'])
+        },
+      },
+      {
+        name: 'loadArchivedSessions skips legacy Hosts and fetches archivedFilter=archived once per generation/signature on capable Hosts',
+        run: async () => {
+          const active = session('h-active', false)
+          const archived = session('h-arch', false)
+          state.sessions = [active]
+          state.workspaces = []
+          state.archivedSessionIds = ['h-arch']
+
+          proxy.supportsSessionListArchiveFilter.mockReturnValue(false)
+          await state.loadArchivedSessions()
+          expect(proxy.sessionList).not.toHaveBeenCalled()
+
+          proxy.supportsSessionListArchiveFilter.mockReturnValue(true)
+          proxy.sessionList.mockResolvedValueOnce([archived])
+          await state.loadArchivedSessions()
+          expect(proxy.sessionList).toHaveBeenCalledTimes(1)
+          expect(proxy.sessionList).toHaveBeenCalledWith({ archivedFilter: 'archived' })
+          expect(state.sessions.map(item => item.sessionId)).toEqual(['h-active', 'h-arch'])
+          expect(state.archivedSessionsLoading).toBe(false)
+
+          // Same generation and signature does not refetch.
+          await state.loadArchivedSessions()
+          expect(proxy.sessionList).toHaveBeenCalledTimes(1)
+
+          // Refreshing active catalog preserves already-loaded archived session.
+          proxy.workspaceList.mockResolvedValueOnce({ items: [], archivedSessionIds: ['h-arch'] })
+          proxy.sessionList.mockResolvedValueOnce([active])
+          await state.syncHarnessCatalog()
+          expect(state.sessions.map(item => item.sessionId)).toEqual(['h-active', 'h-arch'])
+        },
+      },
+      {
+        name: 'unarchiveSession triggers syncHarnessCatalog when target session is not yet in state.sessions',
+        run: async () => {
+          const active = session('h-active', false)
+          const restored = session('h-restored', false)
+          state.sessions = [active]
+          state.workspaces = []
+          state.archivedSessionIds = ['h-restored']
+
+          proxy.workspaceUnarchiveSession.mockResolvedValueOnce([])
+          proxy.workspaceList.mockResolvedValueOnce({ items: [], archivedSessionIds: [] })
+          proxy.sessionList.mockResolvedValueOnce([active, restored])
+
+          await expect(state.unarchiveSession('h-restored')).resolves.toBe(true)
+          expect(proxy.workspaceUnarchiveSession).toHaveBeenCalledWith('h-restored')
+          expect(proxy.sessionList).toHaveBeenCalledTimes(1)
+          expect(state.sessions.map(item => item.sessionId)).toEqual(['h-active', 'h-restored'])
         },
       },
     ], prepareScenario)

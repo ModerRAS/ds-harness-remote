@@ -1,15 +1,17 @@
 import { runScenarios, scenarioName } from '../../../scripts/test-scenarios.mjs'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createRpcRequest, type LoopbackRead, type LoopbackWsRead, type RemoteMessage, type RpcErrorPayload, type RpcResponsePayload } from '@dsh-remote/protocol'
+import { promisify } from 'node:util'
+import { gzip } from 'node:zlib'
+import { createRpcRequest, type LoopbackRead, type LoopbackWsRead, type RemoteMessage, type RpcErrorPayload, type RpcResponsePayload } from '@ds-harness-remote/protocol'
 import { describe, expect, it, vi } from 'vitest'
 import { WebSocketServer } from 'ws'
 import type { ResolvedConfig } from '../src/config.js'
-import type { HostIdentity, IdentityStore } from '../src/identity-store.js'
+import { IdentityStore, type HostIdentity } from '../src/identity-store.js'
 import type { SafeLogger } from '../src/logging.js'
 import { HostPluginRuntime } from '../src/service.js'
 import { probeRemoteHostFeatures } from '../src/client-capabilities.js'
@@ -21,6 +23,34 @@ import type { AuthenticatedPeerChannel } from '../src/types.js'
 import type { LocalTypertGateway, TypertRpcResult } from '../src/typert-gateway-contract.js'
 
 describe('HostPluginRuntime multi-Client routing', () => {
+  it('preserves the Host identity when owned registration rejects the authorizing Client', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'remote-owned-role-revoked-'))
+    const store = new IdentityStore({ directory })
+    const host = await store.loadOrCreate('Host')
+    const credentials = new ServerCredentialStore(directory)
+    const saved = await credentials.save({
+      serverUrl: 'https://server.example', deviceId: host.deviceId, authorizationMethod: 'account',
+      accessToken: 'current-host-access', refreshToken: 'current-host-refresh',
+      accessTokenExpiresAt: Date.now() + 600_000, refreshTokenExpiresAt: Date.now() + 86_400_000,
+    })
+    const fetcher = vi.fn(async () => Response.json({ error: { code: 'DEVICE_REVOKED', message: 'device revoked', retryable: false } }, { status: 401 }))
+    vi.stubGlobal('fetch', fetcher)
+    const runtime = new HostPluginRuntime({ ...config(), serverUrl: 'https://server.example', hostControl: { enabled: false } }, store, logger())
+    try {
+      await runtime.start()
+      const before = runtime.currentIdentity()
+      await expect(runtime.authorizeHostAsOwned('revoked-client-token')).rejects.toMatchObject({ code: 'DEVICE_REVOKED' })
+      expect(runtime.currentIdentity().deviceId).toBe(before.deviceId)
+      expect((await new IdentityStore({ directory }).loadExisting())?.publicKey).toBe(before.publicKey)
+      expect(await credentials.load(saved.serverUrl, host.deviceId)).toEqual(saved)
+      expect(fetcher).toHaveBeenCalledTimes(1)
+    } finally {
+      await runtime.close()
+      vi.unstubAllGlobals()
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
   it('controls inbound Host server connection startup according to hostControl and pairingHostOnly policy', async () => {
     const start = vi.spyOn(HostServerConnection.prototype, 'start').mockImplementation(() => undefined)
     try {
@@ -156,9 +186,10 @@ describe('HostPluginRuntime multi-Client routing', () => {
                       'workspace.upload.binary.v1',
                       'workspace.upload.lan.v1',
                       'workspace.git.read.v1',
+                      'workspace.git.turn.v1',
                       'attention.inbox.v1',
                     ]
-                  : ['workspace.upload.v1', 'remote.history.compact.v1', 'remote.compaction.async.v1', 'workspace.upload.binary.v1', 'workspace.upload.lan.v1', 'workspace.git.read.v1', 'attention.inbox.v1'],
+                  : ['workspace.upload.v1', 'remote.history.compact.v1', 'remote.compaction.async.v1', 'workspace.upload.binary.v1', 'workspace.upload.lan.v1', 'workspace.git.read.v1', 'workspace.git.turn.v1', 'attention.inbox.v1'],
               )
               expect(result.workspaceTypes).toEqual(
                 scenario === 'ready'
@@ -254,6 +285,7 @@ describe('HostPluginRuntime multi-Client routing', () => {
       const recovered = await describe()
       expect(recovered.some(value => value === 'harness.remote.v1' || value === 'harness.remote.v3')).toBe(true)
       expect(recovered).toContain('harness.remote.stream.transfer.v1')
+      expect(recovered).toContain('harness.remote.core03.v1')
     } finally { await runtime.close() }
   })
 
@@ -807,6 +839,725 @@ describe('HostPluginRuntime multi-Client routing', () => {
       await runtime.close()
     }
   })
+
+  it('defers ACP background startup until after serverConnection.start() and respects startup grace timer ordering', async () => {
+    await runScenarios([
+      {
+        name: 'serverConnection.start runs before deferred acp.start and immediate close cancels pending acp.start',
+        run: async () => {
+          const dir = await mkdtemp(join(tmpdir(), 'dsh-remote-acp-defer-'))
+          try {
+            const settings = {
+              ...config(),
+              serverUrl: 'https://example.invalid',
+              acp: {
+                enabled: true,
+                backends: [{ id: 'cursor', enabled: true, command: 'agent', args: ['acp'] }],
+              },
+            }
+            const store = Object.assign(identities(), { directory: dir }) as IdentityStore
+            const events: string[] = []
+            const runtime = new HostPluginRuntime(
+              settings,
+              store,
+              logger(),
+              localGateway(),
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              50,
+            )
+            const internal = runtime as unknown as {
+              acp: { start(): Promise<void> }
+              readHarnessVersion(): Promise<string>
+              createServerConnection(): unknown
+            }
+            const acpStart = vi.spyOn(internal.acp, 'start').mockImplementation(async () => {
+              events.push('acp.start')
+            })
+            vi.spyOn(internal, 'readHarnessVersion').mockResolvedValue('0.2.0-rc.1')
+            vi.spyOn(internal, 'createServerConnection').mockReturnValue({
+              start: () => { events.push('serverConnection.start') },
+              stop: async () => undefined,
+              isOnline: () => true,
+              lastError: () => undefined,
+            })
+
+            try {
+              await runtime.start()
+              expect(events).toEqual(['serverConnection.start'])
+              expect(acpStart).not.toHaveBeenCalled()
+              await new Promise<void>(resolve => setImmediate(resolve))
+              expect(events).toEqual(['serverConnection.start', 'acp.start'])
+            } finally {
+              await runtime.close()
+            }
+
+            const cancelEvents: string[] = []
+            const closingRuntime = new HostPluginRuntime(settings, store, logger(), localGateway())
+            const closingInternal = closingRuntime as unknown as {
+              acp: { start(): Promise<void> }
+              readHarnessVersion(): Promise<string>
+              createServerConnection(): unknown
+            }
+            const cancelledAcpStart = vi.spyOn(closingInternal.acp, 'start').mockImplementation(async () => {
+              cancelEvents.push('acp.start')
+            })
+            vi.spyOn(closingInternal, 'readHarnessVersion').mockResolvedValue('0.2.0-rc.1')
+            vi.spyOn(closingInternal, 'createServerConnection').mockReturnValue({
+              start: () => { cancelEvents.push('serverConnection.start') },
+              stop: async () => undefined,
+              isOnline: () => true,
+              lastError: () => undefined,
+            })
+            await closingRuntime.start()
+            await closingRuntime.close()
+            await new Promise<void>(resolve => setImmediate(resolve))
+            expect(cancelEvents).toEqual(['serverConnection.start'])
+            expect(cancelledAcpStart).not.toHaveBeenCalled()
+          } finally {
+            await rm(dir, { recursive: true, force: true })
+          }
+        },
+      },
+      {
+        name: 'waitForStartupGrace registers grace timer before invoking synchronous-throwing codex.start',
+        run: async () => {
+          const settings = { ...config(), codex: { enabled: true, binary: '/test/codex' } }
+          const runtime = new HostPluginRuntime(
+            settings,
+            identities(),
+            logger(),
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            50,
+          )
+          const internal = runtime as unknown as { codex: CodexRemoteDomain }
+          const syncError = new CodexAppServerError('CODEX_START_FAILED', 'sync boom')
+          vi.spyOn(internal.codex, 'start').mockImplementation(() => {
+            throw syncError
+          })
+          const unhandled: unknown[] = []
+          const onUnhandled = (reason: unknown) => { unhandled.push(reason) }
+          process.on('unhandledRejection', onUnhandled)
+          try {
+            await expect(runtime.start()).rejects.toThrow('sync boom')
+            await new Promise<void>(resolve => setImmediate(resolve))
+            expect(unhandled).toEqual([])
+          } finally {
+            await runtime.close()
+            process.off('unhandledRejection', onUnhandled)
+          }
+        },
+      },
+      {
+        name: 'starts serverConnection before waitForStartupGrace even when codex.start exceeds grace',
+        run: async () => {
+          const dir = await mkdtemp(join(tmpdir(), 'dsh-remote-grace-order-'))
+          try {
+            const settings = {
+              ...config(),
+              serverUrl: 'https://example.invalid',
+              codex: { enabled: true, binary: '/test/codex' },
+              acp: {
+                enabled: true,
+                backends: [{ id: 'cursor', enabled: true, command: 'agent', args: ['acp'] }],
+              },
+            }
+            const store = Object.assign(identities(), { directory: dir }) as IdentityStore
+            const events: string[] = []
+            const runtime = new HostPluginRuntime(
+              settings,
+              store,
+              logger(),
+              localGateway(),
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              50,
+            )
+            let releaseCodex!: () => void
+            const codexPending = new Promise<void>(resolve => { releaseCodex = resolve })
+            const internal = runtime as unknown as {
+              codex: { start(): Promise<void> }
+              acp: { start(): Promise<void> }
+              readHarnessVersion(): Promise<string>
+              createServerConnection(): unknown
+            }
+            vi.spyOn(internal, 'readHarnessVersion').mockResolvedValue('0.2.0-rc.1')
+            let resolveServerStart!: () => void
+            const serverStarted = new Promise<void>(resolve => { resolveServerStart = resolve })
+            vi.spyOn(internal, 'createServerConnection').mockReturnValue({
+              start: () => {
+                events.push('serverConnection.start')
+                resolveServerStart()
+              },
+              stop: async () => undefined,
+              isOnline: () => true,
+              lastError: () => undefined,
+            })
+            let resolveCodexStart!: () => void
+            const codexStarted = new Promise<void>(resolve => { resolveCodexStart = resolve })
+            vi.spyOn(internal.codex, 'start').mockImplementation(() => {
+              events.push('codex.start')
+              resolveCodexStart()
+              return codexPending
+            })
+            vi.spyOn(internal.acp, 'start').mockImplementation(async () => {
+              events.push('acp.start')
+            })
+
+            vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+            try {
+              let startSettled = false
+              const startPromise = runtime.start().then(() => { startSettled = true })
+              await serverStarted
+              expect(events).toEqual(['serverConnection.start'])
+              expect(startSettled).toBe(false)
+
+              await codexStarted
+              expect(events).toEqual(['serverConnection.start', 'codex.start'])
+              expect(startSettled).toBe(false)
+
+              await vi.advanceTimersByTimeAsync(49)
+              expect(startSettled).toBe(false)
+
+              await vi.advanceTimersByTimeAsync(1)
+              await startPromise
+              expect(startSettled).toBe(true)
+              expect(events).toEqual(['serverConnection.start', 'codex.start'])
+
+              await new Promise<void>(resolve => setImmediate(resolve))
+              expect(events).toEqual(['serverConnection.start', 'codex.start', 'acp.start'])
+            } finally {
+              vi.useRealTimers()
+              releaseCodex()
+              await runtime.close()
+            }
+          } finally {
+            await rm(dir, { recursive: true, force: true })
+          }
+        },
+      },
+      {
+        name: 'stops start() before serverConnection, codex, and acp when closed while reading harness version',
+        run: async () => {
+          const dir = await mkdtemp(join(tmpdir(), 'dsh-remote-close-midstart-'))
+          try {
+            const settings = {
+              ...config(),
+              serverUrl: 'https://example.invalid',
+              codex: { enabled: true, binary: '/test/codex' },
+              acp: {
+                enabled: true,
+                backends: [{ id: 'cursor', enabled: true, command: 'agent', args: ['acp'] }],
+              },
+            }
+            const store = Object.assign(identities(), { directory: dir }) as IdentityStore
+            const runtime = new HostPluginRuntime(settings, store, logger(), localGateway())
+            let releaseVersion!: (version: string) => void
+            const versionPending = new Promise<string>(resolve => { releaseVersion = resolve })
+            const serverStart = vi.fn()
+            const internal = runtime as unknown as {
+              codex: { start(): Promise<void> }
+              acp: { start(): Promise<void> }
+              readHarnessVersion(): Promise<string>
+              createServerConnection(): unknown
+            }
+            vi.spyOn(internal, 'readHarnessVersion').mockReturnValue(versionPending)
+            const createConn = vi.spyOn(internal, 'createServerConnection').mockReturnValue({
+              start: serverStart,
+              stop: async () => undefined,
+              isOnline: () => false,
+              lastError: () => undefined,
+            })
+            const codexStart = vi.spyOn(internal.codex, 'start').mockResolvedValue()
+            const acpStart = vi.spyOn(internal.acp, 'start').mockResolvedValue()
+
+            try {
+              const startPromise = runtime.start()
+              await vi.waitFor(() => expect(internal.readHarnessVersion).toHaveBeenCalledTimes(1))
+              await runtime.close()
+              releaseVersion('0.2.0-rc.1')
+              await startPromise
+              await new Promise<void>(resolve => setImmediate(resolve))
+
+              expect(createConn).not.toHaveBeenCalled()
+              expect(serverStart).not.toHaveBeenCalled()
+              expect(codexStart).not.toHaveBeenCalled()
+              expect(acpStart).not.toHaveBeenCalled()
+            } finally {
+              await runtime.close()
+            }
+          } finally {
+            await rm(dir, { recursive: true, force: true })
+          }
+        },
+      },
+    ])
+  })
+
+  it('persists negative binary probe cache across HostPluginRuntime restarts and bypasses it on reconnectHost', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsh-remote-probe-cache-'))
+    const missingCodex = '/nonexistent/dsh-missing-codex-818/codex'
+    const missingPi = '/nonexistent/dsh-missing-pi-818/pi-acp'
+    const settings: ResolvedConfig = {
+      ...config(),
+      codex: { enabled: true, binary: missingCodex },
+      acp: {
+        enabled: true,
+        backends: [{ id: 'pi', enabled: true, command: missingPi, args: [] }],
+      },
+    }
+    const makeStore = () => Object.assign(identities(), { directory: dir }) as IdentityStore
+    try {
+      const log1 = logger()
+      const runtime1 = new HostPluginRuntime(settings, makeStore(), log1)
+      try {
+        await runtime1.start()
+        await new Promise<void>(resolve => setImmediate(resolve))
+        await vi.waitFor(() => {
+          expect(runtime1.codexStatus()).toMatchObject({ state: 'unavailable', error: 'CODEX_BINARY_UNAVAILABLE' })
+          expect(runtime1.acpStatus()).toMatchObject({ state: 'unavailable', error: 'PI_BINARY_UNAVAILABLE' })
+          expect(runtime1.acpDiagnostics().pi).toMatchObject({ state: 'unavailable', errorCode: 'PI_BINARY_UNAVAILABLE' })
+        })
+      } finally {
+        await runtime1.close()
+      }
+
+      const persistedRaw = await readFile(join(dir, 'backend-probe-cache.json'), 'utf8')
+      expect(persistedRaw).not.toContain('dsh-missing-codex-818')
+      expect(persistedRaw).not.toContain('dsh-missing-pi-818')
+      expect(persistedRaw).not.toContain(process.env.PATH ?? '__unused__')
+      const persisted = JSON.parse(persistedRaw) as {
+        version: number
+        entries: Record<string, { fingerprint: string; code: string; cachedAt: number }>
+      }
+      expect(persisted.version).toBe(1)
+      expect(persisted.entries.codex?.code).toBe('CODEX_BINARY_UNAVAILABLE')
+      expect(persisted.entries.pi?.code).toBe('PI_BINARY_UNAVAILABLE')
+
+      const log2 = logger()
+      const runtime2 = new HostPluginRuntime(settings, makeStore(), log2)
+      const internal2 = runtime2 as unknown as {
+        codex: CodexRemoteDomain
+        acp: { tryRecoverOnDemand(options?: { bypassNegativeCache?: boolean }): void; launchBackendCandidate?: (...args: unknown[]) => unknown }
+      }
+      const codexLaunchSpy = vi.spyOn(internal2.codex as unknown as { launchAppServer(): Promise<void> }, 'launchAppServer')
+      const acpLaunchSpy = vi.spyOn(internal2.acp as unknown as { launchBackendCandidate(): Promise<void> }, 'launchBackendCandidate')
+      try {
+        await runtime2.start()
+        await new Promise<void>(resolve => setImmediate(resolve))
+        await vi.waitFor(() => {
+          expect(runtime2.codexStatus()).toMatchObject({ state: 'unavailable', error: 'CODEX_BINARY_UNAVAILABLE' })
+          expect(runtime2.acpDiagnostics().pi).toMatchObject({ state: 'unavailable', errorCode: 'PI_BINARY_UNAVAILABLE' })
+        })
+        expect(codexLaunchSpy).not.toHaveBeenCalled()
+        expect(acpLaunchSpy).not.toHaveBeenCalled()
+        expect(log2.info).not.toHaveBeenCalledWith('Codex initialization continuing in background after startup grace')
+        expect(log2.warn).not.toHaveBeenCalled()
+
+        const codexRecoverSpy = vi.spyOn(internal2.codex, 'tryRecoverOnDemand')
+        const acpRecoverSpy = vi.spyOn(internal2.acp, 'tryRecoverOnDemand')
+        ;(runtime2 as unknown as { serverConnection: { reconnect: () => void; stop: () => Promise<void> } }).serverConnection = {
+          reconnect: vi.fn(),
+          stop: async () => undefined,
+        }
+        runtime2.reconnectHost()
+        expect(codexRecoverSpy).toHaveBeenCalledWith({ bypassNegativeCache: true })
+        expect(acpRecoverSpy).toHaveBeenCalledWith({ bypassNegativeCache: true })
+        await vi.waitFor(() => {
+          expect(codexLaunchSpy).toHaveBeenCalledTimes(1)
+          expect(acpLaunchSpy).toHaveBeenCalledTimes(1)
+        })
+      } finally {
+        await runtime2.close()
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('shares HostSessionListCache across concurrent clients, reconnect replacement, workspace authorities, attention invalidation, and session import', async () => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), 'dsh-remote-runtime-cache-'))
+    await writeFile(join(workspaceDir, 'note.txt'), 'hello')
+    let fullScans = 0
+    let probeCalls = 0
+    let releaseFirstScan!: (value: TypertRpcResult) => void
+    const peerDisposals: Array<{ interactions?: string; disposed: boolean }> = []
+    const controlStream = createManualStream([
+      { type: 'baseline', value: { projections: { s1: { asOfSeq: 1, values: { title: 'Initial', status: 'running' } } } } },
+    ])
+
+    const makePeer = (interactions?: 'answer' | 'none'): LocalTypertGateway => {
+      const record = { interactions, disposed: false }
+      peerDisposals.push(record)
+      return {
+        invoke: vi.fn(async () => undefined),
+        dispatch: vi.fn(async (endpoint: string, payload: unknown, signal?: AbortSignal) => {
+          if (endpoint === 'session/list') {
+            const args = (payload as { args?: Record<string, unknown> })?.args
+            if (args && '__remoteCapabilityProbe' in args) {
+              probeCalls += 1
+              return { ok: false as const, error: { code: 'gateway/arguments-invalid', message: 'Unknown argument', details: {} } }
+            }
+            fullScans += 1
+            if (fullScans === 1) {
+              return await new Promise<TypertRpcResult>((resolve, reject) => {
+                if (signal?.aborted) {
+                  reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'))
+                  return
+                }
+                const onAbort = () => {
+                  signal?.removeEventListener('abort', onAbort)
+                  reject(signal?.reason ?? new DOMException('The operation was aborted.', 'AbortError'))
+                }
+                signal?.addEventListener('abort', onAbort, { once: true })
+                releaseFirstScan = value => {
+                  signal?.removeEventListener('abort', onAbort)
+                  resolve(value)
+                }
+              })
+            }
+            return {
+              ok: true as const,
+              value: {
+                items: [{ sessionId: 's1', cwd: workspaceDir, updatedAt: fullScans }],
+              },
+            }
+          }
+          if (endpoint === 'workspaceFiles/stat') {
+            return { ok: true as const, value: { exists: true } }
+          }
+          return { ok: true as const }
+        }),
+        open: vi.fn(async (endpoint: string, _payload?: unknown, signal?: AbortSignal) => {
+          if (endpoint === 'session/control') {
+            return controlStream.open(signal)
+          }
+          return (async function* () { return })()
+        }),
+        failure: vi.fn(() => ({ code: 'internal', message: 'failed', details: {} })),
+        supportsCarrier: true,
+        dispose: vi.fn(async () => { record.disposed = true }),
+      }
+    }
+
+    const rootGateway: LocalTypertGateway = {
+      ...makePeer(),
+      createPeer: vi.fn((options?: { interactions?: 'answer' | 'none' }) => makePeer(options?.interactions)),
+    }
+    const attached: string[] = []
+    const runtime = new HostPluginRuntime(
+      config(),
+      identities(),
+      logger(),
+      rootGateway,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      () => ({
+        persistence: {
+          create: async () => ({
+            append: async () => undefined,
+            flush: async () => undefined,
+            close: async () => undefined,
+          }),
+        },
+        sessions: {
+          prepare: id => ({ header: { id, version: 3, createdAt: 1, cwd: workspaceDir, isSeeded: false } }),
+        },
+        workspaces: {
+          get: id => id === 'ws-1'
+            ? { path: workspaceDir, sessionIds: [], attachSession: async sid => { attached.push(sid) } }
+            : undefined,
+        },
+      }),
+    )
+
+    const sendRpc = async (channel: ReturnType<typeof fakeChannel>, method: string, params: unknown) => {
+      const request = createRpcRequest(method as never, params)
+      channel.push(request)
+      let response: RemoteMessage | undefined
+      await vi.waitFor(() => {
+        response = channel.sent().find(m => (m.type === 'rpc.response' || m.type === 'rpc.error')
+          && (m.payload as RpcResponsePayload | RpcErrorPayload).requestId === request.id)
+        expect(response).toBeDefined()
+      })
+      if (response!.type === 'rpc.error') throw response!.payload
+      return (response!.payload as RpcResponsePayload).result
+    }
+
+    try {
+      ;(runtime as unknown as { harnessVersion: string }).harnessVersion = '0.2.2'
+      await runtime.start()
+
+      const phone = fakeChannel('conn-phone', 'client-phone')
+      const desktop1 = fakeChannel('conn-desktop-1', 'client-desktop')
+      await runtime.acceptAuthenticatedPeer(phone)
+      await runtime.acceptAuthenticatedPeer(desktop1)
+
+      // Capability discovery uses __remoteCapabilityProbe and triggers 0 full scans.
+      await sendRpc(phone, 'harness.transport.describe', {})
+      expect(probeCalls).toBe(1)
+      expect(fullScans).toBe(0)
+
+      // Phone and desktop1 request session/list concurrently -> single shared scan.
+      const phoneListPromise = sendRpc(phone, 'harness.remote.call', { endpoint: 'session/list', payload: { args: {} } })
+      const desktop1Req = createRpcRequest('harness.remote.call', { endpoint: 'session/list', payload: { args: {} } })
+      desktop1.push(desktop1Req)
+      await vi.waitFor(() => expect(fullScans).toBe(1))
+
+      // Reconnect replaces desktop1 (disposing desktop1's peerGateway), while desktop2 joins the still-running Host scan.
+      const desktop2 = fakeChannel('conn-desktop-2', 'client-desktop')
+      await runtime.acceptAuthenticatedPeer(desktop2)
+      const desktop2ListPromise = sendRpc(desktop2, 'harness.remote.call', { endpoint: 'session/list', payload: { args: {} } })
+
+      releaseFirstScan({ ok: true, value: { items: [{ sessionId: 's1', cwd: workspaceDir, updatedAt: 1 }] } })
+      await expect(phoneListPromise).resolves.toEqual({ ok: true, value: { items: [{ sessionId: 's1', cwd: workspaceDir, updatedAt: 1 }] } })
+      await expect(desktop2ListPromise).resolves.toEqual({ ok: true, value: { items: [{ sessionId: 's1', cwd: workspaceDir, updatedAt: 1 }] } })
+      expect(fullScans).toBe(1)
+
+      // Workspace authorities reuse the cached session/list without extra scans.
+      const upload = await sendRpc(phone, 'workspace.upload.open', {
+        sessionId: 's1',
+        uploadId: randomUUID(),
+        name: 'upload.txt',
+        totalBytes: 4,
+      }) as { uploadId: string }
+      await sendRpc(phone, 'workspace.upload.abort', { sessionId: 's1', uploadId: upload.uploadId })
+      await sendRpc(phone, 'workspace.git.status', { sessionId: 's1' })
+      await sendRpc(phone, 'harness.remote.call', {
+        endpoint: 'workspaceFiles/stat',
+        payload: { args: { workspaceFileScopeId: 's1', path: 'note.txt' } },
+      })
+      expect(fullScans).toBe(1)
+
+      // High-frequency runtime session/control projections and unchanged status do not invalidate cache.
+      await vi.waitFor(() => expect(controlStream.isOpened()).toBe(true))
+      controlStream.push({
+        type: 'projection',
+        sessionId: 's1',
+        seq: 2,
+        changes: [
+          { key: 'turn', val: { id: 't1' } },
+          { key: 'tokenUsage', val: { total: 100 } },
+        ],
+      })
+      controlStream.push({ type: 'projection', sessionId: 's1', seq: 3, key: 'status', value: 'running' })
+      await new Promise(resolve => setTimeout(resolve, 20))
+      await sendRpc(phone, 'harness.remote.call', { endpoint: 'session/list', payload: { args: {} } })
+      expect(fullScans).toBe(1)
+
+      // Turn-completion status transition invalidates cache.
+      controlStream.push({ type: 'projection', sessionId: 's1', seq: 4, key: 'status', value: 'idle' })
+      await vi.waitFor(async () => {
+        await sendRpc(phone, 'harness.remote.call', { endpoint: 'session/list', payload: { args: {} } })
+        expect(fullScans).toBe(2)
+      })
+
+      // Catalog metadata session/control projection update invalidates cache.
+      controlStream.push({ type: 'projection', sessionId: 's1', seq: 5, changes: [{ key: 'title', val: 'Updated' }] })
+      await vi.waitFor(async () => {
+        await sendRpc(phone, 'harness.remote.call', { endpoint: 'session/list', payload: { args: {} } })
+        expect(fullScans).toBe(3)
+      })
+
+      // SessionTransfer import invalidates cache.
+      const gz = await promisify(gzip)(Buffer.from(JSON.stringify({
+        formatVersion: 1,
+        version: 3,
+        createdAt: 1,
+        inheritedEventCount: 0,
+        events: [{ seq: 0, time: 1, type: 'turn/end', data: {} }],
+      })))
+      const opened = await sendRpc(phone, 'session.transfer.import.open', {
+        workspaceId: 'ws-1',
+        batchId: 'batch-1',
+        sourceSessionId: 'src-1',
+        formatVersion: 1,
+      }) as { handle: string }
+      await sendRpc(phone, 'session.transfer.import.chunk', {
+        handle: opened.handle,
+        offset: 0,
+        data: gz.toString('base64'),
+      })
+      await sendRpc(phone, 'session.transfer.import.commit', {
+        handle: opened.handle,
+        requestId: 'req-1',
+        totalBytes: gz.length,
+        sha256: createHash('sha256').update(gz).digest('hex'),
+      })
+      expect(attached).toHaveLength(1)
+
+      await sendRpc(phone, 'harness.remote.call', { endpoint: 'session/list', payload: { args: {} } })
+      expect(fullScans).toBe(4)
+    } finally {
+      controlStream.end()
+      await runtime.close()
+      await rm(workspaceDir, { recursive: true, force: true })
+    }
+
+    const readOnlyPeers = peerDisposals.filter(entry => entry.interactions === 'none')
+    expect(readOnlyPeers.length).toBeGreaterThanOrEqual(2)
+    expect(readOnlyPeers.every(entry => entry.disposed)).toBe(true)
+  })
+
+  it('advertises remote.session.list.archive-filter.v1 only when archivedSessionIds reader returns an array, defaults omitted archivedFilter to all across Relay and LAN for legacy clients, and shares one Host scan', async () => {
+    let fullScans = 0
+    const rootGateway: LocalTypertGateway = {
+      invoke: vi.fn(async () => undefined),
+      dispatch: vi.fn(async (endpoint: string, payload: unknown) => {
+        if (endpoint === 'session/list' && (payload as { args?: { __remoteCapabilityProbe?: boolean } }).args?.__remoteCapabilityProbe) {
+          return { ok: false as const, error: { code: 'gateway/arguments-invalid', message: 'Unknown argument', details: {} } }
+        }
+        if (endpoint === 'session/list') {
+          fullScans += 1
+          return {
+            ok: true as const,
+            value: {
+              items: [
+                {
+                  sessionId: 'active-1',
+                  updatedAt: 2,
+                  projections: { values: { title: 'Active', summary: 'Active summary' } },
+                },
+                {
+                  sessionId: 'arch-1',
+                  updatedAt: 1,
+                  projections: { values: { title: 'Archived', summary: 'Heavy archived summary' } },
+                },
+              ],
+            },
+          }
+        }
+        return { ok: true as const, value: {} }
+      }),
+      open: vi.fn(async () => (async function* () { return })()),
+      failure: vi.fn(() => ({ code: 'internal', message: 'failed', details: {} })),
+      supportsCarrier: true,
+    }
+
+    const sendRpc = async (channel: ReturnType<typeof fakeChannel>, method: string, params: unknown) => {
+      const request = createRpcRequest(method as never, params)
+      channel.push(request)
+      let response: RemoteMessage | undefined
+      await vi.waitFor(() => {
+        response = channel.sent().find(m => (m.type === 'rpc.response' || m.type === 'rpc.error')
+          && (m.payload as RpcResponsePayload | RpcErrorPayload).requestId === request.id)
+        expect(response).toBeDefined()
+      })
+      if (response!.type === 'rpc.error') throw response!.payload
+      return (response!.payload as RpcResponsePayload).result
+    }
+
+    const withoutReader = new HostPluginRuntime(config(), identities(), logger(), rootGateway)
+    const withReader = new HostPluginRuntime(
+      config(),
+      identities(),
+      logger(),
+      rootGateway,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      () => ['arch-1'],
+    )
+
+    try {
+      await withoutReader.start()
+      const c1 = fakeChannel('conn-no-reader', 'client-phone')
+      await withoutReader.acceptAuthenticatedPeer(c1)
+      const desc1 = await sendRpc(c1, 'harness.transport.describe', {}) as { capabilities: string[] }
+      expect(desc1.capabilities).not.toContain('remote.session.list.archive-filter.v1')
+
+      await withReader.start()
+      const relayPhone = fakeChannel('conn-relay', 'client-phone', 'Relay')
+      const lanDesktop = fakeChannel('conn-lan', 'client-desktop', 'LAN')
+      await withReader.acceptAuthenticatedPeer(relayPhone)
+      await withReader.acceptAuthenticatedPeer(lanDesktop)
+
+      const desc2 = await sendRpc(relayPhone, 'harness.transport.describe', {}) as { capabilities: string[] }
+      expect(desc2.capabilities).toContain('remote.session.list.archive-filter.v1')
+
+      const [relayLegacyRes, relayExplicitActiveRes, lanLegacyRes, lanExplicitActiveRes, archivedRes] = await Promise.all([
+        sendRpc(relayPhone, 'harness.remote.call', { endpoint: 'session/list', payload: { args: {} } }),
+        sendRpc(relayPhone, 'harness.remote.call', { endpoint: 'session/list', payload: { args: {} }, archivedFilter: 'active' }),
+        sendRpc(lanDesktop, 'harness.remote.call', { endpoint: 'session/list', payload: { args: {} } }),
+        sendRpc(lanDesktop, 'harness.remote.call', { endpoint: 'session/list', payload: { args: {} }, archivedFilter: 'active' }),
+        sendRpc(lanDesktop, 'harness.remote.call', { endpoint: 'session/list', payload: { args: {} }, archivedFilter: 'archived' }),
+      ])
+      expect(relayLegacyRes).toEqual({
+        ok: true,
+        value: {
+          items: [
+            {
+              sessionId: 'active-1',
+              title: 'Active',
+              updatedAt: 2,
+              projections: { values: { title: 'Active', summary: 'Active summary' } },
+            },
+            {
+              sessionId: 'arch-1',
+              title: 'Archived',
+              updatedAt: 1,
+              projections: { values: { title: 'Archived' } },
+            },
+          ],
+        },
+      })
+      expect(relayExplicitActiveRes).toEqual({
+        ok: true,
+        value: {
+          items: [
+            {
+              sessionId: 'active-1',
+              title: 'Active',
+              updatedAt: 2,
+              projections: { values: { title: 'Active', summary: 'Active summary' } },
+            },
+          ],
+        },
+      })
+      expect(lanLegacyRes).toEqual(relayLegacyRes)
+      expect(lanExplicitActiveRes).toEqual(relayExplicitActiveRes)
+      expect(archivedRes).toEqual({
+        ok: true,
+        value: {
+          items: [
+            {
+              sessionId: 'arch-1',
+              title: 'Archived',
+              updatedAt: 1,
+              projections: { values: { title: 'Archived' } },
+            },
+          ],
+        },
+      })
+      expect(fullScans).toBe(1)
+    } finally {
+      await withoutReader.close()
+      await withReader.close()
+    }
+  })
 })
 
 async function peerRpc<T = unknown>(channel: ReturnType<typeof fakeChannel>, params: unknown): Promise<T> {
@@ -878,6 +1629,7 @@ function localGateway(): LocalTypertGateway {
 function fakeChannel(
   connectionId: string,
   peerDeviceId: string,
+  mode: AuthenticatedPeerChannel['mode'] = peerDeviceId === 'client-desktop' ? 'P2P' : 'LAN',
 ): AuthenticatedPeerChannel & { push(message: RemoteMessage): void; sent(): RemoteMessage[] } {
   let handler: (message: RemoteMessage) => void = () => undefined
   const sentMessages: RemoteMessage[] = []
@@ -886,7 +1638,7 @@ function fakeChannel(
     security: { protocol: 'Noise_IK_25519_ChaChaPoly_SHA256', connectionId, membershipId: 'membership-1' },
     peerDeviceId,
     peerIdentityKey: `key-${peerDeviceId}`,
-    mode: peerDeviceId === 'client-desktop' ? 'P2P' : 'LAN',
+    mode,
     send,
     close: vi.fn(async () => undefined),
     onMessage: vi.fn(next => { handler = next; return () => { handler = () => undefined } }),
@@ -897,6 +1649,7 @@ function fakeChannel(
 
 function config(): ResolvedConfig {
   return {
+    modelShare: { enabled: true },
     terminal: { enabled: false },
     httpServerAllowlist: [],
     sidebar: { entry: 'standard' },
@@ -916,4 +1669,89 @@ function config(): ResolvedConfig {
 
 function logger(): SafeLogger {
   return { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } as unknown as SafeLogger
+}
+
+function createManualStream(initialFrames: readonly unknown[] = []) {
+  const queue: unknown[] = [...initialFrames]
+  const waiters = new Set<(result: IteratorResult<unknown>) => void>()
+  let ended = false
+  let opened = false
+
+  const finishWaiters = () => {
+    for (const resolve of waiters) {
+      resolve({ done: true, value: undefined })
+    }
+    waiters.clear()
+  }
+
+  return {
+    isOpened: () => opened,
+    push(frame: unknown) {
+      if (ended) return
+      const next = waiters.values().next()
+      if (!next.done) {
+        const resolve = next.value
+        waiters.delete(resolve)
+        resolve({ done: false, value: frame })
+        return
+      }
+      queue.push(frame)
+    },
+    end() {
+      if (ended) return
+      ended = true
+      finishWaiters()
+    },
+    open(signal?: AbortSignal): AsyncIterable<unknown> {
+      opened = true
+      return {
+        [Symbol.asyncIterator](): AsyncIterator<unknown> {
+          let iteratorClosed = false
+          let activeResolve: ((result: IteratorResult<unknown>) => void) | undefined
+          const closeIterator = () => {
+            if (iteratorClosed) return
+            iteratorClosed = true
+            signal?.removeEventListener('abort', closeIterator)
+            if (activeResolve !== undefined) {
+              const resolve = activeResolve
+              activeResolve = undefined
+              waiters.delete(resolve)
+              resolve({ done: true, value: undefined })
+            }
+          }
+          if (signal?.aborted) {
+            iteratorClosed = true
+          } else {
+            signal?.addEventListener('abort', closeIterator, { once: true })
+          }
+          return {
+            next() {
+              if (iteratorClosed || signal?.aborted) {
+                closeIterator()
+                return Promise.resolve({ done: true, value: undefined })
+              }
+              if (queue.length > 0) {
+                return Promise.resolve({ done: false, value: queue.shift() })
+              }
+              if (ended) {
+                closeIterator()
+                return Promise.resolve({ done: true, value: undefined })
+              }
+              return new Promise<IteratorResult<unknown>>(resolve => {
+                activeResolve = result => {
+                  if (activeResolve === resolve) activeResolve = undefined
+                  resolve(result)
+                }
+                waiters.add(activeResolve)
+              })
+            },
+            return() {
+              closeIterator()
+              return Promise.resolve({ done: true, value: undefined })
+            },
+          }
+        },
+      }
+    },
+  }
 }

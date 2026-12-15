@@ -1,17 +1,19 @@
-import { NoiseIkSession, createNoisePrologue } from '@dsh-remote/crypto'
-import type { UpgradeableSecureChannel } from '@dsh-remote/client-core'
+import { NoiseIkSession, createNoisePrologue } from '@ds-harness-remote/crypto'
+import type { UpgradeableSecureChannel } from '@ds-harness-remote/client-core'
 import {
   DEFAULT_PREVIOUS_LEG_DRAIN_MS,
+  MAX_SECURE_MESSAGE_BYTES,
   SecureMessageCodec,
   SequencedCiphertextReorderBuffer,
   type TransportStats,
-} from '@dsh-remote/protocol'
+} from '@ds-harness-remote/protocol'
 import {
   isSequencedOutboundTransport,
+  paceRelayFragments,
   type RemoteTransport,
   type SecureHandshakeTransport,
   type SequencedOutboundTransport,
-} from '@dsh-remote/webrtc'
+} from '@ds-harness-remote/webrtc'
 import { connectionLog } from './connection-log'
 import { strings } from '../locales/i18n'
 import { nativeChaChaDecryptor, nativeChaChaEncryptor } from './native-chacha-poly'
@@ -24,7 +26,9 @@ interface AttachedLeg {
 }
 
 interface DrainingLeg {
-  endCounter?: number
+  readonly replacedBy: SequencedOutboundTransport
+  inboundEndCounter?: number
+  outboundDrained: boolean
   readonly timer: ReturnType<typeof setTimeout>
   readonly dispose: () => void
 }
@@ -46,6 +50,8 @@ export class SecureTransport implements RemoteTransport, UpgradeableSecureChanne
   private closed = false
   /** Noise + SecureMessageCodec counters are not re-entrant; serialize sends. */
   private sendTail: Promise<void> = Promise.resolve()
+  private queuedSendBytes = 0
+  private queuedSends = 0
 
   constructor(
     private readonly inner: SecureHandshakeTransport,
@@ -62,6 +68,10 @@ export class SecureTransport implements RemoteTransport, UpgradeableSecureChanne
         void this.failAndClose(new Error('Secure channel reorder gap timed out.'))
       },
     })
+  }
+
+  enableLargeSecureMessages(direction: 'incoming' | 'outgoing'): void {
+    this[direction].enableLargeMessages()
   }
 
   get outboundCounter(): number { return this.noise ? Number(this.noise.sendingCounter()) : 0 }
@@ -111,14 +121,36 @@ export class SecureTransport implements RemoteTransport, UpgradeableSecureChanne
     })
   }
 
-  markPreviousLegEndCounter(previousLegEndCounter: number): void {
+  markPreviousLegEndCounter(previousLegEndCounter: number, replacedBy?: SequencedOutboundTransport): void {
     for (const [draining, entry] of this.drainingLegs) {
-      entry.endCounter = previousLegEndCounter
-      if (this.noise !== undefined && Number(this.noise.receivingCounter()) >= previousLegEndCounter) {
-        clearTimeout(entry.timer)
-        this.drainingLegs.delete(draining)
-        entry.dispose()
-      }
+      if (replacedBy !== undefined && entry.replacedBy !== replacedBy) continue
+      entry.inboundEndCounter = previousLegEndCounter
+      this.tryDisposeDrainedLeg(draining, entry)
+    }
+  }
+
+  markPreviousLegOutboundDrained(replacedBy?: SequencedOutboundTransport): void {
+    for (const [draining, entry] of this.drainingLegs) {
+      if (replacedBy !== undefined && entry.replacedBy !== replacedBy) continue
+      entry.outboundDrained = true
+      this.tryDisposeDrainedLeg(draining, entry)
+    }
+  }
+
+  private tryDisposeDrainedLeg(
+    draining: RemoteTransport,
+    entry: DrainingLeg,
+    currentReceiving = this.noise !== undefined ? Number(this.noise.receivingCounter()) : -1,
+  ): void {
+    if (
+      this.noise !== undefined
+      && entry.outboundDrained
+      && entry.inboundEndCounter !== undefined
+      && currentReceiving >= entry.inboundEndCounter
+    ) {
+      clearTimeout(entry.timer)
+      this.drainingLegs.delete(draining)
+      entry.dispose()
     }
   }
 
@@ -148,17 +180,22 @@ export class SecureTransport implements RemoteTransport, UpgradeableSecureChanne
       this.activeOutbound = leg
       const endCounter = this.outboundCounter
       if (options.closePrevious && prev !== undefined && prev !== leg) {
-        const dispose = prev === this.inner
-          ? this.inner.retireRelayDataSocket !== undefined
-            ? () => {
-                this.inner.retireRelayDataSocket?.(
-                  () => !this.closed && this.activeOutbound !== undefined && this.activeOutbound !== this.inner && this.activeOutbound.getStats().connected,
-                )
-              }
-            : undefined
-          : isSequencedOutboundTransport(prev)
-            ? () => { void this.detachLeg(prev) }
-            : undefined
+        let dispose: (() => void) | undefined
+        if (prev === this.inner) {
+          const isUpgradedActive = () =>
+            !this.closed
+            && this.activeOutbound !== undefined
+            && this.activeOutbound !== this.inner
+            && this.activeOutbound.getStats().connected
+          this.inner.markRelayDataSocketDraining?.(isUpgradedActive)
+          if (this.inner.retireRelayDataSocket !== undefined) {
+            dispose = () => {
+              this.inner.retireRelayDataSocket?.(isUpgradedActive)
+            }
+          }
+        } else if (isSequencedOutboundTransport(prev)) {
+          dispose = () => { void this.detachLeg(prev) }
+        }
         if (dispose !== undefined) {
           const existing = this.drainingLegs.get(prev)
           if (existing !== undefined) clearTimeout(existing.timer)
@@ -171,7 +208,13 @@ export class SecureTransport implements RemoteTransport, UpgradeableSecureChanne
             }
           }, drainMs)
           ;(timer as { unref?: () => void }).unref?.()
-          this.drainingLegs.set(prev, { timer, dispose })
+          this.drainingLegs.set(prev, {
+            replacedBy: leg,
+            inboundEndCounter: undefined,
+            outboundDrained: false,
+            timer,
+            dispose,
+          })
         }
       }
       return endCounter
@@ -196,15 +239,27 @@ export class SecureTransport implements RemoteTransport, UpgradeableSecureChanne
   }
 
   async send(data: Uint8Array): Promise<void> {
+    if (data.byteLength > this.outgoing.maxMessageBytes) throw new Error('Secure message exceeds the reassembly limit.')
+    if (this.queuedSends >= 256 || this.queuedSendBytes + data.byteLength > 2 * this.outgoing.maxMessageBytes) {
+      throw new Error('Encrypted send queue exceeds its limit')
+    }
+    this.queuedSendBytes += data.byteLength
+    this.queuedSends += 1
     const run = this.sendTail.then(() => this.sendNow(data))
     this.sendTail = run.catch(() => undefined)
-    return run
+    try { await run } finally {
+      this.queuedSendBytes -= data.byteLength
+      this.queuedSends -= 1
+    }
   }
 
   private async sendNow(data: Uint8Array): Promise<void> {
-    const plaintextFrames = this.outgoing.encode(data)
+    const frames = this.outgoing.encode(data)
+    const paced = data.byteLength > MAX_SECURE_MESSAGE_BYTES
+      ? paceRelayFragments(frames, () => (this.activeOutbound ?? this.inner).getStats().mode === 'Relay')
+      : frames
     try {
-      for (const plaintext of plaintextFrames) {
+      for await (const plaintext of paced) {
         const noise = this.requireNoise()
         const ciphertext = noise.encrypt(plaintext)
         const counter = Number(noise.sendingCounter() - 1n)
@@ -279,11 +334,7 @@ export class SecureTransport implements RemoteTransport, UpgradeableSecureChanne
     const currentReceiving = Number(noise.receivingCounter())
     this.reorderBuffer.onExpectedAdvanced(currentReceiving)
     for (const [leg, draining] of this.drainingLegs) {
-      if (draining.endCounter !== undefined && currentReceiving >= draining.endCounter) {
-        clearTimeout(draining.timer)
-        this.drainingLegs.delete(leg)
-        draining.dispose()
-      }
+      this.tryDisposeDrainedLeg(leg, draining, currentReceiving)
     }
     setStage('reassembly')
     const message = this.incoming.decode(plaintext)

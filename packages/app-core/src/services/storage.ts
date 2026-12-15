@@ -1,4 +1,5 @@
-import { generateKeyPair } from '@dsh-remote/crypto'
+import { GATEWAY_CACHE_MS } from '@ds-harness-remote/protocol'
+import { generateKeyPair } from '@ds-harness-remote/crypto'
 import * as Application from 'expo-application'
 import * as Crypto from 'expo-crypto'
 import * as Device from 'expo-device'
@@ -38,6 +39,7 @@ const KEYS = {
   memberShortcutScopes: 'dshremote.member-shortcut-scopes.v1',
   membershipLinkHiddenUntil: 'dshremote.membership-link-hidden.v1',
   statusBarVisible: 'dshremote.status-bar-visible.v1',
+  hostConnectionExpanded: 'dshremote.host-connection-expanded.v1',
   defaultPermissionPreset: 'dshremote.default-permission-preset.v1',
   collapsedWorkspaces: 'dshremote.collapsed-workspaces.v1',
   hostSessionsDrawer: 'dshremote.host-sessions-drawer.v1',
@@ -138,6 +140,27 @@ export async function loadLastConnectedDeviceId(): Promise<string | undefined> {
     : undefined
 }
 
+async function gatewayStorageKey(scope: string): Promise<string> {
+  return 'dshremote.gateway.v2.' + await Crypto.digestStringAsync(Crypto.CryptoDigestAlgorithm.SHA256, scope)
+}
+
+export async function loadHostGateway(scope: string): Promise<string | null> {
+  const raw = await SecureStore.getItemAsync(await gatewayStorageKey(scope), secureOptions)
+  if (!raw) return null
+  try {
+    const { origin, savedAt } = JSON.parse(raw) as { origin?: unknown; savedAt?: unknown }
+    if (typeof savedAt !== 'number' || typeof origin !== 'string') return null
+    const age = Date.now() - savedAt
+    return age >= 0 && age < GATEWAY_CACHE_MS ? origin : null
+  } catch { return null }
+}
+
+export async function saveHostGateway(scope: string, origin: string | null): Promise<void> {
+  const key = await gatewayStorageKey(scope)
+  if (origin === null) await SecureStore.deleteItemAsync(key, secureOptions)
+  else await SecureStore.setItemAsync(key, JSON.stringify({ origin, savedAt: Date.now() }), secureOptions)
+}
+
 export async function saveLastConnectedDeviceId(deviceId: string): Promise<void> {
   const trimmed = deviceId.trim()
   if (trimmed === '') return
@@ -227,6 +250,19 @@ export async function saveStatusBarVisible(value: boolean): Promise<void> {
   await writeJson(KEYS.statusBarVisible, { value })
 }
 
+let hostConnectionWrite = Promise.resolve()
+
+export async function loadHostConnectionExpanded(): Promise<boolean> {
+  await hostConnectionWrite
+  return (await readJson<unknown>(KEYS.hostConnectionExpanded)) !== false
+}
+
+export function saveHostConnectionExpanded(expanded: boolean): Promise<void> {
+  const write = hostConnectionWrite.then(() => writeJson(KEYS.hostConnectionExpanded, expanded))
+  hostConnectionWrite = write.catch(() => undefined)
+  return write
+}
+
 export async function loadThemePreference(): Promise<ThemePreference> {
   const stored = await readJson<{ value: unknown }>(KEYS.themePreference)
   return isThemePreference(stored?.value) ? stored.value : 'system'
@@ -243,28 +279,6 @@ export async function loadDefaultPermissionPreset(): Promise<DefaultPermissionPr
 
 export async function saveDefaultPermissionPreset(value: DefaultPermissionPreset): Promise<void> {
   await writeJson(KEYS.defaultPermissionPreset, { value })
-}
-
-export async function loadCollapsedWorkspaceIds(deviceId: string): Promise<string[]> {
-  const stored = await readJson<{ byDevice?: Record<string, unknown> }>(KEYS.collapsedWorkspaces)
-  const deviceValue = stored?.byDevice?.[deviceId]
-  return Array.isArray(deviceValue)
-    ? deviceValue.filter((value): value is string => typeof value === 'string')
-    : []
-}
-
-let collapsedWorkspacesWrite = Promise.resolve()
-
-export function saveCollapsedWorkspaceIds(deviceId: string, workspaceIds: readonly string[]): Promise<void> {
-  const ids = [...new Set(workspaceIds)]
-  collapsedWorkspacesWrite = collapsedWorkspacesWrite.catch(() => undefined).then(async () => {
-    const stored = await readJson<{ byDevice?: Record<string, unknown> }>(KEYS.collapsedWorkspaces)
-    const byDevice = { ...stored?.byDevice }
-    if (ids.length === 0) delete byDevice[deviceId]
-    else byDevice[deviceId] = ids
-    await writeJson(KEYS.collapsedWorkspaces, { byDevice })
-  })
-  return collapsedWorkspacesWrite
 }
 
 // One queue protects read/modify/write across hosts and drawer remounts. A failed
@@ -392,12 +406,6 @@ export function saveHostSessionsDrawerPreferences(
   })
   hostSessionsDrawerWrite = nextWrite.catch(() => undefined)
   return nextWrite
-}
-
-export async function loadWorkspaceBackend(deviceId: string): Promise<AgentBackend | undefined> {
-  const stored = await readJson<{ byDevice?: Record<string, unknown> }>(KEYS.workspaceBackends)
-  const value = stored?.byDevice?.[deviceId]
-  return value === 'harness' || value === 'codex' || value === 'cursor' || value === 'antigravity' || value === 'pi' || value === 'opencode' || value === 'claude' || value === 'hermes' || value === 'kimi' ? value : undefined
 }
 
 let workspaceBackendsWrite = Promise.resolve()

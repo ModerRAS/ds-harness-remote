@@ -2,10 +2,13 @@ import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { describe, expect, it, vi } from 'vitest'
+import { AntigravityNativeAcpClient } from '../src/acp/adapters/antigravity-acp.js'
+import type { AcpSessionRetentionOptions } from '../src/acp/adapters/cursor-process.js'
 import { ClaudeAcpClient } from '../src/acp/adapters/claude-process.js'
+import { sliceAcpHistoryEvents } from '../src/acp/history-pagination.js'
 
 type Wire = Record<string, any>
-function setup(handle?: (message: Wire, process: ReturnType<typeof fakeProcess>, index: number) => boolean) {
+function setup(handle?: (message: Wire, process: ReturnType<typeof fakeProcess>, index: number) => boolean, retention?: AcpSessionRetentionOptions) {
   const children: ReturnType<typeof fakeProcess>[] = []
   const client = new ClaudeAcpClient('claude-test', undefined, () => {
     const child = fakeProcess()
@@ -20,7 +23,7 @@ function setup(handle?: (message: Wire, process: ReturnType<typeof fakeProcess>,
       }
     })
     return child.child
-  })
+  }, retention)
   return { client, children }
 }
 function fakeProcess() {
@@ -111,19 +114,56 @@ describe('Claude isolated history and live session recovery', () => {
     } finally { await client.close() }
   })
 
-  it('bounds replay bytes/count and rejects mismatched sessions without returning partial history', async () => {
-    for (const scenario of ['bytes', 'count', 'mismatch'] as const) {
-      const { client, children } = setup((message, child, index) => {
-        if (message.method !== 'session/load' || index !== 1) return false
-        if (scenario === 'bytes') for (let i = 0; i < 9; i++) child.update('saved', chunk('agent_message_chunk', 'x'.repeat(1024 * 1024)))
-        if (scenario === 'count') for (let i = 0; i < 10001; i++) child.update('saved', chunk('agent_message_chunk', 'x'))
-        child.reply(message, scenario === 'mismatch' ? { sessionId: 'wrong' } : {})
-        return true
-      })
+  it('enforces single-turn hard bounds (16 MiB text / 48 MiB multimodal) and rejects mismatched sessions without partial history', async () => {
+    for (const scenario of ['claude-hard-bytes', 'agy-multimodal-ok', 'agy-hard-bytes', 'mismatch'] as const) {
+      const children: ReturnType<typeof fakeProcess>[] = []
+      const spawn = () => {
+        const child = fakeProcess()
+        const index = children.push(child) - 1
+        child.stdin.on('data', data => {
+          for (const line of String(data).trim().split('\n')) {
+            const message = JSON.parse(line)
+            child.sent.push(message)
+            if (message.method === 'session/load' && index === 1) {
+              if (scenario === 'claude-hard-bytes') {
+                for (let i = 0; i < 17; i++) child.update('saved', chunk('agent_message_chunk', 'x'.repeat(1024 * 1024)))
+              } else if (scenario === 'agy-multimodal-ok') {
+                const img = 'A'.repeat(6 * 1024 * 1024)
+                child.update('saved', { sessionUpdate: 'user_message_chunk', content: { type: 'image', mimeType: 'image/png', data: img } })
+                child.update('saved', { sessionUpdate: 'user_message_chunk', content: { type: 'image', mimeType: 'image/png', data: img } })
+                child.update('saved', { sessionUpdate: 'user_message_chunk', content: { type: 'image', mimeType: 'image/png', data: img } })
+                child.update('saved', chunk('agent_message_chunk', 'ok'))
+              } else if (scenario === 'agy-hard-bytes') {
+                const img = 'B'.repeat(13 * 1024 * 1024)
+                for (let i = 0; i < 4; i++) {
+                  child.update('saved', { sessionUpdate: 'user_message_chunk', content: { type: 'image', mimeType: 'image/png', data: img } })
+                }
+              }
+              child.reply(message, scenario === 'mismatch' ? { sessionId: 'wrong' } : {})
+              continue
+            }
+            if (message.id !== undefined && message.method) {
+              child.reply(message, message.method === 'session/new' ? { sessionId: `new-${child.sent.length}` } : {})
+            }
+          }
+        })
+        return child.child
+      }
+      const client = scenario.startsWith('agy-')
+        ? new AntigravityNativeAcpClient('agy-test', undefined, spawn)
+        : new ClaudeAcpClient('claude-test', undefined, spawn)
       try {
         await client.start()
-        await expect(client.history('saved', '/tmp'), scenario).rejects.toMatchObject({ code: scenario === 'mismatch' ? 'ACP_INVALID_SESSION' : 'ACP_HISTORY_TOO_LARGE' })
-        expect(children[1].child.killed).toBe(true)
+        if (scenario === 'agy-multimodal-ok') {
+          const events = await client.history('saved', '/tmp') as Array<{ event: { type: string; data: any } }>
+          const user = events.find(e => e.event.type === 'user/message')
+          expect(user?.event.data.content).toHaveLength(3)
+        } else {
+          await expect(client.history('saved', '/tmp'), scenario).rejects.toMatchObject({
+            code: scenario === 'mismatch' ? 'ACP_INVALID_SESSION' : 'ACP_HISTORY_TOO_LARGE',
+          })
+          expect(children[1]!.child.killed).toBe(true)
+        }
       } finally { await client.close() }
     }
   })
@@ -136,7 +176,9 @@ describe('Claude isolated history and live session recovery', () => {
       await expect(client.call('session/load', { sessionId: created.sessionId, cwd: '/tmp' })).resolves.toEqual(created)
       expect(children[0].sent.some(m => m.method === 'session/load')).toBe(false)
       for (let i = 0; i < 29; i++) await client.call('session/load', { sessionId: `saved-${i}`, cwd: '/tmp' })
-      await expect(client.call('session/load', { sessionId: 'overflow', cwd: '/tmp' })).rejects.toMatchObject({ code: 'ACP_PROCESS_LIMIT' })
+      await client.call('session/load', { sessionId: 'overflow', cwd: '/tmp' })
+      expect(client.isSessionLoaded(created.sessionId)).toBe(false)
+      expect(client.isSessionLoaded('overflow')).toBe(true)
       // History has its own process/slot, even when the live retention limit is full.
       await expect(client.history('saved-0', '/tmp')).resolves.toEqual([])
       children[0].child.kill('SIGTERM')
@@ -144,6 +186,62 @@ describe('Claude isolated history and live session recovery', () => {
       await client.call('session/load', { sessionId: created.sessionId, cwd: '/tmp' })
       expect(children[2].sent.some(m => m.method === 'session/load')).toBe(true)
     } finally { await client.close() }
+  })
+
+  it('prefers idle sessions without streams, serializes close with reload, and restores metadata', async () => {
+    const closes: Wire[] = []
+    const { client, children } = setup((message, child) => {
+      if (message.method === 'initialize') {
+        child.reply(message, { agentCapabilities: { sessionCapabilities: { close: {} } } })
+        return true
+      }
+      if (message.method === 'session/close') {
+        closes.push(message)
+        return true
+      }
+      if (message.method === 'session/load') {
+        const id = message.params.sessionId
+        child.update(id, { sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'review' }] })
+        child.reply(message, { models: { currentModelId: 'sonnet', availableModels: [{ modelId: 'sonnet', name: 'Sonnet' }] } })
+        return true
+      }
+      return false
+    }, { hasOpenStream: id => id === 'saved-0', isSessionPinned: id => id === 'saved-1' })
+    try {
+      await client.start()
+      for (let i = 0; i < 30; i++) await client.call('session/load', { sessionId: `saved-${i}`, cwd: '/tmp' })
+      const overflow = client.call('session/load', { sessionId: 'overflow', cwd: '/tmp' })
+      expect(closes[0]?.params).toEqual({ sessionId: 'saved-2' })
+      expect(client.lastHistoryMetadata('saved-2')?.commands).toEqual([{ name: 'review' }])
+      const reload = client.call('session/load', { sessionId: 'saved-2', cwd: '/tmp' })
+      expect(closes[1]?.params).toEqual({ sessionId: 'saved-3' })
+      children[0].reply(closes[1], {})
+      await tick()
+      expect(children[0].sent.filter(m => m.method === 'session/load' && m.params.sessionId === 'saved-2')).toHaveLength(1)
+      children[0].reply(closes[0], {})
+      await Promise.all([overflow, reload])
+      expect(client.isSessionLoaded('saved-0')).toBe(true)
+      expect(client.isSessionLoaded('saved-1')).toBe(true)
+      await expect(client.call('dsh/sessionModels', { sessionId: 'saved-2' })).resolves.toMatchObject({ current: { model: 'sonnet' } })
+      await expect(client.call('dsh/sessionCommands', { sessionId: 'saved-2' })).resolves.toEqual({ commands: [{ name: 'review' }] })
+    } finally { await client.close() }
+  })
+
+  it('rejects the 31st live session when every slot has a running prompt', async () => {
+    const { client } = setup(message => message.method === 'session/prompt')
+    const prompts: Promise<unknown>[] = []
+    try {
+      await client.start()
+      for (let i = 0; i < 30; i++) {
+        const sessionId = `busy-${i}`
+        await client.call('session/load', { sessionId, cwd: '/tmp' })
+        prompts.push(client.call('session/prompt', { sessionId, prompt: [] }).catch(error => error))
+      }
+      await expect(client.call('session/new', { cwd: '/tmp' })).rejects.toMatchObject({ code: 'ACP_PROCESS_LIMIT' })
+    } finally {
+      await client.close()
+      await Promise.all(prompts)
+    }
   })
 
   it('reserves one history slot and closes pending startup/load during shutdown', async () => {
@@ -273,5 +371,132 @@ describe('Claude isolated history and live session recovery', () => {
       expect(client.isSessionLoaded('saved-meta')).toBe(true)
       expect(client.lastHistoryMetadata('saved-meta')).toBeUndefined()
     } finally { await client.close() }
+  })
+
+  it('reuses a prewarmed history reader, falls back cleanly if prewarm fails, and closes async while close() drains retiring readers', async () => {
+    let blockExit = false
+    const releaseExits: Array<() => void> = []
+    let failNextStart = false
+    const spawned: ReturnType<typeof fakeProcess>[] = []
+    const client = new ClaudeAcpClient('claude-test', undefined, () => {
+      const proc = fakeProcess()
+      const index = spawned.push(proc) - 1
+      proc.child.kill = vi.fn(() => {
+        Object.assign(proc.child, { killed: true })
+        if (blockExit) {
+          releaseExits.push(() => {
+            Object.assign(proc.child, { exitCode: 0 })
+            proc.child.emit('exit', 0, null)
+          })
+          return true
+        }
+        Object.assign(proc.child, { exitCode: 0 })
+        proc.child.emit('exit', 0, null)
+        return true
+      })
+      proc.stdin.on('data', data => {
+        for (const line of String(data).trim().split('\n')) {
+          if (!line) continue
+          const message = JSON.parse(line)
+          proc.sent.push(message)
+          if (message.method === 'initialize' && failNextStart && index === 2) {
+            proc.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32000, message: 'boom' } })}\n`)
+            continue
+          }
+          if (message.method === 'session/load') {
+            proc.update('h-1', chunk('user_message_chunk', `from-${index}`))
+          }
+          if (message.id !== undefined) proc.reply(message, {})
+        }
+      })
+      return proc.child
+    })
+    try {
+      await client.start()
+      client.prewarmHistory()
+      await vi.waitFor(() => expect(spawned).toHaveLength(2))
+      client.prewarmHistory()
+      expect(spawned).toHaveLength(2)
+
+      blockExit = true
+      const events = await client.history('h-1', '/tmp')
+      expect(events).toHaveLength(5)
+      expect(spawned).toHaveLength(2)
+      expect(spawned[1]!.child.killed).toBe(true)
+
+      failNextStart = true
+      client.prewarmHistory()
+      await vi.waitFor(() => expect(spawned).toHaveLength(3))
+      await tick()
+      failNextStart = false
+
+      const fallbackEvents = await client.history('h-1', '/tmp')
+      expect(fallbackEvents).toHaveLength(5)
+      expect(spawned).toHaveLength(4)
+
+      let closed = false
+      const closing = client.close().then(() => { closed = true })
+      await tick()
+      expect(closed).toBe(false)
+      while (releaseExits.length > 0) releaseExits.shift()!()
+      await closing
+      expect(closed).toBe(true)
+    } finally {
+      while (releaseExits.length > 0) releaseExits.shift()!()
+      await client.close()
+    }
+  })
+
+  it('folds >10,000 fine-grained chunks and retains trailing turns over 8 MiB for Claude and AntigravityNativeAcpClient', async () => {
+    const chunkedClient = setup((message, child, index) => {
+      if (message.method !== 'session/load' || index !== 1) return false
+      child.update('saved', chunk('user_message_chunk', 'prompt'))
+      for (let i = 0; i < 10_005; i++) {
+        child.update('saved', chunk('agent_message_chunk', 'a'))
+      }
+      child.reply(message, {})
+      return true
+    })
+    try {
+      await chunkedClient.client.start()
+      const events = await chunkedClient.client.history('saved', '/tmp') as Array<{ event: { type: string; data: any } }>
+      const assistant = events.find(e => e.event.type === 'assistant/message')
+      expect(assistant?.event.data.message.content).toEqual([{ type: 'text', text: 'a'.repeat(10_005) }])
+    } finally { await chunkedClient.client.close() }
+
+    const agyChildren: ReturnType<typeof fakeProcess>[] = []
+    const agy = new AntigravityNativeAcpClient('agy-test', undefined, () => {
+      const proc = fakeProcess()
+      const index = agyChildren.push(proc) - 1
+      proc.stdin.on('data', data => {
+        for (const line of String(data).trim().split('\n')) {
+          if (!line) continue
+          const message = JSON.parse(line) as Wire
+          proc.sent.push(message)
+          if (message.method === 'session/load' && index === 1) {
+            for (let turn = 0; turn < 5; turn++) {
+              proc.update('agy-long', chunk('user_message_chunk', `question-${turn}`))
+              proc.update('agy-long', chunk('agent_message_chunk', `t${turn}:` + 'x'.repeat(2 * 1024 * 1024)))
+            }
+            proc.reply(message, {})
+            continue
+          }
+          if (message.id !== undefined) proc.reply(message, {})
+        }
+      })
+      return proc.child
+    })
+    try {
+      await agy.start()
+      const events = await agy.history('agy-long', '/tmp') as Array<{ event: { seq: number; type: string; data: any } }>
+      expect(events.map(e => e.event.seq)).toEqual(events.map((_, idx) => idx))
+      const users = events.filter(e => e.event.type === 'user/message')
+      expect(users.length).toBeGreaterThanOrEqual(2)
+      expect(users.length).toBeLessThan(5)
+      expect(users.at(-1)?.event.data.content).toEqual([{ type: 'text', text: 'question-4' }])
+      const page1 = sliceAcpHistoryEvents(events, undefined, 2)
+      expect(page1.hasMore).toBe(true)
+      expect(page1.events.length).toBeGreaterThan(0)
+    } finally { await agy.close() }
   })
 })

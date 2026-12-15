@@ -27,6 +27,58 @@ function fake(replay?: Array<Record<string, unknown>>, loadError?: Error) {
 }
 
 describe('PI standard ACP isolation', () => {
+  it('keeps a 30-session process pool and only evicts idle sessions', async () => {
+    await runScenarios(['idle', 'busy'].map(scenario => ({ name: scenario, run: async () => {
+      const children: CursorAcpLike[] = []
+      const pi = new PiAcpClient('pi-acp', undefined, {}, () => {
+        const child = fake([])
+        children.push(child)
+        return child
+      })
+      const finishPrompts: Array<(result: unknown) => void> = []
+      const prompts: Promise<unknown>[] = []
+      try {
+        await pi.start()
+        for (let i = 0; i < 30; i++) {
+          const sessionId = `saved-${i}`
+          await pi.call('session/load', { sessionId, cwd: '/tmp' })
+          if (scenario === 'busy') {
+            vi.mocked(children[i + 1].call).mockImplementationOnce(() => new Promise(resolve => finishPrompts.push(resolve)))
+            prompts.push(pi.call('session/prompt', { sessionId, prompt: [] }))
+          }
+        }
+        if (scenario === 'idle') {
+          await pi.call('session/load', { sessionId: 'saved-0', cwd: '/tmp' })
+          await pi.call('session/load', { sessionId: 'overflow', cwd: '/tmp' })
+          expect(children[1].close).not.toHaveBeenCalled()
+          expect(children[2].close).toHaveBeenCalledOnce()
+          expect(pi.isSessionLoaded('saved-1')).toBe(false)
+          await pi.call('session/load', { sessionId: 'saved-1', cwd: '/tmp' })
+          expect(pi.isSessionLoaded('saved-1')).toBe(true)
+        } else {
+          await expect(pi.call('session/new', { cwd: '/tmp' })).rejects.toMatchObject({ code: 'ACP_PROCESS_LIMIT' })
+          expect(children).toHaveLength(31)
+          expect(children.every(child => vi.mocked(child.close).mock.calls.length === 0)).toBe(true)
+        }
+      } finally {
+        for (const finish of finishPrompts) finish({})
+        await Promise.all(prompts)
+        await pi.close()
+      }
+    } })))
+  })
+
+  it('uses the same Pi thinking catalog in history as in a live session', async () => {
+    const pi = new PiAcpClient('pi-acp', undefined, {}, () => fake([]))
+    try {
+      await pi.call('session/load', { sessionId: 'saved', cwd: '/tmp' })
+      const liveModels = await pi.call('dsh/sessionModels', { sessionId: 'saved' })
+      await pi.history('saved', '/tmp')
+      expect(pi.lastHistoryMetadata('saved')?.models).toEqual(liveModels)
+      expect(liveModels).toMatchObject({ current: { reasoningEffort: 'low' } })
+    } finally { await pi.close() }
+  })
+
   it('reads modern model snapshots and rejects unconfirmed model or thinking changes', async () => {
     await runScenarios(['modern snapshot', 'unconfirmed model', 'unconfirmed thinking'].map(scenario => ({ name: scenario, run: async () => {
       const client = fake([])
@@ -156,7 +208,8 @@ describe('PI standard ACP isolation', () => {
     expect(events.filter(event => event.type === 'assistant/message').map(event => event.data.message.content)).toEqual([
       [{ type: 'reasoning', text: 'thinking' }, { type: 'text', text: 'checking' }], [{ type: 'text', text: 'all done' }], [{ type: 'text', text: 'yes' }]])
     const calls = events.filter(event => event.type === 'tool/call')
-    expect(calls.map(event => [event.data.callId, event.data.name, event.data.arguments])).toEqual([['read-1', 'read', '{"path":"missing"}'], ['bash-1', 'printf ok', '{}']])
+    // pi-acp replays bash with the command as `title` and no rawInput; it must not collapse to `{}`.
+    expect(calls.map(event => [event.data.callId, event.data.name, event.data.arguments])).toEqual([['read-1', 'read', '{"path":"missing"}'], ['bash-1', 'printf ok', '{"command":"printf ok"}']])
     const results = events.filter(event => event.type === 'tool/result')
     expect(results.map(event => event.data.message.content[0])).toEqual([
       { type: 'tool-result', toolCallId: 'read-1', content: [{ type: 'text', text: 'missing' }], isError: true },
@@ -187,11 +240,10 @@ describe('PI standard ACP isolation', () => {
     await pi.close()
   })
 
-  it('fails explicitly at history bounds and disposes failed temporary loads', async () => {
+  it('evicts older turns over soft limits, folds >10,000 updates, and fails closed at single-turn hard bounds', async () => {
     const failures: string[] = []
     for (const [name, replay, error] of [
-      ['count', Array.from({ length: 10001 }, () => ({ sessionUpdate: 'config_option_update' })), undefined],
-      ['bytes', [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'x'.repeat(8 * 1024 * 1024) } }], undefined],
+      ['hard-bytes', [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'x'.repeat(17 * 1024 * 1024) } }], undefined],
       ['load', [], new Error('load failed')],
     ] as const) {
       const client = fake([...replay], error)
@@ -203,10 +255,37 @@ describe('PI standard ACP isolation', () => {
       finally { await pi.close() }
     }
     expect(failures).toEqual([])
-    const client = fake(Array.from({ length: 10000 }, () => ({ sessionUpdate: 'config_option_update' })))
-    const pi = new PiAcpClient('pi-acp', undefined, {}, () => client)
-    await expect(pi.history('saved', '/tmp')).resolves.toEqual([])
-    await pi.close()
+
+    // >10,000 updates (config updates + fine-grained text chunks) succeed cleanly.
+    const chunkedReplay = [
+      { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'hi' } },
+      ...Array.from({ length: 10_005 }, () => ({ sessionUpdate: 'config_option_update' })),
+      ...Array.from({ length: 10_005 }, () => ({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'a' } })),
+    ]
+    const chunkClient = fake(chunkedReplay)
+    const chunkPi = new PiAcpClient('pi-acp', undefined, {}, () => chunkClient)
+    try {
+      const events = await chunkPi.history('saved', '/tmp') as Array<{ event: { type: string; data: any } }>
+      const assistant = events.find(e => e.event.type === 'assistant/message')
+      expect(assistant?.event.data.message.content).toEqual([{ type: 'text', text: 'a'.repeat(10_005) }])
+    } finally { await chunkPi.close() }
+
+    // Multi-turn >8 MiB evicts older complete turns FIFO and retains trailing turns.
+    const multiTurnReplay: Array<Record<string, unknown>> = []
+    for (let turn = 0; turn < 5; turn++) {
+      multiTurnReplay.push({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text: `q-${turn}` } })
+      multiTurnReplay.push({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `a-${turn}:` + 'p'.repeat(2 * 1024 * 1024) } })
+    }
+    const multiClient = fake(multiTurnReplay)
+    const multiPi = new PiAcpClient('pi-acp', undefined, {}, () => multiClient)
+    try {
+      const events = await multiPi.history('saved', '/tmp') as Array<{ event: { seq: number; type: string; data: any } }>
+      expect(events.map(e => e.event.seq)).toEqual(events.map((_, idx) => idx))
+      const users = events.filter(e => e.event.type === 'user/message')
+      expect(users.length).toBeGreaterThanOrEqual(2)
+      expect(users.length).toBeLessThan(5)
+      expect(users.at(-1)?.event.data.content).toEqual([{ type: 'text', text: 'q-4' }])
+    } finally { await multiPi.close() }
   })
   it('deduplicates session loads, preserves live sessions across history reads and closes every wrapper', async () => {
     const clients: CursorAcpLike[] = []

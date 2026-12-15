@@ -42,6 +42,8 @@ const KEY_THEME_TINT = 'dshremote.themeTint.v1';
 const KEY_PET = 'dshremote.pet.v1';
 /** 已发送文本里的 Key/Token 默认打码。 */
 const KEY_SECRET_MASK = 'dshremote.secretMask.v1';
+/** 连接方式：0 自动 / 1 TURN 优先 / 2 仅服务器中继（与 Android 三档一致）。 */
+const KEY_TRANSPORT_PREFERENCE = 'dshremote.transportPreference.v1';
 // Secrets never live in the plaintext KV. They go to the system Asset Store, which is
 // guarded by the device lock credential and (with SyncType.NEVER) never leaves this device.
 const ASSET_ALIAS_CREDENTIALS = 'dshremote.credentials.v1';
@@ -895,6 +897,19 @@ export class SecureStore {
     return this.getSync(KEY_LAST_HOST, '');
   }
 
+  loadHostGateway(scope: string): string {
+    const raw = this.getSync('hostGateway.v2.' + bytesToHex(sha256(utf8Encode(scope))), '');
+    const split = raw.indexOf('|');
+    if (split <= 0) return '';
+    const age = Date.now() - Number(raw.substring(0, split));
+    return age >= 0 && age < 5 * 60000 ? raw.substring(split + 1) : '';
+  }
+
+  async saveHostGateway(scope: string, origin: string): Promise<void> {
+    const value = origin === '' ? '' : Date.now().toString() + '|' + origin;
+    await this.putSync('hostGateway.v2.' + bytesToHex(sha256(utf8Encode(scope))), value);
+  }
+
   saveLastHost(deviceId: string): void {
     try {
       this.putSync(KEY_LAST_HOST, deviceId);
@@ -1011,6 +1026,24 @@ export class SecureStore {
       this.putSync(KEY_SECRET_MASK, enabled ? '1' : '0');
     } catch (error) {
       logWarn('secret mask save failed');
+    }
+  }
+
+  /** 连接方式偏好；越界或旧数据按「自动」处理。 */
+  loadTransportPreference(): number {
+    const raw: string = this.getSync(KEY_TRANSPORT_PREFERENCE, '0');
+    const parsed: number = Number.parseInt(raw);
+    if (parsed === 1 || parsed === 2) {
+      return parsed;
+    }
+    return 0;
+  }
+
+  saveTransportPreference(value: number): void {
+    try {
+      this.putSync(KEY_TRANSPORT_PREFERENCE, `${value}`);
+    } catch (error) {
+      logWarn('transport preference save failed');
     }
   }
 

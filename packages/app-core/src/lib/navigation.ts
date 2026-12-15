@@ -1,4 +1,4 @@
-import type { AttentionMode } from '@dsh-remote/protocol'
+import type { AttentionMode } from '@ds-harness-remote/protocol'
 
 export type AppRoute =
   | { name: 'server' }
@@ -73,18 +73,21 @@ export function shouldHideSplashScreen(params: {
 
 /**
  * Suppress ChatScreen's automatic session selection while a host connection is
- * in flight, a deep-link/resume session is being resolved, or the user is in
- * DS-Bot mode. Allowing auto-select during `connecting` picks a stale cached
- * session before the live catalog arrives and blocks live history loading.
+ * in flight, a deep-link/resume session is being resolved, the user is in
+ * DS-Bot mode, or an inbound share is waiting for an explicit session pick.
+ * Allowing auto-select during `connecting` picks a stale cached session before
+ * the live catalog arrives and blocks live history loading.
  */
 export function shouldSuppressAutoSessionSelect(params: {
   botMode: boolean
   routeName: AppRoute['name']
   connectionPhase: ConnectionPhaseLike
   resolvingKnownSession: boolean
+  inboundSharePickSession?: boolean
 }): boolean {
   if (params.botMode) return true
   if (params.resolvingKnownSession) return true
+  if (params.inboundSharePickSession) return true
   if (params.routeName === 'connecting') return true
   if (params.connectionPhase === 'connecting' || params.connectionPhase === 'reconnecting') {
     return true
@@ -119,4 +122,29 @@ export function resolveTopLevelHardwareBack(params: {
   if (params.route.name === 'connecting') return { action: 'delegate' }
   if (params.routesLength <= 1) return { action: 'delegate' }
   return { action: 'pop' }
+}
+
+export type ErrorBannerOwner = 'global' | 'host-switcher' | 'drawer' | 'chat-pane' | 'none'
+
+/**
+ * Resolves the single surface allowed to render the top-level store error
+ * banner so overlays, drawers, and panes never show duplicate alerts at once.
+ */
+export function resolveErrorBannerOwner(params: {
+  routeName: AppRoute['name']
+  overlayVisible: boolean
+  hostSwitcherVisible: boolean
+  hostSwitcherConnecting: boolean
+  splitNav: boolean
+  sessionsOpen: boolean
+  deviceErrorMatchesConnection?: boolean
+}): ErrorBannerOwner {
+  if (params.hostSwitcherVisible && !params.hostSwitcherConnecting) return 'host-switcher'
+  if (params.overlayVisible) return 'none'
+  if (params.routeName === 'connecting' || params.routeName === 'diagnostics') return 'none'
+  if (params.routeName === 'device' && params.deviceErrorMatchesConnection) return 'none'
+  if (params.routeName === 'chat') {
+    return params.splitNav || params.sessionsOpen ? 'drawer' : 'chat-pane'
+  }
+  return 'global'
 }

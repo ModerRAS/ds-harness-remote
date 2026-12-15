@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { Animated, Easing, Modal, Platform, Pressable, StyleSheet, Text, View } from 'react-native'
 import { nextSheetPhase, type SheetPhase } from '../../ui/motion'
-import { androidRipple, continuousRadius, elevationStyle } from '../../ui/platform-style'
-import { radius } from '../../ui/theme'
+import { continuousRadius, elevationStyle } from '../../ui/platform-style'
+import { hexToRgba, radius } from '../../ui/theme'
 import { useTheme, type ThemeColors } from '../../ui/theme-context'
 import { useReduceMotion } from '../../ui/use-reduce-motion'
 import { useThemedStyles } from '../../ui/use-themed-styles'
@@ -144,7 +144,6 @@ export function ConfirmDialog({
                   key={button.label}
                   accessibilityRole="button"
                   accessibilityLabel={button.label}
-                  android_ripple={androidRipple(colors)}
                   onPress={() => {
                     if (!visible) return
                     pendingRef.current = button.onPress
@@ -236,6 +235,8 @@ const createStyles = (colors: ThemeColors) =>
     },
     buttonDanger: {
       backgroundColor: colors.dangerSoft,
+      borderWidth: 1,
+      borderColor: colors.dangerBorder ?? hexToRgba(colors.danger, 0.65),
     },
     buttonPressed: {
       opacity: 0.7,

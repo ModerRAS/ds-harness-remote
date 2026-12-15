@@ -1,3 +1,5 @@
+import { imageFrameReceiver } from '@ds-harness-remote/protocol'
+import { isImageBase64 } from './inline-image.js'
 import type {
   AcpAvailableCommand,
   AcpModelSelection,
@@ -10,13 +12,18 @@ import type {
   AgentAcpTransferCommitResult,
   AgentAcpTransferReadResult,
   AcpSessionArchivedData,
-} from '@dsh-remote/protocol'
+} from '@ds-harness-remote/protocol'
 import {
+  ACP_HISTORY_PAGE_CAPABILITY,
   AGENT_ACP_TRANSFER_CHUNK_BYTES,
   MAX_AGENT_ACP_TRANSFER_BYTES,
-} from '@dsh-remote/protocol'
+} from '@ds-harness-remote/protocol'
 import type { RemoteClientCore } from './index.js'
 import { createRemoteId, RemoteGatewayError } from './remote-gateway.js'
+
+const REPLAYABLE_WORKSPACE_READS = new Set<AcpWorkspaceToolCallEndpoint>([
+  'workspaceFiles/list', 'workspaceFiles/stat', 'workspaceFiles/read', 'workspaceFiles/readBytes', 'workspaceFiles/readAll',
+])
 
 export type AcpAgentBackend = 'cursor' | 'antigravity' | 'pi' | 'opencode' | 'claude' | 'hermes' | 'kimi' | (string & {})
 
@@ -32,6 +39,8 @@ export const ACP_PROMPT_RPC_TIMEOUT_MS = 10 * 60_000
  * client RPC timeout above the combined Host budget.
  */
 export const ACP_HISTORY_RPC_TIMEOUT_MS = 150_000
+/** A session mutation can reload the session and then issue two upstream requests. */
+export const ACP_RELOAD_MUTATION_RPC_TIMEOUT_MS = 270_000
 
 export interface AcpRemoteSession {
   sessionId: string
@@ -44,12 +53,26 @@ export interface AcpStream {
   close(): Promise<void>
 }
 
+const STRICT_CATALOG_BACKENDS = new Set<string>(['antigravity', 'pi', 'claude', 'hermes', 'kimi'])
+
 /** Shared Web/Android client for the generic Agent ACP domain in Remote. */
 export class AgentAcpClient {
-  constructor(private readonly core: RemoteClientCore, private readonly capabilities: readonly string[] = []) {}
+  private capabilities: readonly string[]
+
+  constructor(private readonly core: RemoteClientCore, capabilities: readonly string[] = []) {
+    this.capabilities = capabilities
+  }
+
+  updateCapabilities(capabilities: readonly string[]): void {
+    this.capabilities = capabilities
+  }
 
   supportsArchive(backend: string): boolean {
     return backend === 'opencode' && this.capabilities.includes('agent.acp.opencode.archive.v1')
+  }
+
+  supportsHistoryPagination(): boolean {
+    return this.capabilities.includes(ACP_HISTORY_PAGE_CAPABILITY)
   }
 
   onSessionArchived(handler: (data: AcpSessionArchivedData) => void): () => void {
@@ -194,20 +217,28 @@ export class AgentAcpClient {
   }
 
   async workspaceToolCall(sessionId: string, backend: AcpAgentBackend, endpoint: AcpWorkspaceToolCallEndpoint, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
-    return this.call('dsh/toolCall', { sessionId, backend, endpoint, args }, signal)
+    const params = { sessionId, backend, endpoint, args }
+    try {
+      return await this.call('dsh/toolCall', params, signal)
+    } catch (error) {
+      if (!REPLAYABLE_WORKSPACE_READS.has(endpoint) || !(error instanceof Error) || !('code' in error)
+        || error.code !== 'RESPONSE_TOO_LARGE' || signal?.aborted) throw error
+      return this.transferCall('dsh/toolCall', params, signal)
+    }
   }
 
   async listWorkspaces(
     backend?: AcpAgentBackend,
     signal?: AbortSignal,
   ): Promise<Array<{ path: string; title?: string; sessionCount?: number }>> {
+    const strict = backend !== undefined && STRICT_CATALOG_BACKENDS.has(backend)
     const result = await this.call('dsh/workspaceList', {
       ...(backend === undefined ? {} : { backend }),
     }, signal).catch(error => {
-      if (backend === 'pi' || backend === 'claude' || backend === 'hermes' || backend === 'kimi') throw error
+      if (strict) throw error
       return []
     })
-    if ((backend === 'pi' || backend === 'claude' || backend === 'hermes' || backend === 'kimi') && !Array.isArray(result)) {
+    if (strict && !Array.isArray(result)) {
       throw new RemoteGatewayError('INVALID_RESPONSE', 'ACP workspace catalog is invalid.')
     }
     return Array.isArray(result) ? result as Array<{ path: string; title?: string; sessionCount?: number }> : []
@@ -219,15 +250,16 @@ export class AgentAcpClient {
     limit?: number,
     signal?: AbortSignal,
   ): Promise<Array<{ conversationId: string; title: string; createdAt: number; updatedAt: number }>> {
+    const strict = backend !== undefined && STRICT_CATALOG_BACKENDS.has(backend)
     const result = await this.call('dsh/sessionList', {
       path,
       ...(backend === undefined ? {} : { backend }),
       ...(limit === undefined ? {} : { limit }),
     }, signal).catch(error => {
-      if (backend === 'pi' || backend === 'claude' || backend === 'hermes' || backend === 'kimi') throw error
+      if (strict) throw error
       return { items: [] }
     })
-    if ((backend === 'pi' || backend === 'claude' || backend === 'hermes' || backend === 'kimi') && (!isRecord(result) || !Array.isArray(result.items))) {
+    if (strict && (!isRecord(result) || !Array.isArray(result.items))) {
       throw new RemoteGatewayError('INVALID_RESPONSE', 'ACP session catalog is invalid.')
     }
     return isRecord(result) && Array.isArray(result.items) ? result.items as Array<{
@@ -251,17 +283,29 @@ export class AgentAcpClient {
     sessionId: string,
     backend?: AcpAgentBackend,
     signal?: AbortSignal,
+    options?: { beforeSeq?: number; maxMessages?: number },
   ): Promise<{
     events: unknown[]
     permissionPreset?: string
+    models?: AcpSessionModels
     modes?: AcpSessionModes
     commands?: AcpAvailableCommand[]
     running?: boolean
+    hasMore?: boolean
+    oldestSeq?: number
   }> {
-    const strictHistoryBackend = backend === 'pi' || backend === 'claude' || backend === 'opencode' || backend === 'hermes' || backend === 'kimi' || backend === 'antigravity'
+    // Legacy callers and Cursor can connect to Hosts without a history reader.
+    const strictHistoryBackend = backend !== undefined && backend !== 'cursor'
+    const pageParams = this.supportsHistoryPagination?.() && options
+      ? {
+          ...(typeof options.beforeSeq === 'number' ? { beforeSeq: options.beforeSeq } : {}),
+          ...(typeof options.maxMessages === 'number' ? { maxMessages: options.maxMessages } : {}),
+        }
+      : {}
     const result = await this.transferCall('dsh/sessionHistory', {
       sessionId,
       ...(backend === undefined ? {} : { backend }),
+      ...pageParams,
     }, signal).catch(error => {
       if (strictHistoryBackend) throw error
       return { events: [] }
@@ -273,6 +317,15 @@ export class AgentAcpClient {
     const events = Array.isArray(result.events) ? result.events : []
     const permissionPreset = typeof result.permissionPreset === 'string' ? result.permissionPreset : undefined
     const running = typeof result.running === 'boolean' ? result.running : undefined
+    const hasMore = typeof result.hasMore === 'boolean' ? result.hasMore : undefined
+    const oldestSeq = typeof result.oldestSeq === 'number' && Number.isSafeInteger(result.oldestSeq) && result.oldestSeq >= 0
+      ? result.oldestSeq
+      : undefined
+    const models = isRecord(result.models) && isRecord(result.models.current)
+      && typeof result.models.current.model === 'string' && typeof result.models.current.provider === 'string'
+      && (backend === undefined || result.models.current.provider === backend) && Array.isArray(result.models.groups)
+      ? result.models as unknown as AcpSessionModels
+      : undefined
     const modes = isRecord(result.modes) && Array.isArray(result.modes.availableModes)
       ? {
           ...(typeof result.modes.currentModeId === 'string' ? { currentModeId: result.modes.currentModeId } : {}),
@@ -297,9 +350,12 @@ export class AgentAcpClient {
     return {
       events,
       ...(permissionPreset ? { permissionPreset } : {}),
+      ...(models ? { models } : {}),
       ...(modes ? { modes } : {}),
       ...(commands ? { commands } : {}),
       ...(running !== undefined ? { running } : {}),
+      ...(hasMore !== undefined ? { hasMore } : {}),
+      ...(oldestSeq !== undefined ? { oldestSeq } : {}),
     }
   }
 
@@ -365,11 +421,13 @@ export class AgentAcpClient {
       signal?.removeEventListener('abort', onAbort)
       return true
     }
+    const receive = imageFrameReceiver('acp')
     unsubscribe = this.core.onEvent(event => {
       if (event.event === 'agent.acp.frame' && isRecord(event.data)) {
         const data = event.data as unknown as AgentAcpFrameData
-        if (tool ? data.streamId !== streamId : !frameMatchesSubscription(data, streamId, sessionId)) return
-        onFrame(data)
+        if (!isRecord(data.frame) || (tool ? data.streamId !== streamId : !frameMatchesSubscription(data, streamId, sessionId))) return
+        const complete = receive(data)
+        if (complete) onFrame(complete)
       }
       if (event.event === 'agent.acp.stream.closed' && isRecord(event.data) && event.data.streamId === streamId) {
         if (!markClosed()) return
@@ -478,10 +536,14 @@ export class AgentAcpClient {
       const chunks: Uint8Array[] = []
       for (let index = 0; index < commit.totalChunks; index += 1) {
         const part = await this.core.rpc('agent.acp.transfer.read', { transferId, index }, signal) as AgentAcpTransferReadResult
-        if (part.transferId !== transferId || part.index !== index || typeof part.data !== 'string' || part.data.length > Math.ceil(AGENT_ACP_TRANSFER_CHUNK_BYTES / 3) * 4) throw new RemoteGatewayError('INVALID_RESPONSE', 'Invalid ACP transfer chunk.')
+        if (part.transferId !== transferId || part.index !== index || typeof part.data !== 'string'
+          || part.data.length > Math.ceil(AGENT_ACP_TRANSFER_CHUNK_BYTES / 3) * 4
+          || !isImageBase64(part.data) || !CANONICAL_TAIL.test(part.data.slice(-4))) {
+          throw new RemoteGatewayError('INVALID_RESPONSE', 'Invalid ACP transfer chunk.')
+        }
         const chunk = canonicalBase64ToBytes(part.data)
         const expected = Math.min(AGENT_ACP_TRANSFER_CHUNK_BYTES, commit.totalBytes - index * AGENT_ACP_TRANSFER_CHUNK_BYTES)
-        if (chunk.length !== expected || bytesToCanonicalBase64(chunk) !== part.data) throw new RemoteGatewayError('INVALID_RESPONSE', 'Invalid ACP transfer chunk size or encoding.')
+        if (chunk.length !== expected) throw new RemoteGatewayError('INVALID_RESPONSE', 'Invalid ACP transfer chunk size or encoding.')
         chunks.push(chunk)
       }
       const bytes = concat(chunks, commit.totalBytes)
@@ -494,7 +556,8 @@ export class AgentAcpClient {
 
 function rpcTimeoutForMethod(method: string): number | undefined {
   if (method === 'session/prompt') return ACP_PROMPT_RPC_TIMEOUT_MS
-  if (method === 'dsh/sessionHistory' || method === 'session/load') return ACP_HISTORY_RPC_TIMEOUT_MS
+  if (['dsh/sessionHistory', 'session/load', 'dsh/sessionModels', 'dsh/sessionModes'].includes(method)) return ACP_HISTORY_RPC_TIMEOUT_MS
+  if (['dsh/selectModel', 'dsh/selectPermission', 'session/set_mode', 'session/fork'].includes(method)) return ACP_RELOAD_MUTATION_RPC_TIMEOUT_MS
   return undefined
 }
 
@@ -534,10 +597,14 @@ function concat(chunks: readonly Uint8Array[], totalBytes: number): Uint8Array {
   return output
 }
 
+const CANONICAL_TAIL = /^(?:[A-Za-z0-9+/]{4}|[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)$/
+
 function bytesToCanonicalBase64(bytes: Uint8Array): string {
-  let binary = ''
-  for (const value of bytes) binary += String.fromCharCode(value)
-  return btoa(binary)
+  const parts: string[] = []
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+    parts.push(String.fromCharCode(...bytes.subarray(offset, offset + 0x8000)))
+  }
+  return btoa(parts.join(''))
 }
 
 function canonicalBase64ToBytes(value: string): Uint8Array {

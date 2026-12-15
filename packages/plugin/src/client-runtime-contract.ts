@@ -1,12 +1,13 @@
 import type { ControlResult } from './control-result.js'
-import { RemoteClientCore } from '@dsh-remote/client-core'
-import type { AcpAuthDiagnostic, CodexAppFrameData, CodexAppStreamClosedData, RemoteWorkspaceTypeDescription } from '@dsh-remote/protocol'
-import type { RtcConnectionDiagnostics, RtcIceServer } from '@dsh-remote/webrtc'
-import { AdaptiveTransport, stunOnlyIceServers } from '@dsh-remote/webrtc'
+import { RemoteClientCore } from '@ds-harness-remote/client-core'
+import type { AcpAuthDiagnostic, CodexAppFrameData, CodexAppStreamClosedData, RemoteWorkspaceTypeDescription } from '@ds-harness-remote/protocol'
+import type { RtcConnectionDiagnostics, RtcIceServer } from '@ds-harness-remote/webrtc'
+import { AdaptiveTransport, stunOnlyIceServers } from '@ds-harness-remote/webrtc'
 import type { ResolvedConfig } from './config.js'
 import type { TrustedPeer } from './identity-store.js'
-import type { AccountVerification, AuthorizedPeerDevice, ServerHostDevice } from './server-api.js'
+import type { AccountVerification, AuthorizedPeerDevice, OwnedRoleSource, ServerHostDevice } from './server-api.js'
 import { AccountTwoFactorRequired } from './account-two-factor-required.js'
+import { SafeCodedError } from './safe-error.js'
 
 export interface ConnectedRemote {
   client: RemoteClientCore
@@ -14,15 +15,19 @@ export interface ConnectedRemote {
   transport: AdaptiveTransport
   features: RemoteHostFeatures
   progressRunId: number
+  gatewayBaseUrl?: string
+  parallelConnections?: boolean
   clientVersion?: string
   harnessVersion?: string
 }
 
 export interface RemoteHostFeatures {
+  dshWebService?: boolean
   memberRelayUpload?: boolean
   binaryUpload?: boolean
+  binaryWorkspaceDownload?: boolean
+  largeWorkspaceDownloadChunks?: boolean
   commandList: boolean
-  fileViewer: boolean
   terminal: boolean
   remoteGateway: boolean
   sessionFormat?: 3
@@ -36,6 +41,8 @@ export interface RemoteHostFeatures {
   kimi?: boolean
   acpModelLoadsSession?: boolean
   acpOpencodeArchive?: boolean
+  acpSessionTools?: boolean
+  acpHistoryPage?: boolean
   workspaceTypes?: readonly RemoteWorkspaceTypeDescription[]
   pluginRoute: boolean
 }
@@ -158,10 +165,11 @@ export interface HostAuthorizationControl {
     capabilities: Record<string, unknown>
   }>
   hasStoredAuthorization?(): Promise<boolean>
+  hasUsableStoredAuthorization?(): Promise<boolean>
   reconnectHost(): void
   clearHostAuthorization(): Promise<void>
   localHarnessVersion?(): string | undefined
-  authorizeHostAsOwned(accessToken: string, account?: string): Promise<unknown>
+  authorizeHostAsOwned(accessToken: string, account?: string, source?: OwnedRoleSource): Promise<unknown>
   authorizeHostWithAccount(email: string, password: string, verification?: AccountVerification): Promise<unknown>
   authorizeHostWithCode(code: string): Promise<unknown>
   codexStatus?(): { available: boolean }
@@ -175,8 +183,8 @@ export interface HostAuthorizationControl {
   codexCloseStream?(input: unknown): Promise<unknown>
 }
 
-export class ClientModeError extends Error {
-  constructor(readonly code: string, message: string, readonly retryable = false) { super(message) }
+export class ClientModeError extends SafeCodedError {
+  constructor(code: string, message: string, readonly retryable = false) { super(code, message) }
 }
 
 export class UploadSizeError extends ClientModeError {
@@ -202,15 +210,80 @@ export function websocketUrl(baseUrl: string): string {
 export function webrtcDiagnosticsLogFields(diagnostics: RtcConnectionDiagnostics | undefined): Record<string, unknown> {
   if (diagnostics === undefined) return {}
   return {
-    rtcConnectionState: diagnostics.connectionState,
-    rtcIceConnectionState: diagnostics.iceConnectionState,
-    rtcIceGatheringState: diagnostics.iceGatheringState,
-    rtcLocalCandidates: diagnostics.localCandidates,
-    rtcRemoteCandidates: diagnostics.remoteCandidates,
-    rtcCandidatePairs: diagnostics.candidatePairs,
-    rtcFilteredLocalCandidates: diagnostics.filteredLocalCandidates,
-    rtcFilteredCandidatePairs: diagnostics.filteredCandidatePairs,
-    ...(diagnostics.selectedPath === undefined ? {} : { rtcSelectedPath: diagnostics.selectedPath }),
+    rtcConnectionState: safeRtcState(diagnostics.connectionState),
+    rtcIceConnectionState: safeRtcState(diagnostics.iceConnectionState),
+    rtcIceGatheringState: safeRtcState(diagnostics.iceGatheringState),
+    rtcLocalCandidates: safeCandidateTelemetry(diagnostics.localCandidates),
+    rtcRemoteCandidates: safeCandidateTelemetry(diagnostics.remoteCandidates),
+    rtcCandidatePairs: safeCandidatePairTelemetry(diagnostics.candidatePairs),
+    rtcFilteredLocalCandidates: safeCandidateTelemetry(diagnostics.filteredLocalCandidates),
+    rtcFilteredCandidatePairs: safeCandidateTelemetry(diagnostics.filteredCandidatePairs),
+    ...(diagnostics.selectedPath === undefined ? {} : { rtcSelectedPath: safeRtcSelectedPath(diagnostics.selectedPath) }),
+  }
+}
+
+function safeRtcState(value: string): string {
+  return safeRtcText(value, ['new', 'connecting', 'connected', 'disconnected', 'failed', 'closed', 'checking', 'completed', 'gathering', 'complete']) ?? 'unknown'
+}
+
+function safeRtcText(value: unknown, allowed: readonly string[]): string | undefined {
+  return typeof value === 'string' && allowed.includes(value) ? value : undefined
+}
+
+function safeRtcProtocol(value: unknown): string | undefined {
+  return typeof value === 'string' ? safeRtcText(value.toLowerCase(), ['udp', 'tcp', 'tls']) : undefined
+}
+
+function safeRtcCount(value: number): number {
+  return Number.isSafeInteger(value) && value >= 0 ? value : 0
+}
+
+function safeRtcCountMap(value: object, allowed: readonly string[]): Record<string, number> {
+  return Object.fromEntries(Object.entries(value)
+    .filter(([key, count]) => allowed.includes(key) && Number.isSafeInteger(count) && count >= 0))
+}
+
+function safeCandidateTelemetry(value: RtcConnectionDiagnostics['localCandidates']): Record<string, unknown> {
+  return {
+    total: safeRtcCount(value.total),
+    byType: safeRtcCountMap(value.byType, ['host', 'srflx', 'prflx', 'relay', 'unknown']),
+    byFamily: safeRtcCountMap(value.byFamily, ['ipv4', 'ipv6', 'unknown']),
+    byScope: safeRtcCountMap(value.byScope, ['private', 'public', 'loopback', 'link-local', 'cgnat', 'reserved', 'unknown']),
+    byProtocol: safeRtcCountMap(value.byProtocol, ['udp', 'tcp', 'tls', 'unknown']),
+  }
+}
+
+function safeCandidatePairTelemetry(value: RtcConnectionDiagnostics['candidatePairs']): Record<string, unknown> {
+  return {
+    total: safeRtcCount(value.total),
+    nominated: safeRtcCount(value.nominated),
+    selected: safeRtcCount(value.selected),
+    byState: safeRtcCountMap(value.byState, ['new', 'checking', 'connected', 'completed', 'disconnected', 'failed', 'closed', 'frozen', 'waiting', 'in-progress', 'succeeded', 'selected', 'unknown']),
+    byLocalType: safeRtcCountMap(value.byLocalType, ['host', 'srflx', 'prflx', 'relay', 'unknown']),
+    byRemoteType: safeRtcCountMap(value.byRemoteType, ['host', 'srflx', 'prflx', 'relay', 'unknown']),
+    byLocalFamily: safeRtcCountMap(value.byLocalFamily, ['ipv4', 'ipv6', 'unknown']),
+    byRemoteFamily: safeRtcCountMap(value.byRemoteFamily, ['ipv4', 'ipv6', 'unknown']),
+    byLocalScope: safeRtcCountMap(value.byLocalScope, ['private', 'public', 'loopback', 'link-local', 'cgnat', 'reserved', 'unknown']),
+    byRemoteScope: safeRtcCountMap(value.byRemoteScope, ['private', 'public', 'loopback', 'link-local', 'cgnat', 'reserved', 'unknown']),
+  }
+}
+
+function safeRtcSelectedPath(path: NonNullable<RtcConnectionDiagnostics['selectedPath']>): Record<string, unknown> {
+  const safeNumber = (value: number | undefined): number | undefined =>
+    value !== undefined && Number.isFinite(value) && value >= 0 ? value : undefined
+  const protocol = safeRtcProtocol(path.protocol)
+  const relayProtocol = safeRtcProtocol(path.relayProtocol)
+  return {
+    ...(safeRtcText(path.transport, ['lan', 'p2p', 'turn']) === undefined ? {} : { transport: path.transport }),
+    ...(safeRtcText(path.mode, ['LAN', 'P2P', 'TURN']) === undefined ? {} : { mode: path.mode }),
+    ...(safeRtcText(path.localCandidateType, ['host', 'srflx', 'prflx', 'relay']) === undefined ? {} : { localCandidateType: path.localCandidateType }),
+    ...(safeRtcText(path.remoteCandidateType, ['host', 'srflx', 'prflx', 'relay']) === undefined ? {} : { remoteCandidateType: path.remoteCandidateType }),
+    ...(safeRtcText(path.localAddressScope, ['private', 'public', 'loopback', 'link-local', 'cgnat', 'reserved', 'unknown']) === undefined ? {} : { localAddressScope: path.localAddressScope }),
+    ...(safeRtcText(path.remoteAddressScope, ['private', 'public', 'loopback', 'link-local', 'cgnat', 'reserved', 'unknown']) === undefined ? {} : { remoteAddressScope: path.remoteAddressScope }),
+    ...(protocol === undefined ? {} : { protocol }),
+    ...(relayProtocol === undefined ? {} : { relayProtocol }),
+    ...(safeNumber(path.currentRoundTripTimeMs) === undefined ? {} : { currentRoundTripTimeMs: path.currentRoundTripTimeMs }),
+    ...(safeNumber(path.availableOutgoingBitrate) === undefined ? {} : { availableOutgoingBitrate: path.availableOutgoingBitrate }),
   }
 }
 
@@ -288,10 +361,10 @@ export async function waitForCodexFrames(stream: CodexLoopbackStream, signal?: A
   })
 }
 
-export function diagnosticReason(error: Error): string {
-  const code = 'code' in error && typeof error.code === 'string' ? error.code : undefined
-  const message = error.message.replace(/[\r\n\t]+/g, ' ').slice(0, 240)
-  return code === undefined ? message : `${code}: ${message}`
+export function rtcFailureCode(error: Error): string {
+  const code = 'code' in error ? error.code : undefined
+  return typeof code === 'string' && /^RTC_(?:FAILED|UNAVAILABLE|CLOSED|ABORTED|INVALID_STATE|CONNECT_TIMEOUT|SEND_TIMEOUT)$/.test(code)
+    ? code : 'RTC_FAILED'
 }
 
 export function preferredTransportsForAttempt(attempt: TransportAttempt): Array<'lan' | 'p2p' | 'turn' | 'relay'> {

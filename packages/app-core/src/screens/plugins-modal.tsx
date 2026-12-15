@@ -3,6 +3,7 @@ import {
   ActivityIndicator,
   Image,
   Modal,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -16,7 +17,7 @@ import { ArrowLeft, Check, ChevronRight, Copy, Download, Puzzle, RefreshCw, Smar
 import { SvgXml } from 'react-native-svg'
 import * as Clipboard from 'expo-clipboard'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
-import type { HarnessSettingsNamespace, HarnessSettingsPathOp } from '@dsh-remote/client-core'
+import type { HarnessSettingsNamespace, HarnessSettingsPathOp } from '@ds-harness-remote/client-core'
 import { strings } from '../locales/i18n'
 import {
   loadPluginInventory,
@@ -31,7 +32,8 @@ import {
 } from '../services/plugin-inventory'
 import { sessionToolsError } from './session-tools-error'
 import { floatingShadow, radius, spacing, type } from '../ui/theme'
-import { androidRipple, continuousRadius, monoFontFamily } from '../ui/platform-style'
+import { continuousRadius, monoFontFamily } from '../ui/platform-style'
+import { resolveTopInset } from '../ui/responsive'
 import { useTheme, type ThemeColors } from '../ui/theme-context'
 import { useThemedStyles } from '../ui/use-themed-styles'
 
@@ -45,6 +47,7 @@ export function PluginsModal({ visible, onClose }: PluginsModalProps) {
   const { colors } = useTheme()
   const styles = useThemedStyles(createStyles)
   const insets = useSafeAreaInsets()
+  const topInset = resolveTopInset(insets.top)
   const [inventory, setInventory] = useState<PluginInventory>()
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string>()
@@ -193,7 +196,7 @@ export function PluginsModal({ visible, onClose }: PluginsModalProps) {
 
   return (
     <Modal visible={visible} animationType="slide" transparent={false} onRequestClose={() => bundle === undefined ? onClose() : setSelected(undefined)}>
-      <View style={[styles.container, { paddingTop: insets.top, paddingBottom: insets.bottom }]}>
+      <View style={[styles.container, { paddingTop: Platform.OS === 'ios' && Platform.isPad ? Math.max(topInset, 44) : topInset, paddingBottom: insets.bottom }]}>
         {header}
         {body}
       </View>
@@ -225,7 +228,7 @@ function PluginIcon({ icon, remote }: { icon?: string; remote: boolean }) {
   let glyph
   if (svg !== undefined) glyph = <SvgXml xml={svg} width={26} height={26} />
   else if (icon !== undefined && !icon.startsWith('data:image/svg')) glyph = <Image source={{ uri: icon }} style={styles.iconImage} />
-  else glyph = remote ? <Smartphone size={20} color={colors.primary} /> : <Puzzle size={20} color={colors.primary} />
+  else glyph = remote ? <Smartphone size={20} color={colors.muted} /> : <Puzzle size={20} color={colors.muted} />
   return <View style={styles.icon}>{glyph}</View>
 }
 
@@ -253,7 +256,6 @@ function BundleCard({ bundle, busy, first, onToggle, onOpen }: {
       <Pressable
         accessibilityRole={detail ? undefined : 'button'}
         accessibilityLabel={bundle.title}
-        android_ripple={detail ? undefined : androidRipple(colors)}
         onPress={onOpen}
         disabled={detail}
         style={({ pressed }) => [styles.itemMain, pressed && !detail && styles.pressed]}
@@ -270,7 +272,7 @@ function BundleCard({ bundle, busy, first, onToggle, onOpen }: {
           )}
           {detail && bundle.remoteFeature !== undefined && (
             <View style={styles.featureBox}>
-              <Smartphone size={14} color={colors.primary} />
+              <Smartphone size={14} color={colors.muted} />
               <Text style={styles.featureText}>{bundle.remoteFeature}</Text>
             </View>
           )}
@@ -327,7 +329,7 @@ function InstallHint({ bundle }: { bundle: PluginBundleView }) {
   return (
     <View style={[styles.card, styles.hintCard]}>
       <View style={styles.titleRow}>
-        <Download size={16} color={colors.primary} />
+        <Download size={16} color={colors.muted} />
         <Text style={styles.cardTitle}>{upgrade ? strings.plugins.upgradeTitle : strings.plugins.installTitle}</Text>
       </View>
       <Text style={styles.cardDescription}>
@@ -528,6 +530,7 @@ function SettingsForm({ settings, writable, onSaved }: {
             </View>
             {(field.kind === 'number' || field.kind === 'string' || field.kind === 'string-list') && (
               <TextInput
+                selectionColor={colors.primary}
                 accessibilityLabel={fieldTitle}
                 value={String(draft[field.key] ?? '')}
                 editable={editable}
@@ -615,7 +618,7 @@ function createStyles(colors: ThemeColors) {
       flexDirection: 'row',
       gap: spacing.xs,
       alignItems: 'flex-start',
-      backgroundColor: colors.primarySoft,
+      backgroundColor: colors.surfaceStrong,
       borderRadius: radius.lg,
       padding: spacing.md,
       marginTop: spacing.xs,
@@ -624,7 +627,7 @@ function createStyles(colors: ThemeColors) {
     metaWarning: { color: colors.warning },
     fieldLabel: { ...type.smallStrong, fontSize: 15, lineHeight: 20, fontWeight: '600', color: colors.ink },
     resetBtn: { alignItems: 'center', paddingVertical: spacing.sm },
-    hintCard: { backgroundColor: colors.primarySoft, borderColor: colors.primarySoft },
+    hintCard: { backgroundColor: colors.surfaceStrong, borderColor: colors.separator },
     copyRow: { gap: 4 },
     codeBox: {
       flexDirection: 'row',
@@ -663,7 +666,7 @@ function createStyles(colors: ThemeColors) {
       width: 42,
       height: 42,
       borderRadius: radius.md,
-      backgroundColor: colors.primarySoft,
+      backgroundColor: colors.surfaceStrong,
       alignItems: 'center',
       justifyContent: 'center',
     },
@@ -675,8 +678,8 @@ function createStyles(colors: ThemeColors) {
       fontSize: 12,
       lineHeight: 16,
       fontWeight: '600',
-      color: colors.primary,
-      backgroundColor: colors.primarySoft,
+      color: colors.muted,
+      backgroundColor: colors.surfaceStrong,
       paddingHorizontal: 8,
       paddingVertical: 2,
       borderRadius: radius.pill,
@@ -715,6 +718,6 @@ function createStyles(colors: ThemeColors) {
       marginTop: spacing.xs,
     },
     saveBtnDisabled: { backgroundColor: colors.disabled },
-    saveBtnText: { ...type.bodyStrong, color: colors.white },
+    saveBtnText: { ...type.bodyStrong, color: colors.onPrimary ?? colors.white },
   })
 }

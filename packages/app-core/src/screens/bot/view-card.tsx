@@ -75,7 +75,7 @@ function ViewNode(props: NodeProps) {
       : resolvedTone === 'good'
         ? colors.success
         : resolvedTone === 'info'
-          ? colors.primary
+          ? colors.muted
           : resolvedTone === 'muted'
             ? colors.muted
             : colors.ink
@@ -106,7 +106,7 @@ function ViewNode(props: NodeProps) {
     case 'progress': {
       const percent = node.percent !== undefined ? Number(value(node.percent)) : Number(value(node.max)) > 0 ? Number(value(node.value)) / Number(value(node.max)) * 100 : 0
       const bounded = Number.isFinite(percent) ? Math.max(0, Math.min(100, percent)) : 0
-      const barColor = resolvedTone === 'bad' || resolvedTone === 'warn' || resolvedTone === 'good' ? tone : colors.primary
+      const barColor = resolvedTone === 'bad' || resolvedTone === 'warn' || resolvedTone === 'good' ? tone : colors.muted
       return (
         <View style={{ gap: 6 }} accessibilityRole="progressbar" accessibilityValue={{ min: 0, max: 100, now: bounded }}>
           <Text style={styles.body}>{text(node.label)} · {Math.round(bounded)}%{node.valueLabel ? ` · ${display(node.valueLabel)}` : ''}</Text>
@@ -168,6 +168,7 @@ function ViewNode(props: NodeProps) {
           <View style={styles.field} key={i}>
             <Text style={styles.body}>{text(field.label)}</Text>
             <TextInput
+              selectionColor={colors.primary}
               accessibilityLabel={text(field.label)}
               placeholder={text(field.placeholder)}
               placeholderTextColor={colors.muted}
@@ -208,7 +209,7 @@ function NumberInput({ node, value, change }: { node: BotObject; value: unknown;
   return <View style={styles.field}>
     <Text style={styles.body}>{label}{node.unit ? ` (${text(node.unit)})` : ''}</Text>
     <View style={styles.row}><IconButton label={`${s.bots.decrease}: ${label}`} icon={Minus} disabled={min !== undefined && number <= min} onPress={() => increment(-1)} />
-      <TextInput accessibilityLabel={label} style={[styles.input, styles.grow]} keyboardType="numbers-and-punctuation" value={draft} maxLength={40} onChangeText={text => { setDraft(text); change(text.trim() ? Number(text) : NaN) }} />
+      <TextInput selectionColor={colors.primary} accessibilityLabel={label} style={[styles.input, styles.grow]} keyboardType="numbers-and-punctuation" value={draft} maxLength={40} onChangeText={text => { setDraft(text); change(text.trim() ? Number(text) : NaN) }} />
       <IconButton label={`${s.bots.increase}: ${label}`} icon={Plus} disabled={max !== undefined && number >= max} onPress={() => increment(1)} />
     </View>
     {node.type === 'slider' && min !== undefined && max !== undefined && max > min && <LocalSlider label={label} min={min} max={max} step={step} value={Number.isFinite(number) ? number : min} change={update} />}

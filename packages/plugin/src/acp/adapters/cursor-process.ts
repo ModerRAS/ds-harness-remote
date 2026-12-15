@@ -1,30 +1,25 @@
-import type { AcpAuthDiagnostic, AcpAuthMethod, AcpAvailableCommand } from '@dsh-remote/protocol'
+import type { AcpAuthDiagnostic, AcpAuthMethod, AcpAvailableCommand, AcpSessionModes } from '@ds-harness-remote/protocol'
 import {
   buildAuthDiagnosticFromMetadata,
-  detectUpstreamAuthFailure,
   parseAvailableCommands,
   parseInitializeMetadata,
   type AcpInitializeMetadata,
 } from './auth-diagnostics.js'
 import { AcpSessionModelState } from './session-models.js'
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
-import { spawnCommand } from '../windows-spawn.js'
+import { canSignalChild, isPromiseLike, spawnCommandAsync } from '../windows-spawn.js'
 import { Buffer } from 'node:buffer'
+import { AcpStdioJsonRpcChannel } from './stdio-jsonrpc.js'
 import type { SafeLogger } from '../../logging.js'
+import { ACP_HISTORY_LOAD_TIMEOUT_MS } from '../history-events.js'
 import { PLUGIN_VERSION } from '../../version.js'
 
 const ACP_REQUEST_TIMEOUT_MS = 60_000
 /** Full agent turns (tools + streaming) routinely exceed the short RPC budget. */
 const ACP_PROMPT_TIMEOUT_MS = 10 * 60_000
 const ACP_START_TIMEOUT_MS = 20_000
-const MAX_ACP_LINE_BYTES = 288 * 1024 * 1024
+const MAX_SESSION_COMMANDS = 128
 const MAX_STDERR_CAPTURE_BYTES = 4 * 1024
-
-interface PendingRequest {
-  resolve: (value: unknown) => void
-  reject: (error: Error) => void
-  timer: ReturnType<typeof setTimeout>
-}
 
 export interface CursorAcpNotification {
   kind: 'notification'
@@ -42,7 +37,7 @@ export interface CursorAcpRequest {
 export type CursorAcpInbound = CursorAcpNotification | CursorAcpRequest
 export type CursorAcpInboundHandler = (message: CursorAcpInbound) => void
 export type CursorAcpUnavailableHandler = (code: string) => void
-export type SpawnCursorAcp = (binary: string) => ChildProcessWithoutNullStreams
+export type SpawnCursorAcp = (binary: string, signal?: AbortSignal) => ChildProcessWithoutNullStreams | Promise<ChildProcessWithoutNullStreams>
 
 /** Backends that reuse this stdio client and must keep their own failure vocabulary. */
 export type AcpAdapterBackend = string
@@ -55,6 +50,11 @@ export const ADAPTER_LABELS: Readonly<Record<string, string>> = Object.freeze({
   kimi: 'Kimi',
   antigravity: 'Antigravity',
 })
+
+export interface AcpSessionRetentionOptions {
+  isSessionPinned?: (id: string) => boolean
+  hasOpenStream?: (id: string) => boolean
+}
 
 export interface CursorAcpOptions {
   modelBackend?: string
@@ -70,11 +70,23 @@ export interface CursorAcpOptions {
   authenticationMethod?: string | null
 }
 
+export interface AcpHistoryMetadata {
+  models?: unknown
+  modes?: AcpSessionModes
+  commands?: AcpAvailableCommand[]
+}
+
 export interface CursorAcpLike {
+  isSessionLoaded?(sessionId: string): boolean
+  sessionLoadToken?(sessionId: string): object | undefined
+  lastHistoryMetadata?(sessionId: string): AcpHistoryMetadata | undefined
+  invalidateHistoryMetadata?(sessionId: string): void
   start(): Promise<void>
   isReady(): boolean
   /** Optional Host-local preparation; never a Cursor ACP wire method. */
   prewarmSession?(cwd: string): void
+  /** Optional Host-local warm idle reader for faster history loading. */
+  prewarmHistory?(): void
   diagnostics?(): AcpAuthDiagnostic
   capabilities?(): AcpInitializeMetadata['agentCapabilities']
   authMethods?(): AcpAuthMethod[]
@@ -105,18 +117,35 @@ export class CursorAcpError extends Error {
  */
 export class CursorAcpClient implements CursorAcpLike {
   private process?: ChildProcessWithoutNullStreams
-  private nextId = 1
-  private readonly pending = new Map<string | number, PendingRequest>()
   private readonly inboundHandlers = new Set<CursorAcpInboundHandler>()
   private readonly unavailableHandlers = new Set<CursorAcpUnavailableHandler>()
-  private stdoutBuffer: Buffer<ArrayBufferLike> = Buffer.alloc(0)
   private stderrBytes = 0
   private ready = false
   private closed = false
   private failureNotified = false
   private startPromise?: Promise<void>
+  private closePromise?: Promise<void>
+  private readonly startupAbort = new AbortController()
   private readonly modelStates = new Map<string, AcpSessionModelState>()
   private readonly modelBusy = new Set<string>()
+  protected isSessionBusy(sessionId: string): boolean {
+    return this.modelBusy.has(sessionId)
+  }
+
+  protected evictSessionState(sessionId: string): void {
+    this.modelStates.delete(sessionId)
+    this.sessionCommands.delete(sessionId)
+  }
+
+  protected sessionMetadata(sessionId: string) {
+    const state = this.modelStates.get(sessionId)
+    return {
+      models: state?.catalog(),
+      modes: state?.modesCatalog(),
+      commands: this.sessionCommands.get(sessionId),
+    }
+  }
+
   private readonly sessionCommands = new Map<string, AcpAvailableCommand[]>()
   private initMetadata?: AcpInitializeMetadata
   private lastAuthDiagnostic?: AcpAuthDiagnostic
@@ -125,6 +154,18 @@ export class CursorAcpClient implements CursorAcpLike {
   private get backend(): AcpAdapterBackend { return this.options.backend ?? 'cursor' }
   private get adapterLabel(): string { return ADAPTER_LABELS[this.backend] ?? this.backend }
   private code(suffix: string): string { return `${this.backend.toUpperCase()}_${suffix}` }
+
+  private readonly rpc = new AcpStdioJsonRpcChannel({
+    getBackend: () => this.backend,
+    getLabel: () => this.adapterLabel,
+    createError: (code, message, options) => new CursorAcpError(code, message, options),
+    errorCode: suffix => this.code(suffix),
+    getProcess: () => this.process,
+    getAuthMethods: () => this.initMetadata?.authMethods,
+    onAuthDiagnostic: diagnostic => { this.lastAuthDiagnostic = diagnostic },
+    onInbound: inbound => this.handleInbound(inbound),
+    onProtocolFailure: (code, cause) => this.handleProcessFailure(code, cause),
+  })
 
   diagnostics(): AcpAuthDiagnostic {
     return buildAuthDiagnosticFromMetadata(this.backend, this.initMetadata, this.lastAuthDiagnostic, this.ready)
@@ -141,12 +182,12 @@ export class CursorAcpClient implements CursorAcpLike {
   constructor(
     private readonly binary: string,
     private readonly logger?: SafeLogger,
-    private readonly spawnAcp: SpawnCursorAcp = binary => spawnCommand(binary, options.args ?? ['acp'], {
+    private readonly spawnAcp: SpawnCursorAcp = (binary, signal) => spawnCommandAsync(binary, options.args ?? ['acp'], {
       cwd: options.cwd,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
       env: process.env,
-    }),
+    }, signal ? { signal } : {}),
     private readonly options: CursorAcpOptions = {},
   ) {}
 
@@ -210,7 +251,8 @@ export class CursorAcpClient implements CursorAcpLike {
       return {}
     }
     const budget = timeoutMs
-      ?? (method === 'session/prompt' ? ACP_PROMPT_TIMEOUT_MS : ACP_REQUEST_TIMEOUT_MS)
+      ?? (method === 'session/prompt' ? ACP_PROMPT_TIMEOUT_MS
+        : method === 'session/load' ? ACP_HISTORY_LOAD_TIMEOUT_MS : ACP_REQUEST_TIMEOUT_MS)
     const provisionalLoad = Boolean(backend && method === 'session/load' && id && !this.modelStates.has(id))
     if (provisionalLoad && backend && id) {
       this.modelStates.set(id, new AcpSessionModelState(backend))
@@ -237,11 +279,11 @@ export class CursorAcpClient implements CursorAcpLike {
   }
 
   async respond(id: string | number, result: unknown): Promise<void> {
-    this.write({ jsonrpc: '2.0', id, result })
+    this.rpc.write({ jsonrpc: '2.0', id, result })
   }
 
   async respondError(id: string | number, code: number, message: string): Promise<void> {
-    this.write({ jsonrpc: '2.0', id, error: { code, message } })
+    this.rpc.write({ jsonrpc: '2.0', id, error: { code, message } })
   }
 
   onInbound(handler: CursorAcpInboundHandler): () => void {
@@ -254,27 +296,37 @@ export class CursorAcpClient implements CursorAcpLike {
     return () => this.unavailableHandlers.delete(handler)
   }
 
-  async close(): Promise<void> {
-    if (this.closed) return
+  close(): Promise<void> {
+    return this.closePromise ??= this.closeInternal()
+  }
+
+  private async closeInternal(): Promise<void> {
     this.closed = true
+    this.startupAbort.abort()
     this.ready = false
     this.modelStates.clear()
-    this.failPending(new CursorAcpError(this.code('CLOSED'), `${this.adapterLabel} ACP was closed.`))
+    this.sessionCommands.clear()
+    this.rpc.failPending(new CursorAcpError(this.code('CLOSED'), `${this.adapterLabel} ACP was closed.`))
+    const inFlightStart = this.startPromise
     const child = this.process
     this.process = undefined
-    if (child === undefined || child.exitCode !== null || child.killed) return
-    await new Promise<void>(resolve => {
-      const timer = setTimeout(() => {
-        child.kill('SIGKILL')
-        resolve()
-      }, 2_000)
-      timer.unref?.()
-      child.once('exit', () => {
-        clearTimeout(timer)
-        resolve()
-      })
-      child.kill('SIGTERM')
-    })
+    const childExit = !canSignalChild(child)
+      ? Promise.resolve()
+      : new Promise<void>(resolve => {
+          const timer = setTimeout(() => {
+            if (canSignalChild(child)) {
+              try { child.kill('SIGKILL') } catch { /* ignore already exited */ }
+            }
+            resolve()
+          }, 2_000)
+          timer.unref?.()
+          child.once('exit', () => {
+            clearTimeout(timer)
+            resolve()
+          })
+          try { child.kill('SIGTERM') } catch { clearTimeout(timer); resolve() }
+        })
+    await Promise.all([childExit, inFlightStart?.catch(() => undefined)])
   }
 
   private async startOnce(): Promise<void> {
@@ -284,17 +336,28 @@ export class CursorAcpClient implements CursorAcpLike {
     this.failureNotified = false
     let child: ChildProcessWithoutNullStreams
     try {
-      child = this.spawnAcp(this.binary)
+      const maybeChild = this.spawnAcp(this.binary, this.startupAbort.signal)
+      child = isPromiseLike(maybeChild) ? await maybeChild : maybeChild
     } catch (error) {
+      if (this.closed || this.startupAbort.signal.aborted) {
+        throw new CursorAcpError(this.code('CLOSED'), `${this.adapterLabel} ACP was closed.`)
+      }
       const cause = error instanceof Error ? error : new Error(String(error))
       this.handleProcessFailure(this.code('BINARY_UNAVAILABLE'), cause)
       throw new CursorAcpError(this.code('BINARY_UNAVAILABLE'), `${this.adapterLabel} ACP communication failed.`, { cause })
     }
+    if (this.closed || this.startupAbort.signal.aborted) {
+      child.on('error', () => undefined)
+      if (canSignalChild(child)) {
+        try { child.kill('SIGTERM') } catch { /* ignore already exited */ }
+      }
+      throw new CursorAcpError(this.code('CLOSED'), `${this.adapterLabel} ACP was closed.`)
+    }
     this.process = child
-    this.stdoutBuffer = Buffer.alloc(0)
+    this.rpc.resetBuffer()
     this.stderrBytes = 0
     child.stdout.on('data', chunk => {
-      if (this.process === child) this.consumeStdout(Buffer.from(chunk as Uint8Array))
+      if (this.process === child) this.rpc.consumeStdout(Buffer.from(chunk as Uint8Array))
     })
     child.stderr.on('data', chunk => {
       if (this.process !== child) return
@@ -308,7 +371,8 @@ export class CursorAcpClient implements CursorAcpLike {
       this.process = undefined
       this.ready = false
       this.modelStates.clear()
-      this.failPending(new CursorAcpError(this.code('ACP_EXITED'), `${this.adapterLabel} ACP exited unexpectedly.`))
+      this.sessionCommands.clear()
+      this.rpc.failPending(new CursorAcpError(this.code('ACP_EXITED'), `${this.adapterLabel} ACP exited unexpectedly.`))
       if (!this.closed) {
         this.logger?.warn(`${this.adapterLabel} ACP exited`, {
           code: code ?? 'none',
@@ -343,8 +407,11 @@ export class CursorAcpClient implements CursorAcpLike {
     } catch (error) {
       this.ready = false
       this.modelStates.clear()
+      this.sessionCommands.clear()
       if (this.process === child) this.process = undefined
-      child.kill('SIGTERM')
+      if (canSignalChild(child)) {
+        try { child.kill('SIGTERM') } catch { /* ignore already exited */ }
+      }
       if (error instanceof CursorAcpError) throw error
       throw new CursorAcpError(this.code('INITIALIZE_FAILED'), `${this.adapterLabel} ACP initialization failed.`, { cause: error })
     }
@@ -358,89 +425,24 @@ export class CursorAcpClient implements CursorAcpLike {
   }
 
   private request(method: string, params: unknown, timeoutMs: number): Promise<unknown> {
-    const id = this.nextId++
-    const result = new Promise<unknown>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id)
-        reject(new CursorAcpError(this.code('REQUEST_TIMEOUT'), `${this.adapterLabel} ACP request timed out.`))
-      }, timeoutMs)
-      timer.unref?.()
-      this.pending.set(id, { resolve, reject, timer })
-    })
-    try {
-      this.write({ jsonrpc: '2.0', id, method, params })
-    } catch (error) {
-      const pending = this.takePending(id)
-      pending?.reject(error instanceof Error ? error : new Error('Cursor ACP write failed.'))
-    }
-    return result
+    return this.rpc.request(method, params, timeoutMs)
   }
 
   private write(message: unknown): void {
-    const child = this.process
-    if (child === undefined || child.stdin.destroyed || !child.stdin.writable) {
-      throw new CursorAcpError(this.code('UNAVAILABLE'), `${this.adapterLabel} ACP is not available.`)
-    }
-    child.stdin.write(`${JSON.stringify(message)}\n`)
+    this.rpc.write(message)
   }
 
-  private consumeStdout(chunk: Buffer): void {
-    this.stdoutBuffer = this.stdoutBuffer.length === 0 ? chunk : Buffer.concat([this.stdoutBuffer, chunk])
-    if (this.stdoutBuffer.length > MAX_ACP_LINE_BYTES) {
-      this.handleProcessFailure(
-        this.code('RESPONSE_TOO_LARGE'),
-        new Error(`${this.adapterLabel} ACP emitted an oversized JSONL message.`),
-      )
-      return
-    }
-    let newline = this.stdoutBuffer.indexOf(0x0a)
-    while (newline >= 0) {
-      const line = this.stdoutBuffer.subarray(0, newline)
-      this.stdoutBuffer = this.stdoutBuffer.subarray(newline + 1)
-      if (line.length > 0) this.handleLine(line)
-      newline = this.stdoutBuffer.indexOf(0x0a)
-    }
-  }
-
-  private handleLine(line: Buffer): void {
-    let value: unknown
-    try {
-      value = JSON.parse(line.toString('utf8'))
-    } catch {
-      this.handleProcessFailure(this.code('INVALID_RESPONSE'), new Error(`${this.adapterLabel} ACP emitted invalid JSON.`))
-      return
-    }
-    if (!isRecord(value)) {
-      this.handleProcessFailure(this.code('INVALID_RESPONSE'), new Error(`${this.adapterLabel} ACP emitted an invalid message.`))
-      return
-    }
-    if ((typeof value.id === 'number' || typeof value.id === 'string') && ('result' in value || 'error' in value)) {
-      const pending = this.takePending(value.id)
-      if (pending === undefined) return
-      if ('error' in value && value.error !== undefined) {
-        const authDiagnostic = detectUpstreamAuthFailure(this.backend, value.error, this.initMetadata?.authMethods)
-        if (authDiagnostic) this.lastAuthDiagnostic = authDiagnostic
-        pending.reject(new CursorAcpError(
-          this.code('UPSTREAM_ERROR'),
-          authDiagnostic?.guidance ?? safeUpstreamError(value.error, this.adapterLabel),
-          authDiagnostic ? { authDiagnostic } : undefined,
-        ))
-      } else {
-        pending.resolve(value.result)
-      }
-      return
-    }
-    if (typeof value.method !== 'string' || value.method.length === 0 || value.method.length > 160) return
-    const params = value.params ?? {}
-    // session/update is always a live notification; never treat it as an approval request.
-    const inbound: CursorAcpInbound = value.method !== 'session/update'
-      && (typeof value.id === 'string' || typeof value.id === 'number')
-      ? { kind: 'request', id: value.id, method: value.method, params }
-      : { kind: 'notification', method: value.method, params }
+  private handleInbound(inbound: CursorAcpInbound): void {
+    const params = inbound.params
     if (inbound.kind === 'notification' && inbound.method === 'session/update' && isRecord(params) && typeof params.sessionId === 'string') {
       this.modelStates.get(params.sessionId)?.update(params.update)
       if (isRecord(params.update) && params.update.sessionUpdate === 'available_commands_update') {
+        this.sessionCommands.delete(params.sessionId)
         this.sessionCommands.set(params.sessionId, parseAvailableCommands(params.update))
+        if (this.sessionCommands.size > MAX_SESSION_COMMANDS) {
+          const oldest = this.sessionCommands.keys().next().value
+          if (oldest !== undefined) this.sessionCommands.delete(oldest)
+        }
       }
     }
     for (const handler of this.inboundHandlers) handler(inbound)
@@ -449,10 +451,13 @@ export class CursorAcpClient implements CursorAcpLike {
   private handleProcessFailure(code: string, cause: Error): void {
     this.ready = false
     this.modelStates.clear()
-    this.failPending(new CursorAcpError(code, `${this.adapterLabel} ACP communication failed.`, { cause }))
+    this.sessionCommands.clear()
+    this.rpc.failPending(new CursorAcpError(code, `${this.adapterLabel} ACP communication failed.`, { cause }))
     const child = this.process
     this.process = undefined
-    child?.kill('SIGTERM')
+    if (canSignalChild(child)) {
+      try { child.kill('SIGTERM') } catch { /* ignore already exited */ }
+    }
     this.logger?.warn(`${this.adapterLabel} ACP communication failed`, { code })
     if (!this.closed) this.notifyUnavailable(code)
   }
@@ -462,28 +467,6 @@ export class CursorAcpClient implements CursorAcpLike {
     this.failureNotified = true
     for (const handler of this.unavailableHandlers) handler(code)
   }
-
-  private takePending(id: string | number): PendingRequest | undefined {
-    const pending = this.pending.get(id)
-    if (pending === undefined) return undefined
-    this.pending.delete(id)
-    clearTimeout(pending.timer)
-    return pending
-  }
-
-  private failPending(error: Error): void {
-    for (const id of [...this.pending.keys()]) this.takePending(id)?.reject(error)
-  }
-}
-
-function safeUpstreamError(value: unknown, label = 'Cursor'): string {
-  if (!isRecord(value) || typeof value.message !== 'string') return `${label} ACP rejected the request.`
-  const message = value.message.toLowerCase()
-  if (message.includes('auth') || message.includes('login') || message.includes('api key')) {
-    return `${label} ACP authentication failed.`
-  }
-  if (message.includes('not initialized')) return `${label} ACP is not initialized.`
-  return `${label} ACP rejected the request.`
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

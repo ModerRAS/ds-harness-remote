@@ -5,7 +5,7 @@ import { StyleSheet, Text, View, Pressable } from 'react-native'
 import { strings as s } from '../../locales/i18n'
 import { text, type BotObject } from '../../services/bot-catalog'
 import { NativeMarkdown } from '../../ui/markdown'
-import { radius, spacing, type } from '../../ui/theme'
+import { getUserBubblePalettes, radius, spacing, type } from '../../ui/theme'
 import { useTheme, type ThemeColors } from '../../ui/theme-context'
 import { useThemedStyles } from '../../ui/use-themed-styles'
 import { stackBotReplies } from './replies'
@@ -57,6 +57,7 @@ export function BotReplies({ rows, botOf, mentions, adminId, onDownloadPresented
   const styles = useThemedStyles(createBotStyles)
   const localStyles = useThemedStyles(createReplyStyles)
   const { colors } = useTheme()
+  const userBubblePalette = getUserBubblePalettes(colors).soft
   return (
     <View style={styles.section}>
       {stackBotReplies(rows).map(({ reply, texts }, i) => {
@@ -99,7 +100,7 @@ export function BotReplies({ rows, botOf, mentions, adminId, onDownloadPresented
                 {via !== '' && <BotViaPill platform={via} />}
               </View>}
               <View style={reply.kind === 'user' ? undefined : localStyles.memberBubble}>
-                {texts.map((body, index) => (body ? <MentionBody key={index} body={body} mentions={mentions} /> : null))}
+                {texts.map((body, index) => (body ? <MentionBody key={index} body={body} mentions={mentions} palette={reply.kind === 'user' ? userBubblePalette : undefined} /> : null))}
                 {Array.isArray(reply.presented) && reply.presented.length > 0 && (
                   <View style={localStyles.presentedList}>
                     {(reply.presented as unknown[]).map((rawFile, fileIdx) => {
@@ -118,13 +119,13 @@ export function BotReplies({ rows, botOf, mentions, adminId, onDownloadPresented
                           accessibilityLabel={label}
                           style={({ pressed }) => [localStyles.presentedCard, pressed && { opacity: 0.72 }]}
                         >
-                          <FileText size={16} color={colors.primary} />
+                          <FileText size={16} color={colors.muted} />
                           <View style={{ flex: 1, minWidth: 0 }}>
                             <Text numberOfLines={1} style={[styles.body, { fontWeight: '600' }]}>{label}</Text>
                             {desc !== '' && <Text numberOfLines={2} style={styles.muted}>{desc}</Text>}
                           </View>
                           {downloadable && onDownloadPresented !== undefined && (
-                            <Download size={15} color={colors.primary} />
+                            <Download size={15} color={colors.muted} />
                           )}
                         </Pressable>
                       )
@@ -148,11 +149,11 @@ export function BotReplies({ rows, botOf, mentions, adminId, onDownloadPresented
  * A member's line, with each `@Name` drawn like the web chat: the mentioned member's
  * character followed by their name, inline with the sentence.
  */
-function MentionBody({ body, mentions }: { body: string; mentions?: BotMentionContext }) {
+function MentionBody({ body, mentions, palette }: { body: string; mentions?: BotMentionContext; palette?: ThemeColors }) {
   const styles = useThemedStyles(createBotStyles)
   const localStyles = useThemedStyles(createReplyStyles)
   const spans = mentions ? botMentionSpans(body, mentions.bots, mentions.selfId) : []
-  if (mentions === undefined || spans.length === 0) return <NativeMarkdown text={body} />
+  if (mentions === undefined || spans.length === 0) return <NativeMarkdown text={body} colors={palette} />
   const runs: React.ReactNode[] = []
   let cursor = 0
   spans.forEach((span, index) => {
@@ -188,7 +189,7 @@ const createReplyStyles = (colors: ThemeColors) =>
   StyleSheet.create({
     userBubble: {
       alignSelf: 'flex-end', maxWidth: '90%', padding: spacing.md,
-      borderRadius: radius.lg, backgroundColor: colors.surfaceStrong,
+      borderRadius: radius.lg, backgroundColor: colors.userBubble ?? colors.surfaceStrong,
     },
     memberRow: { flexDirection: 'row', alignItems: 'flex-start', gap: spacing.sm },
     memberAvatar: { width: 26, height: 26, flexShrink: 0 },
@@ -263,6 +264,6 @@ function ReplyCopy({ text }: { text: string }) {
   return <Pressable accessibilityRole="button" accessibilityLabel={copied ? s.messageActions.copied : s.messageActions.copy}
     disabled={!text} hitSlop={8} style={{ minWidth: 32, minHeight: 32, alignItems: 'center', justifyContent: 'center' }}
     onPress={async () => { await Clipboard.setStringAsync(text); setCopied(true) }}>
-    {copied ? <Check size={14} color={colors.primary} /> : <Copy size={14} color={colors.muted} />}
+    {copied ? <Check size={14} color={colors.muted} /> : <Copy size={14} color={colors.muted} />}
   </Pressable>
 }

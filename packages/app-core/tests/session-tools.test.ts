@@ -1,10 +1,13 @@
 import { runScenarios } from '../../../scripts/test-scenarios.mjs'
 import { describe, expect, it, vi } from 'vitest'
-import { RemoteTypertGateway, type AgentAcpClient, type RemoteClientCore } from '@dsh-remote/client-core'
-import type { AgentAcpFrameData } from '@dsh-remote/protocol'
+import { RemoteTypertGateway, type AgentAcpClient, type RemoteClientCore } from '@ds-harness-remote/client-core'
+import type { AgentAcpFrameData } from '@ds-harness-remote/protocol'
 import { sessionPermissions } from '../src/services/session-permissions'
 import type { RemoteSession } from '../src/types'
-import { AcpSessionTools, HarnessSessionTools, OFFICE_PREVIEW_MAX_RESPONSE_BYTES, OFFICE_PREVIEW_TIMEOUT_MS } from '../src/services/session-tools'
+import { AcpSessionTools, HarnessSessionTools, OFFICE_PREVIEW_TIMEOUT_MS } from '../src/services/session-tools'
+
+// A legacy Host on an unknown path allows 20 MiB of PDF plus Base64 and metadata.
+const LEGACY_OFFICE_RESPONSE_BYTES = 4 * Math.ceil(20 * 1024 * 1024 / 3) + 64 * 1024
 
 function setup(value: unknown) {
   const rpc = vi.fn(async (..._args: unknown[]) => ({ ok: true, value }))
@@ -88,7 +91,7 @@ describe('native session tools', () => {
       undefined,
       { maxResponseBytes: 4 * Math.ceil(512 / 3) + 64 * 1024 },
       { timeoutMs: OFFICE_PREVIEW_TIMEOUT_MS },
-      { timeoutMs: OFFICE_PREVIEW_TIMEOUT_MS, maxResponseBytes: OFFICE_PREVIEW_MAX_RESPONSE_BYTES },
+      { timeoutMs: OFFICE_PREVIEW_TIMEOUT_MS, maxResponseBytes: LEGACY_OFFICE_RESPONSE_BYTES },
     ])
   })
 
@@ -127,7 +130,7 @@ describe('native session tools', () => {
             expect(rpc.mock.calls.map(call => call[3])).toEqual([
               { timeoutMs: OFFICE_PREVIEW_TIMEOUT_MS },
               { timeoutMs: OFFICE_PREVIEW_TIMEOUT_MS },
-              { timeoutMs: OFFICE_PREVIEW_TIMEOUT_MS, maxResponseBytes: OFFICE_PREVIEW_MAX_RESPONSE_BYTES },
+              { timeoutMs: OFFICE_PREVIEW_TIMEOUT_MS, maxResponseBytes: LEGACY_OFFICE_RESPONSE_BYTES },
             ])
           }
         },
@@ -290,13 +293,19 @@ describe('permission projection versions', () => {
 
 })
 
-it.each(['claude', 'hermes', 'kimi'] as const)('%s uses its own scope for files and terminal operations', async backend => {
+it.each(['claude', 'hermes', 'kimi', 'custom-cli'] as const)('%s uses its own scope for files and terminal operations', async backend => {
   const workspaceToolCall = vi.fn(async () => ({}))
-  const tools = new AcpSessionTools({ workspaceToolCall } as unknown as import('@dsh-remote/client-core').AgentAcpClient, backend)
+  const openStream = vi.fn(async () => ({ close: vi.fn() }))
+  const tools = new AcpSessionTools({ workspaceToolCall, openStream } as unknown as import('@ds-harness-remote/client-core').AgentAcpClient, backend)
   await tools.listFiles(`${backend}:saved`, '.')
   expect(workspaceToolCall).toHaveBeenLastCalledWith('saved', backend, 'workspaceFiles/list', { workspaceFileScopeId: `${backend}:saved`, path: '.' }, undefined)
   await tools.createTerminal(`${backend}:saved`, 'term', 80, 24)
   expect(workspaceToolCall).toHaveBeenLastCalledWith('saved', backend, 'terminal/create', { agentId: `${backend}:saved`, request: { id: 'term', cols: 80, rows: 24 } }, undefined)
+  const signal = new AbortController().signal
+  await tools.followTerminal(`${backend}:saved`, 'term', 'attachment', signal)
+  expect(openStream).toHaveBeenCalledWith('saved', expect.any(Function), expect.any(Function), signal, {
+    backend, endpoint: 'terminal/follow', args: { sessionId: `${backend}:saved`, id: 'term', attachmentId: 'attachment' },
+  })
 })
 
 it('finishes an ACP tool stream waiting for its next frame without yielding a phantom value', async () => {

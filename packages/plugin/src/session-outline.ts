@@ -1,4 +1,4 @@
-import { followSnapshotHash, type FollowResume, type OutlineBodyRef, type SessionBody } from '@dsh-remote/protocol'
+import { followSnapshotHash, type FollowResume, type OutlineBodyRef, type SessionBody } from '@ds-harness-remote/protocol'
 import type { LocalTypertGateway, TypertRpcResult } from './typert-gateway-contract.js'
 
 export const OUTLINE_LINE_CHARS = 120
@@ -246,6 +246,7 @@ export async function readSessionOutline(
   payload: unknown,
   signal: AbortSignal,
   cache: OutlineRecordCache,
+  onRecords?: (records: unknown[]) => void,
 ): Promise<TypertRpcResult> {
   const request = requestOf(payload)
   const address = request.address
@@ -258,6 +259,7 @@ export async function readSessionOutline(
   if (result.ok !== true || !object(result.value)) return result
   const records = Array.isArray(result.value.records) ? result.value.records : []
   cache.remember(addressKey(address), records)
+  onRecords?.(records)
   const hash = followSnapshotHash({ records, header: result.value.header })
   const resume = resumeOf(request)
   if (resume !== undefined && resume.hash === hash) {

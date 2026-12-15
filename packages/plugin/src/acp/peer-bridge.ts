@@ -1,6 +1,6 @@
+import { imageFrameParts } from '../image-frame.js'
 import { compactHistory } from '../compact-history.js'
 import { acpToolStreamSchema } from './method-policy.js'
-import { Buffer } from 'node:buffer'
 import type {
   AgentAcpFrameData,
   AgentAcpStreamClosedData,
@@ -10,39 +10,25 @@ import type {
   AgentAcpTransferReadParams,
   AgentAcpTransferReadResult,
   AcpSessionArchivedData,
-} from '@dsh-remote/protocol'
+} from '@ds-harness-remote/protocol'
 import {
   AGENT_ACP_TRANSFER_CHUNK_BYTES,
   createEvent,
   encodeMessage,
   MAX_AGENT_ACP_TRANSFER_BYTES,
   MAX_SECURE_MESSAGE_BYTES,
-} from '@dsh-remote/protocol'
+} from '@ds-harness-remote/protocol'
 import { z } from 'zod'
 import type { PeerConnectionContext } from '../connection-controller.js'
 import type { SafeLogger } from '../logging.js'
 import { RpcError } from '../safe-error.js'
 import type { AcpRemoteGateway } from './gateway.js'
+import { createTransferSchemas, PeerTransferStore } from '../virtual-peer-transfer.js'
 
 export type PublishAcpFrame = (
   event: 'agent.acp.frame' | 'agent.acp.stream.closed' | 'agent.acp.catalog.changed',
   data: AgentAcpFrameData | AgentAcpStreamClosedData | AcpSessionArchivedData,
 ) => Promise<void>
-
-interface IncomingTransfer {
-  totalBytes: number
-  totalChunks: number
-  chunks: Uint8Array[]
-  receivedBytes: number
-  touchedAt: number
-}
-
-interface OutgoingTransfer {
-  bytes: Uint8Array
-  totalChunks: number
-  nextIndex: number
-  touchedAt: number
-}
 
 const streamOpenSchema = z.object({
   streamId: z.string().min(1).max(128),
@@ -50,31 +36,29 @@ const streamOpenSchema = z.object({
   tool: acpToolStreamSchema.optional(),
 }).strict()
 const streamCloseSchema = z.object({ streamId: z.string().min(1).max(128) }).strict()
-const transferOpenSchema = z.object({
-  transferId: z.string().uuid(),
-  totalBytes: z.number().int().positive().max(MAX_AGENT_ACP_TRANSFER_BYTES),
-  totalChunks: z.number().int().positive(),
-}).strict()
-const transferChunkSchema = z.object({
-  transferId: z.string().uuid(),
-  index: z.number().int().nonnegative(),
-  data: z.string().min(1).max(Math.ceil(AGENT_ACP_TRANSFER_CHUNK_BYTES / 3) * 4),
-}).strict()
-const transferIdSchema = z.object({ transferId: z.string().uuid() }).strict()
-const transferReadSchema = z.object({ transferId: z.string().uuid(), index: z.number().int().nonnegative() }).strict()
+const {
+  open: transferOpenSchema,
+  chunk: transferChunkSchema,
+  id: transferIdSchema,
+  read: transferReadSchema,
+} = createTransferSchemas(MAX_AGENT_ACP_TRANSFER_BYTES, Math.ceil(AGENT_ACP_TRANSFER_CHUNK_BYTES / 3) * 4)
 
 const MAX_ACTIVE_STREAMS = 16
 const MAX_ACTIVE_TRANSFERS = 2
-const TRANSFER_IDLE_MS = 2 * 60_000
-const INLINE_TRANSFER_RESPONSE_BYTES = 2 * 1024 * 1024
 
 /** Per-authenticated-connection state for the Cursor Remote domain. */
 export class AcpPeerBridge {
   compactHistoryEnabled = false
   private readonly toolControllers = new Map<string, AbortController>()
-  private readonly streams = new Map<string, string>()
-  private readonly incomingTransfers = new Map<string, IncomingTransfer>()
-  private readonly outgoingTransfers = new Map<string, OutgoingTransfer>()
+  private readonly streams = new Map<string, { sessionId: string; token: symbol }>()
+  private readonly pendingReleaseSessions = new Set<string>()
+  private readonly transfers = new PeerTransferStore({
+    label: 'ACP',
+    responseLabel: 'Cursor',
+    chunkBytes: AGENT_ACP_TRANSFER_CHUNK_BYTES,
+    maxBytes: MAX_AGENT_ACP_TRANSFER_BYTES,
+    maxActiveTransfers: MAX_ACTIVE_TRANSFERS,
+  })
   private readonly historyCommits = new Map<string, AbortController>()
   private closed = false
 
@@ -87,6 +71,10 @@ export class AcpPeerBridge {
 
   async call(input: unknown): Promise<unknown> {
     return this.callDomain(input, true)
+  }
+
+  maxSecureMessageBytes(): number {
+    return this.context.maxSecureMessageBytes?.() ?? MAX_SECURE_MESSAGE_BYTES
   }
 
   async publishArchived(data: AcpSessionArchivedData): Promise<void> {
@@ -122,139 +110,140 @@ export class AcpPeerBridge {
     if (this.streams.size >= MAX_ACTIVE_STREAMS) {
       throw new RpcError('RATE_LIMITED', 'Too many ACP streams are active for this connection.', undefined, true)
     }
-    this.domain.assertStreamable(this.context.connectionId, params.sessionId)
-    this.streams.set(params.streamId, params.sessionId)
+    const token = Symbol('acp-stream')
     if (params.tool) {
+      this.streams.set(params.streamId, { sessionId: params.sessionId, token })
       const controller = new AbortController()
       this.toolControllers.set(params.streamId, controller)
       try {
         const source = await this.domain.openToolStream(this.context.connectionId, params.sessionId, params.tool.backend,
           params.tool.endpoint, params.tool.args, controller.signal)
-        if (controller.signal.aborted || this.closed) { controller.abort(); return { opened: true, streamId: params.streamId, sessionId: params.sessionId } }
-        void this.followTool(params.streamId, source, controller)
+        if (controller.signal.aborted || this.closed || this.streams.get(params.streamId)?.token !== token) {
+          controller.abort()
+          if (this.streams.get(params.streamId)?.token === token) {
+            this.streams.delete(params.streamId)
+            this.toolControllers.delete(params.streamId)
+            this.maybeReleaseSession(params.sessionId)
+          }
+          return { opened: true, streamId: params.streamId, sessionId: params.sessionId }
+        }
+        void this.followTool(params.streamId, params.sessionId, token, source, controller)
       } catch (error) {
         controller.abort()
-        this.streams.delete(params.streamId)
-        this.toolControllers.delete(params.streamId)
+        if (this.streams.get(params.streamId)?.token === token) {
+          this.streams.delete(params.streamId)
+          this.toolControllers.delete(params.streamId)
+          this.maybeReleaseSession(params.sessionId)
+        }
         throw error
       }
     } else {
+      this.domain.assertStreamable(this.context.connectionId, params.sessionId)
+      this.pendingReleaseSessions.delete(params.sessionId)
+      this.streams.set(params.streamId, { sessionId: params.sessionId, token })
+      const isCurrent = () => !this.closed && this.streams.get(params.streamId)?.token === token
       try {
-        await this.domain.replayBufferedFrames(this.context.connectionId, params.sessionId)
+        await this.domain.replayBufferedFrames(this.context.connectionId, params.sessionId, isCurrent)
+        if (this.closed || this.streams.get(params.streamId)?.token !== token) {
+          return { opened: true, streamId: params.streamId, sessionId: params.sessionId }
+        }
         if (typeof this.domain.deliverPendingApprovals === 'function') {
-          await this.domain.deliverPendingApprovals(this.context.connectionId, params.sessionId)
+          await this.domain.deliverPendingApprovals(this.context.connectionId, params.sessionId, isCurrent)
+        }
+        if (this.closed || this.streams.get(params.streamId)?.token !== token) {
+          return { opened: true, streamId: params.streamId, sessionId: params.sessionId }
         }
         // A failed backend cannot send new frames after replay.
         if (!this.domain.isSessionBackendReady(params.sessionId) && !this.domain.hasTurnInFlight(params.sessionId)) {
           this.streams.delete(params.streamId)
+          this.pendingReleaseSessions.add(params.sessionId)
+          this.maybeReleaseSession(params.sessionId)
           await this.publish('agent.acp.stream.closed', { streamId: params.streamId, reason: 'failed' }).catch(() => undefined)
         }
       } catch (error) {
-        this.streams.delete(params.streamId)
+        if (this.streams.get(params.streamId)?.token === token) {
+          this.streams.delete(params.streamId)
+          this.pendingReleaseSessions.add(params.sessionId)
+          this.maybeReleaseSession(params.sessionId)
+        }
         throw error
       }
     }
     return { opened: true, streamId: params.streamId, sessionId: params.sessionId }
   }
 
-  private async followTool(streamId: string, source: AsyncIterable<unknown>, controller: AbortController): Promise<void> {
+  private async followTool(
+    streamId: string,
+    sessionId: string,
+    token: symbol,
+    source: AsyncIterable<unknown>,
+    controller: AbortController,
+  ): Promise<void> {
     let reason: 'failed' | 'completed' = 'completed'
     try {
       for await (const value of source) {
-        if (controller.signal.aborted || this.closed) break
+        if (controller.signal.aborted || this.closed || this.streams.get(streamId)?.token !== token) break
         const data = { streamId, frame: { method: 'dsh/workspaceTool', params: { value } } }
-        if (encodeMessage(createEvent('agent.acp.frame', data)).byteLength > MAX_SECURE_MESSAGE_BYTES) throw new Error('Oversized workspace tool frame')
+        if (encodeMessage(createEvent('agent.acp.frame', data)).byteLength > this.maxSecureMessageBytes()) throw new Error('Oversized workspace tool frame')
         await this.publish('agent.acp.frame', data)
       }
     } catch { reason = 'failed' }
     finally {
-      this.streams.delete(streamId)
-      this.toolControllers.delete(streamId)
       controller.abort()
-      if (!this.closed) await this.publish('agent.acp.stream.closed', { streamId, reason }).catch(() => undefined)
+      if (this.streams.get(streamId)?.token === token) {
+        this.streams.delete(streamId)
+        this.toolControllers.delete(streamId)
+        this.maybeReleaseSession(sessionId)
+        if (!this.closed) await this.publish('agent.acp.stream.closed', { streamId, reason }).catch(() => undefined)
+      }
     }
   }
 
   /** Whether this peer has at least one live stream observing the session. */
   hasStreamFor(sessionId: string): boolean {
-    for (const target of this.streams.values()) {
-      if (target === sessionId) return true
+    for (const entry of this.streams.values()) {
+      if (entry.sessionId === sessionId) return true
     }
     return false
   }
 
+  private maybeReleaseSession(sessionId: string): void {
+    if (this.closed || !this.pendingReleaseSessions.has(sessionId) || this.hasStreamFor(sessionId)) return
+    this.pendingReleaseSessions.delete(sessionId)
+    this.domain.releaseSession?.(this.context.connectionId, sessionId)
+  }
+
   closeStream(input: unknown): { closed: true; streamId: string } {
     const params = streamCloseSchema.parse(input)
+    const sessionId = this.streams.get(params.streamId)?.sessionId
+    const wasTool = this.toolControllers.has(params.streamId)
     this.streams.delete(params.streamId)
     this.toolControllers.get(params.streamId)?.abort()
     this.toolControllers.delete(params.streamId)
+    if (!wasTool && sessionId !== undefined) {
+      this.pendingReleaseSessions.add(sessionId)
+    }
+    if (sessionId !== undefined) {
+      this.maybeReleaseSession(sessionId)
+    }
     return { closed: true, streamId: params.streamId }
   }
 
   openTransfer(input: unknown): { opened: true; transferId: string } {
     this.requireOpen()
-    this.pruneTransfers()
     const params = transferOpenSchema.parse(input) as AgentAcpTransferOpenParams
-    if (params.totalChunks !== Math.ceil(params.totalBytes / AGENT_ACP_TRANSFER_CHUNK_BYTES)) {
-      throw new RpcError('INVALID_MESSAGE', 'The ACP transfer chunk count is invalid.')
-    }
-    if (this.incomingTransfers.has(params.transferId) || this.outgoingTransfers.has(params.transferId) || this.historyCommits.has(params.transferId)) {
-      throw new RpcError('REQUEST_CONFLICT', 'The ACP transfer id is already active.')
-    }
-    if (this.incomingTransfers.size >= MAX_ACTIVE_TRANSFERS) {
-      throw new RpcError('RATE_LIMITED', 'Too many ACP transfers are active.', undefined, true)
-    }
-    this.incomingTransfers.set(params.transferId, {
-      totalBytes: params.totalBytes,
-      totalChunks: params.totalChunks,
-      chunks: [],
-      receivedBytes: 0,
-      touchedAt: Date.now(),
-    })
-    return { opened: true, transferId: params.transferId }
+    return this.transfers.open(params, transferId => this.historyCommits.has(transferId))
   }
 
   appendTransfer(input: unknown): { accepted: true; transferId: string; index: number } {
     this.requireOpen()
-    this.pruneTransfers()
-    const params = transferChunkSchema.parse(input) as AgentAcpTransferChunkParams
-    const transfer = this.incomingTransfers.get(params.transferId)
-    if (transfer === undefined) throw new RpcError('TRANSFER_NOT_FOUND', 'The ACP transfer is not active.')
-    if (params.index !== transfer.chunks.length || params.index >= transfer.totalChunks) {
-      this.incomingTransfers.delete(params.transferId)
-      throw new RpcError('INVALID_MESSAGE', 'ACP transfer chunks must arrive exactly once and in order.')
-    }
-    const chunk = decodeCanonicalBase64(params.data)
-    const expectedBytes = Math.min(
-      AGENT_ACP_TRANSFER_CHUNK_BYTES,
-      transfer.totalBytes - params.index * AGENT_ACP_TRANSFER_CHUNK_BYTES,
-    )
-    if (chunk.byteLength !== expectedBytes) {
-      this.incomingTransfers.delete(params.transferId)
-      throw new RpcError('INVALID_MESSAGE', 'The ACP transfer chunk size is invalid.')
-    }
-    transfer.chunks.push(chunk)
-    transfer.receivedBytes += chunk.byteLength
-    transfer.touchedAt = Date.now()
-    return { accepted: true, transferId: params.transferId, index: params.index }
+    return this.transfers.append(transferChunkSchema.parse(input) as AgentAcpTransferChunkParams)
   }
 
   async commitTransfer(input: unknown): Promise<AgentAcpTransferCommitResult> {
     this.requireOpen()
-    this.pruneTransfers()
     const params = transferIdSchema.parse(input)
-    const transfer = this.incomingTransfers.get(params.transferId)
-    if (transfer === undefined) throw new RpcError('TRANSFER_NOT_FOUND', 'The ACP transfer is not active.')
-    this.incomingTransfers.delete(params.transferId)
-    if (transfer.chunks.length !== transfer.totalChunks || transfer.receivedBytes !== transfer.totalBytes) {
-      throw new RpcError('INVALID_MESSAGE', 'The ACP transfer is incomplete.')
-    }
-    let request: unknown
-    try {
-      request = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(concatChunks(transfer.chunks, transfer.totalBytes)))
-    } catch {
-      throw new RpcError('INVALID_MESSAGE', 'The ACP transfer does not contain a valid request.')
-    }
+    const request = this.transfers.takeIncomingRequest(params.transferId, value => value)
     const method = safeMethod(request)
     let controller: AbortController | undefined
     if (method === 'dsh/sessionHistory') {
@@ -283,60 +272,26 @@ export class AcpPeerBridge {
       if (controller !== undefined) this.historyCommits.delete(params.transferId)
     }
     this.requireOpen()
-    const responseBytes = new TextEncoder().encode(JSON.stringify(response))
-    if (responseBytes.byteLength <= INLINE_TRANSFER_RESPONSE_BYTES) return { kind: 'inline', response }
-    if (responseBytes.byteLength > MAX_AGENT_ACP_TRANSFER_BYTES) {
-      throw new RpcError('RESPONSE_TOO_LARGE', 'The Cursor response exceeds the bounded transfer limit.')
-    }
-    if (this.outgoingTransfers.size >= MAX_ACTIVE_TRANSFERS) {
-      throw new RpcError('RATE_LIMITED', 'Too many Cursor response transfers are active.', undefined, true)
-    }
-    const totalChunks = Math.ceil(responseBytes.byteLength / AGENT_ACP_TRANSFER_CHUNK_BYTES)
-    this.outgoingTransfers.set(params.transferId, {
-      bytes: responseBytes,
-      totalChunks,
-      nextIndex: 0,
-      touchedAt: Date.now(),
-    })
-    return { kind: 'chunked', transferId: params.transferId, totalBytes: responseBytes.byteLength, totalChunks }
+    return this.transfers.encodeResponse(params.transferId, response)
   }
 
   readTransfer(input: unknown): AgentAcpTransferReadResult {
     this.requireOpen()
-    this.pruneTransfers()
-    const params = transferReadSchema.parse(input) as AgentAcpTransferReadParams
-    const transfer = this.outgoingTransfers.get(params.transferId)
-    if (transfer === undefined) throw new RpcError('TRANSFER_NOT_FOUND', 'The Cursor response transfer is not active.')
-    if (params.index !== transfer.nextIndex || params.index >= transfer.totalChunks) {
-      this.outgoingTransfers.delete(params.transferId)
-      throw new RpcError('INVALID_MESSAGE', 'Cursor response chunks must be read exactly once and in order.')
-    }
-    const start = params.index * AGENT_ACP_TRANSFER_CHUNK_BYTES
-    const end = Math.min(start + AGENT_ACP_TRANSFER_CHUNK_BYTES, transfer.bytes.byteLength)
-    transfer.nextIndex += 1
-    transfer.touchedAt = Date.now()
-    if (transfer.nextIndex >= transfer.totalChunks) {
-      this.outgoingTransfers.delete(params.transferId)
-    }
-    return {
-      transferId: params.transferId,
-      index: params.index,
-      data: Buffer.from(transfer.bytes.subarray(start, end)).toString('base64'),
-    }
+    return this.transfers.read(transferReadSchema.parse(input) as AgentAcpTransferReadParams)
   }
 
   closeTransfer(input: unknown): { closed: boolean; transferId: string } {
     const params = transferIdSchema.parse(input)
     const controller = this.historyCommits.get(params.transferId)
     controller?.abort(new RpcError('ACP_HISTORY_CANCELLED', 'The ACP history read was cancelled.'))
-    const closed = this.incomingTransfers.delete(params.transferId) || this.outgoingTransfers.delete(params.transferId) || controller !== undefined
+    const closed = this.transfers.close(params.transferId) || controller !== undefined
     return { closed, transferId: params.transferId }
   }
 
-  async publishInbound(sessionId: string, frame: { method: string; params: unknown }): Promise<void> {
+  async publishInbound(sessionId: string, frame: { method: string; params: unknown }, replayed = false): Promise<void> {
     if (this.closed) throw new RpcError('ACP_CONNECTION_CLOSED', 'The ACP connection is closed.')
     const streamIds = [...this.streams.entries()]
-      .filter(([id, targetSessionId]) => !this.toolControllers.has(id) && targetSessionId === sessionId)
+      .filter(([id, entry]) => !this.toolControllers.has(id) && entry.sessionId === sessionId)
       .map(([streamId]) => streamId)
     if (streamIds.length === 0) {
       this.logger?.warn('Publishing ACP frame without an open stream; using session-scoped delivery', {
@@ -346,8 +301,15 @@ export class AcpPeerBridge {
     // Always address live frames by session id. Explicit stream ids are still
     // tracked for interest/backpressure, but Clients match session-scoped
     // delivery after reconnects when stream ids diverge.
-    const data: AgentAcpFrameData = { streamId: `session:${sessionId}`, frame }
-    if (encodeMessage(createEvent('agent.acp.frame', data)).byteLength > MAX_SECURE_MESSAGE_BYTES) {
+    const data: AgentAcpFrameData = {
+      streamId: `session:${sessionId}`, frame,
+      hostTurnActive: this.domain.hasTurnInFlight(sessionId),
+      ...(replayed ? { replayed: true } : {}),
+    }
+    const limit = this.maxSecureMessageBytes()
+    const parts = encodeMessage(createEvent('agent.acp.frame', data)).byteLength <= limit
+      ? [data] : imageFrameParts('agent.acp.frame', data, limit)
+    if (!parts) {
       for (const streamId of streamIds) {
         this.streams.delete(streamId)
         await this.publish('agent.acp.stream.closed', { streamId, reason: 'failed' }).catch(() => undefined)
@@ -356,7 +318,10 @@ export class AcpPeerBridge {
       throw new RpcError('RESPONSE_TOO_LARGE', 'The ACP frame exceeds the secure channel limit.')
     }
     try {
-      await this.publish('agent.acp.frame', data)
+      for (const part of parts) {
+        if (this.closed) return
+        await this.publish('agent.acp.frame', part)
+      }
     } catch (error) {
       this.logger?.warn('ACP frame publish failed', {
         method: frame.method,
@@ -368,14 +333,16 @@ export class AcpPeerBridge {
 
   async failStreams(reason: AgentAcpStreamClosedData['reason'] = 'failed', sessions?: ReadonlySet<string>): Promise<void> {
     if (this.closed) return
-    const streamIds = [...this.streams].filter(([, sessionId]) => sessions === undefined || sessions.has(sessionId)).map(([id]) => id)
+    const streamIds = [...this.streams].filter(([, entry]) => sessions === undefined || sessions.has(entry.sessionId)).map(([id]) => id)
     for (const id of streamIds) { this.streams.delete(id); this.toolControllers.get(id)?.abort(); this.toolControllers.delete(id) }
     // Transfers are connection-scoped and carry no session, so a failure limited
     // to some sessions leaves them alone; only a whole-connection failure
     // invalidates every in-flight transfer.
     if (sessions === undefined) {
-      this.incomingTransfers.clear()
-      this.outgoingTransfers.clear()
+      this.pendingReleaseSessions.clear()
+      this.transfers.clear()
+    } else {
+      for (const sessionId of sessions) this.pendingReleaseSessions.delete(sessionId)
     }
     await Promise.all(streamIds.map(streamId => this.publish('agent.acp.stream.closed', {
       streamId,
@@ -388,13 +355,13 @@ export class AcpPeerBridge {
     this.closed = true
     const streamIds = [...this.streams.keys()]
     this.streams.clear()
+    this.pendingReleaseSessions.clear()
     for (const controller of this.toolControllers.values()) controller.abort()
     this.toolControllers.clear()
     for (const controller of this.historyCommits.values()) {
       controller.abort(new RpcError('ACP_CONNECTION_CLOSED', 'The ACP connection is closed.'))
     }
-    this.incomingTransfers.clear()
-    this.outgoingTransfers.clear()
+    this.transfers.clear()
     this.domain.dropPeer(this.context.connectionId)
     await Promise.all(streamIds.map(streamId => this.publish('agent.acp.stream.closed', {
       streamId,
@@ -402,30 +369,9 @@ export class AcpPeerBridge {
     }).catch(() => undefined)))
   }
 
-  private pruneTransfers(): void {
-    const staleBefore = Date.now() - TRANSFER_IDLE_MS
-    for (const [id, transfer] of this.incomingTransfers) {
-      if (transfer.touchedAt < staleBefore) this.incomingTransfers.delete(id)
-    }
-    for (const [id, transfer] of this.outgoingTransfers) {
-      if (transfer.touchedAt < staleBefore) this.outgoingTransfers.delete(id)
-    }
-  }
-
   private requireOpen(): void {
     if (this.closed) throw new RpcError('ACP_CONNECTION_CLOSED', 'The ACP connection is closed.')
   }
-}
-
-function decodeCanonicalBase64(value: string): Uint8Array {
-  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) {
-    throw new RpcError('INVALID_MESSAGE', 'The ACP transfer chunk is not canonical base64.')
-  }
-  const decoded = Buffer.from(value, 'base64')
-  if (decoded.toString('base64') !== value) {
-    throw new RpcError('INVALID_MESSAGE', 'The ACP transfer chunk is not canonical base64.')
-  }
-  return decoded
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -439,14 +385,4 @@ function safeErrorCode(error: unknown): string {
 
 function safeMethod(input: unknown): string {
   return isRecord(input) && typeof input.method === 'string' ? input.method : 'invalid'
-}
-
-function concatChunks(chunks: readonly Uint8Array[], totalBytes: number): Uint8Array {
-  const output = new Uint8Array(totalBytes)
-  let offset = 0
-  for (const chunk of chunks) {
-    output.set(chunk, offset)
-    offset += chunk.byteLength
-  }
-  return output
 }

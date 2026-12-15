@@ -1,6 +1,7 @@
-import type { TransportStats } from '@dsh-remote/protocol'
+import type { TransportStats } from '@ds-harness-remote/protocol'
 
 export interface RemoteTransport {
+  enableLargeSecureMessages?(direction: 'incoming' | 'outgoing'): void
   connect(): Promise<void>
   send(data: Uint8Array): Promise<void>
   onMessage(cb: (data: Uint8Array) => void): () => void
@@ -11,6 +12,7 @@ export interface RemoteTransport {
 
 export interface SecureHandshakeTransport extends RemoteTransport {
   markSecureReady?(): void
+  markRelayDataSocketDraining?(isUpgradedLegActive?: () => boolean): void
   retireRelayDataSocket?(isUpgradedLegActive?: () => boolean): void
   connectionInfo(): { connectionId: string; localDeviceId: string; remoteDeviceId: string }
   sendHandshake(step: number, data: Uint8Array): Promise<void>

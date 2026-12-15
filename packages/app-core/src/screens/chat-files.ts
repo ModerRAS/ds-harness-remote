@@ -1,4 +1,4 @@
-import { BINARY_UPLOAD_CHUNK_BYTES } from '@dsh-remote/protocol'
+import { BINARY_UPLOAD_CHUNK_BYTES, bytesToBase64, workspaceUploadMaxBytes } from '@ds-harness-remote/protocol'
 import type { ImageAttachmentLimits } from '../types'
 
 /**
@@ -55,45 +55,11 @@ const MAX_DOCUMENT_IMAGE_BYTES = 8 * 1024 * 1024
 const MAX_DOCUMENT_IMAGES_BYTES = 32 * 1024 * 1024
 const MAX_UPLOAD_NAME_UTF8_BYTES = 220
 
-const B64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
-
 export function isDirectTransportMode(mode: string | undefined): boolean {
   return mode === 'LAN' || mode === 'P2P'
 }
 
-export { workspaceUploadMaxBytes } from '@dsh-remote/protocol'
-
-/**
- * Pure TypeScript RFC 4648 base64 encoder that works uniformly across
- * Hermes, JavaScriptCore, browser, and Node.js without Buffer or btoa.
- */
-export function bytesToBase64(bytes: Uint8Array): string {
-  const len = bytes.length
-  const out: string[] = []
-  let i = 0
-
-  for (; i + 2 < len; i += 3) {
-    const n = (bytes[i]! << 16) | (bytes[i + 1]! << 8) | (bytes[i + 2]!)
-    out.push(
-      B64_ALPHABET[(n >>> 18) & 0x3f]! +
-        B64_ALPHABET[(n >>> 12) & 0x3f]! +
-        B64_ALPHABET[(n >>> 6) & 0x3f]! +
-        B64_ALPHABET[n & 0x3f]!,
-    )
-  }
-
-  if (i < len) {
-    const a = bytes[i]!
-    const b = i + 1 < len ? bytes[i + 1]! : 0
-    const n = (a << 16) | (b << 8)
-    const c1 = B64_ALPHABET[(n >>> 18) & 0x3f]!
-    const c2 = B64_ALPHABET[(n >>> 12) & 0x3f]!
-    const c3 = i + 1 < len ? B64_ALPHABET[(n >>> 6) & 0x3f]! : '='
-    out.push(`${c1}${c2}${c3}=`)
-  }
-
-  return out.join('')
-}
+export { bytesToBase64, workspaceUploadMaxBytes }
 
 /** Generate an RFC 4122 UUID v4 required by Host workspace.upload.* schema validation. */
 export function generateUploadId(): string {
@@ -475,18 +441,37 @@ const MIME_TO_EXTENSION: Record<string, string> = {
   'video/x-msvideo': '.avi',
   'video/3gpp': '.3gp',
   'audio/mpeg': '.mp3',
+  'audio/mp3': '.mp3',
   'audio/mp4': '.m4a',
+  'audio/x-m4a': '.m4a',
+  'audio/aac': '.aac',
+  'audio/aacp': '.aac',
   'audio/wav': '.wav',
+  'audio/x-wav': '.wav',
+  'audio/wave': '.wav',
   'audio/ogg': '.ogg',
+  'audio/opus': '.opus',
+  'audio/flac': '.flac',
+  'audio/amr': '.amr',
+  'audio/3gpp': '.3gp',
+  'audio/webm': '.webm',
+  'audio/x-mpegurl': '.m3u',
+  'audio/mpegurl': '.m3u',
+  'application/vnd.apple.mpegurl': '.m3u8',
+  'application/x-mpegurl': '.m3u8',
   'application/zip': '.zip',
   'application/pdf': '.pdf',
 }
 
 export function isTextFile(fileName: string, mimeType?: string): boolean {
-  if (mimeType?.startsWith('text/')) return true
-  if (mimeType === 'application/json' || mimeType === 'application/xml' || mimeType === 'application/javascript') return true
   const baseName = fileName.split(/[?#]/, 1)[0] ?? fileName
   const ext = baseName.split('.').at(-1)?.toLowerCase() ?? ''
+  const lowerMime = mimeType?.toLowerCase().split(';', 1)[0]?.trim() ?? ''
+  // Playlists are often labeled text/plain or text/uri-list; keep them as binary
+  // attachments so GBK/UTF-16 OEM exports are not rejected by UTF-8 inline checks.
+  if (ext === 'm3u' || ext === 'm3u8' || lowerMime.includes('mpegurl')) return false
+  if (mimeType?.startsWith('text/')) return true
+  if (mimeType === 'application/json' || mimeType === 'application/xml' || mimeType === 'application/javascript') return true
   if (TEXT_EXTENSIONS.has(ext)) return true
   const lower = baseName.toLowerCase()
   if (lower === 'dockerfile' || lower === 'makefile' || lower === 'license' || lower === 'readme') return true
@@ -517,7 +502,12 @@ export function sanitizeUploadFileName(
     base = `_${base.slice(1)}`
   }
   if (base === '' || base === '.' || base === '..') {
-    base = mimeType?.toLowerCase().startsWith('video/') ? 'video' : 'file'
+    const lowerMime = mimeType?.toLowerCase() ?? ''
+    base = lowerMime.startsWith('video/')
+      ? 'video'
+      : lowerMime.startsWith('audio/') || lowerMime.includes('mpegurl')
+        ? 'audio'
+        : 'file'
   }
   if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu.test(base)) {
     base = `file_${base}`

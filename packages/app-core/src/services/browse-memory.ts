@@ -1,7 +1,7 @@
 import { strings } from '../locales/i18n'
 import { create } from 'zustand'
 const filesystem = () => import('expo-file-system/legacy')
-import { encryptFrame, decryptFrame, fromBase64Url, toBase64Url } from '@dsh-remote/crypto'
+import { encryptFrame, decryptFrame, fromBase64Url, toBase64Url } from '@ds-harness-remote/crypto'
 import { parseHandoffMessage, parseHandoffMeta, type PendingHandoffDraft } from '../lib/handoff-context'
 import { firstLineSnippet, isHandoffRawText, type SessionHandoffOrigin } from '../lib/handoff-preview'
 import { acpWorkspaceSuppressionKey, isAcpManagedBackend, isDeletedAcpWorkspace } from '../lib/workspace-key'
@@ -25,6 +25,7 @@ export type CatalogSnapshot = {
   archivedSessionIds?: string[]
 }
 type Snapshot = {
+  pendingCamera?: { key: string; id: string } | undefined
   entries: Record<string, BrowseEntry>
   catalogs: Record<string, CatalogSnapshot>
   deletedWorkspaces: Record<string, string[]>
@@ -35,7 +36,7 @@ type Snapshot = {
   last?: { scope: string; deviceId: string; sessionId: string }
 }
 type Memory = Snapshot & { ready: boolean; error?: string }
-const empty = (): Snapshot => ({ entries: {}, catalogs: {}, deletedWorkspaces: {}, hiddenHosts: {}, hostModes: {}, handoffOrigins: {}, resume: false, notifications: true, autoConnectHost: true })
+const empty = (): Snapshot => ({ pendingCamera: undefined, entries: {}, catalogs: {}, deletedWorkspaces: {}, hiddenHosts: {}, hostModes: {}, handoffOrigins: {}, resume: false, notifications: true, autoConnectHost: true })
 export const useBrowseMemory = create<Memory>(() => ({ ...empty(), ready: false }))
 export const browseScope = (state: {config?: ServerConfig; selectedDevice?: RemoteDevice}): string => JSON.stringify([
   state.config?.baseUrl, state.config?.account, state.selectedDevice?.deviceId, state.selectedDevice?.identityKey,
@@ -158,7 +159,7 @@ export function enforceSessionMessageLimits(
 function safeSession(session: RemoteSession): RemoteSession {
   return { sessionId: session.sessionId, nativeId: session.nativeId, backend: session.backend,
     title: session.title, cwd: session.cwd, updatedAt: session.updatedAt, blank: session.blank,
-    parentSessionId: session.parentSessionId, running: false,
+    parentSessionId: session.parentSessionId, origin: session.origin, running: false,
     projections: {values: {remoteStatusKnown: false, codexStatus: 'unknown'}} }
 }
 function sanitizeHandoffOrigin(value: unknown): SessionHandoffOrigin | undefined {
@@ -419,6 +420,7 @@ function snapshot(): Snapshot {
   const limitedEntries = enforceSessionMessageLimits(entries)
   return {
     entries: limitedEntries,
+    pendingCamera: state.pendingCamera,
     catalogs: state.catalogs,
     deletedWorkspaces: sanitizeDeletedWorkspaces(state.deletedWorkspaces),
     hiddenHosts: sanitizeHiddenHosts(state.hiddenHosts),
@@ -448,8 +450,13 @@ function schedule() {
   if (timer !== undefined) clearTimeout(timer)
   timer = setTimeout(() => {void flushBrowseMemory()}, 600)
 }
+let hydration: Promise<void> | undefined
 export async function hydrateBrowseMemory(): Promise<void> {
   if (useBrowseMemory.getState().ready) return
+  hydration ??= readBrowseMemory().finally(() => { hydration = undefined })
+  return hydration
+}
+async function readBrowseMemory(): Promise<void> {
   try {
     const SecureStore = await import('expo-secure-store')
     const Crypto = await import('expo-crypto')

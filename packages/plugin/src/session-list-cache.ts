@@ -1,830 +1,809 @@
+import type { SessionListArchivedFilter } from '@ds-harness-remote/protocol'
+import { RpcError } from './safe-error.js'
 import type { LocalTypertGateway, TypertRpcResult } from './typert-gateway-contract.js'
 
+export const DEFAULT_SESSION_LIST_CACHE_TTL_MS = 30_000
+export const DEFAULT_SESSION_LIST_SCAN_TIMEOUT_MS = 60_000
+
+export type SessionListCacheStatus = 'hit' | 'coalesced' | 'miss'
+export type ReadArchivedSessionIds = () => readonly string[] | undefined
+
+export function readArchivedSessionIdsSafe(reader?: ReadArchivedSessionIds): readonly string[] | undefined {
+  if (reader === undefined) return undefined
+  try {
+    const ids = reader()
+    return Array.isArray(ids) ? ids : undefined
+  } catch {
+    return undefined
+  }
+}
+
+export interface FilterSessionListOptions {
+  archivedSessionIds?: readonly string[]
+  archivedFilter?: SessionListArchivedFilter
+}
+
+export interface SessionListLookupResult {
+  result: TypertRpcResult
+  cache: SessionListCacheStatus
+  scannedCount: number
+  returnedCount: number
+  scanDurationMs: number
+}
+
+export interface HostSessionListCacheOptions {
+  ttlMs?: number
+  scanTimeoutMs?: number
+  now?: () => number
+  monotonicNow?: () => number
+  readArchivedSessionIds?: ReadArchivedSessionIds
+}
+
+interface SessionListProjectionEntry {
+  result: TypertRpcResult
+  returnedCount: number
+}
+
+interface SessionListScanOutcome {
+  sanitizedResult: TypertRpcResult
+  workspaceRoots: ReadonlyMap<string, string>
+  scannedCount: number
+  scanDurationMs: number
+  projections: Map<string, SessionListProjectionEntry>
+}
+
+interface CachedSessionList extends SessionListScanOutcome {
+  expiresAt: number
+}
+
+interface InFlightSessionListScan {
+  key: DefaultSessionListPayloadKey
+  epoch: number
+  startedAt: number
+  deadlineAt: number
+  timedOut: boolean
+  timer?: ReturnType<typeof setTimeout>
+  controller: AbortController
+  promise: Promise<SessionListScanOutcome>
+}
+
+const SESSION_PROJECTION_WHITELIST = new Set([
+  'permissions',
+  'remoteStatusKnown',
+  'codexStatus',
+  'inbox',
+  'agentTeam',
+  'turnOutline',
+  'imageLimits',
+  'turn',
+  'turnState',
+  'model',
+  'status',
+  'activeTurnId',
+  'modelSelection',
+  'userQuestions',
+  'agentPreset',
+  'sessionListMetadata',
+  'title',
+  'sessionTitle',
+  'conversationTitle',
+  'label',
+  'name',
+  'summary',
+  'metadata',
+  'session',
+  'data',
+  'view',
+  'sessionStats',
+  'tokenUsage',
+  'contextPressure',
+  // DSH 0.2.2-rc.4/0.3 moved the subagent roster out of `agentTeam.members`.
+  // Clients (DSH Go and the Remote clients) only read the direct children from
+  // the `session/list` rows, so these must not fall under the unknown-key cap:
+  // a handful of children with real labels already exceeds 4 KiB.
+  'subagentCatalog',
+  'subagentTiming',
+  'subagent',
+])
+
+const DANGEROUS_KEYS = new Set(['__proto__', 'prototype', 'constructor'])
+const MAX_WHITELIST_PROJECTION_BYTES = 64 * 1024
+const MAX_UNKNOWN_PROJECTION_BYTES = 4096
+
 /**
- * Process-wide Harness `session/list` catalogue.
- *
- * The fill uses this object's lifetime, not the remote connection that asked
- * for the list. A dropped phone or the bridge's 60s RPC timeout ends that
- * caller's wait and leaves the DSH read running.
- *
- * A `interactions: 'none'` peer cannot subscribe to `$events`, so a snapshot
- * taken at startup would hide every session created afterwards. Membership
- * refresh comes from this peer's own `session/control` stream, from control
- * frames already being forwarded to a phone, and from forwarded `$events`.
- * `session/create` and `session/fork` commit on the connection Peer. That
- * Peer reads `session/list` and installs the row before the RPC returns, so
- * the phone's follow-up list is a cache hit. A catalogue read that still
- * lacks a session just created is not published.
+ * A session catalogue above the client row bound cannot be listed at all: every
+ * client validates the shared list against a fixed maximum (2 048 rows today)
+ * before it filters by workspace, so one large account blanks the whole Remote
+ * surface (measured 5 431 rows, 4 701 of them subagent Sessions). Degrade only
+ * when the bound is actually exceeded, and degrade by dropping the rows that no
+ * client lists as roots instead of failing the listing.
  */
-export class HarnessSessionCatalog {
-  private readonly lifetime = new AbortController()
-  private readonly retryDelay: ((attempt: number) => Promise<void>) | undefined
-  private readonly controlRetryDelay: ((attempt: number) => Promise<void>) | undefined
-  private peer: LocalTypertGateway | undefined
-  private peerAttempted = false
-  private stopped = false
-  private loop: Promise<void> | undefined
-  private controlLoop: Promise<void> | undefined
-  private generation = 0
-  private eventsReady = false
-  private published = false
-  /** Official Gateway rejects `$events` on `interactions: 'none'`. The list still publishes. */
-  private eventsBlocked = false
-  /** A newer catalogue read was requested while a fill was already running. */
-  private refreshAgain = false
-  /** The in-flight fill missed a control-plane session id and may re-read once. */
-  private controlFollowUp = false
-  /** The in-flight fill missed a session created on the connection Peer and may re-read once. */
-  private requiredFollowUp = false
-  private readonly pendingControlIds = new Set<string>()
-  private readonly controlMisses = new Map<string, number>()
-  /** Control ids that stayed missing. The value is the timestamp when another frame may refresh. */
-  private readonly ignoredControlUntil = new Map<string, number>()
-  /** Session ids that must be in the next published snapshot. */
-  private readonly requiredSessionIds = new Set<string>()
-  /**
-   * Sessions published from the connection that created them. A later catalogue
-   * read can still be the pre-commit index; it must not replace these rows
-   * until a read actually contains them.
-   */
-  private readonly installedSessionIds = new Set<string>()
-  private controlRetry: Promise<void> | undefined
-  private controlRetryToken = 0
-  private rows: Record<string, unknown>[] = []
-  private shape: ListShape = { kind: 'items', extras: {} }
-  private buffer: SessionPatch[] = []
-  private fill: Promise<TypertRpcResult> | undefined
-
-  constructor(
-    private readonly gateway: LocalTypertGateway | undefined,
-    options: {
-      retryDelay?: (attempt: number) => Promise<void>
-      controlRetryDelay?: (attempt: number) => Promise<void>
-    } = {},
-  ) {
-    this.retryDelay = options.retryDelay
-    this.controlRetryDelay = options.controlRetryDelay
-  }
-
-  /** True when a dedicated read-only Peer can own the fill and `$events`. */
-  serves(): boolean {
-    return this.ensurePeer() !== undefined
-  }
-
-  start(): void {
-    if (this.stopped || this.loop !== undefined) return
-    if (this.ensurePeer() === undefined) return
-    this.loop = this.runLoop()
-    this.controlLoop = this.runControlLoop()
-  }
-
-  async stop(): Promise<void> {
-    if (this.stopped) return
-    this.stopped = true
-    this.invalidate()
-    this.lifetime.abort()
-    await Promise.all([this.loop, this.controlLoop].map(task => task?.catch(() => undefined)))
-    this.loop = undefined
-    this.controlLoop = undefined
-    const peer = this.peer
-    this.peer = undefined
-    await peer?.dispose?.().catch(() => undefined)
-  }
-
-  async read(caller?: AbortSignal): Promise<TypertRpcResult> {
-    throwIfAborted(caller)
-    if (!this.serves()) {
-      return { ok: false, error: { code: 'HARNESS_UNAVAILABLE', message: 'The Host Harness gateway is unavailable.', details: {} } }
-    }
-    this.start()
-    if (this.published) return presentList(this.shape, this.rows)
-    let current = this.fill ?? this.beginFill()
-    let result = await waitForCaller(current, caller)
-    // A create or a control-plane hint can replace the fill while this caller waits.
-    for (let hop = 0; hop < 4 && !this.published; hop += 1) {
-      const next = this.fill
-      if (next !== undefined && next !== current) {
-        current = next
-        result = await waitForCaller(current, caller)
-        continue
-      }
-      const retry = this.controlRetry
-      if (retry === undefined) break
-      await waitForCaller(retry.then(() => ({ ok: true as const })), caller)
-      const retried = this.fill
-      if (retried === undefined || retried === current) break
-      current = retried
-      result = await waitForCaller(current, caller)
-    }
-    if (this.published) return presentList(this.shape, this.rows)
-    return result
-  }
-
-  /**
-   * Apply one `$events` frame already forwarded to an authenticated client.
-   * A `interactions: 'none'` peer cannot open `$events` itself, and that
-   * peer's handshake must not drop an add the phone has already seen.
-   */
-  observe(frame: unknown): void {
-    if (this.stopped) return
-    const patch = parseSessionPatch(frame)
-    if (patch !== undefined) this.ingestForwarded(patch)
-  }
-
-  /**
-   * A `session/control` baseline or projection names a live session. When that
-   * session is missing from the snapshot, the snapshot is stale.
-   */
-  noteControlFrame(frame: unknown): void {
-    if (this.stopped) return
-    const ids = controlSessionIds(frame)
-    if (ids.length === 0) return
-    let missing = false
-    for (const id of ids) {
-      if (this.controlIgnored(id) || this.hasSession(id)) continue
-      if (this.controlMisses.has(id) && this.controlRetry !== undefined) continue
-      this.pendingControlIds.add(id)
-      missing = true
-    }
-    if (!missing || !this.published) return
-    this.queueRefresh()
-  }
-
-  /**
-   * `session/create` and `session/fork` commit on the connection Peer. Hold
-   * the snapshot so the next list cannot be the rows from before that commit.
-   * The connection Peer installs the list that contains `sessionId`; this
-   * does not start a catalogue-peer read, which can lag the commit.
-   */
-  expectSession(sessionId: string): void {
-    if (this.stopped || sessionId.length === 0 || !this.serves()) return
-    this.requiredSessionIds.add(sessionId)
-    this.holdSnapshot()
-  }
-
-  /**
-   * Merge an authoritative `session/list` into the snapshot. The list has to
-   * contain every session {@link expectSession} is waiting for. Rows already
-   * known stay, so one connection's visibility filter cannot wipe the catalogue.
-   */
-  install(result: TypertRpcResult): boolean {
-    if (this.stopped || !result.ok) return false
-    const captured = captureList(result)
-    if (captured === undefined) return false
-    if (this.missingIds(captured.rows, this.requiredSessionIds).length > 0) return false
-    let merged = this.rows.slice()
-    for (const row of captured.rows) merged = applyPatch(merged, { kind: 'upsert', row })
-    const buffered = this.buffer.splice(0)
-    for (const patch of buffered) merged = applyPatch(merged, patch)
-    this.generation += 1
-    this.refreshAgain = false
-    this.rows = merged
-    this.shape = captured.shape
-    this.published = true
-    this.requiredFollowUp = false
-    this.controlFollowUp = false
-    for (const id of this.requiredSessionIds) {
-      if (this.hasSession(id)) this.installedSessionIds.add(id)
-    }
-    if (this.installedSessionIds.size > 256) this.installedSessionIds.clear()
-    this.settlePresentSessions()
-    return true
-  }
-
-  /** True when `result` omits a session that was just created on a connection Peer. */
-  missingRequired(result: TypertRpcResult): boolean {
-    if (this.requiredSessionIds.size === 0) return false
-    const captured = captureList(result)
-    if (captured === undefined) return true
-    return this.missingIds(captured.rows, this.requiredSessionIds).length > 0
-  }
-
-  /** True while a created session still has to appear before the snapshot may be served. */
-  pendingCreatedSession(): boolean {
-    return this.requiredSessionIds.size > 0
-  }
-
-  /**
-   * `session/create` and `session/fork` commit on the connection Peer before
-   * the phone reads `session/list`. Drop the published bit so that read waits
-   * for a list that contains the new session. Callers that know the new id
-   * use {@link expectSession} instead of this catalogue-peer reread.
-   */
-  noteMembershipChanged(): void {
-    if (this.stopped || !this.serves()) return
-    this.queueRefresh()
-  }
-
-  private beginFill(): Promise<TypertRpcResult> {
-    const generation = this.generation
-    const promise = this.executeFill(generation).finally(() => {
-      if (this.fill === promise) this.fill = undefined
-      if (!this.refreshAgain || this.stopped || this.fill !== undefined) return
-      // A connection Peer already installed a newer snapshot. Do not drop it.
-      if (this.published && this.generation !== generation) {
-        this.refreshAgain = false
-        return
-      }
-      this.refreshAgain = false
-      if (this.published) this.holdSnapshot()
-      void this.beginFill()
-    })
-    this.fill = promise
-    return promise
-  }
-
-  private async executeFill(generation: number): Promise<TypertRpcResult> {
-    let result: TypertRpcResult
-    try {
-      result = await this.readOfficialList()
-    } catch (error) {
-      if (this.lifetime.signal.aborted || this.stopped) throw error
-      return { ok: false, error: { code: 'FAILED', message: 'The session catalog read failed.', details: {} } }
-    }
-    if (!result.ok) return result
-    const captured = captureList(result)
-    if (captured === undefined) return result
-    // A superseded fill must leave buffered `$events` patches for the next read.
-    if (!this.canPublish(generation) || this.refreshAgain) {
-      return presentList(captured.shape, this.preview(captured.rows))
-    }
-    let next = captured.rows
-    const buffered = this.buffer.splice(0)
-    for (const patch of buffered) next = applyPatch(next, patch)
-    if (!this.canPublish(generation) || this.refreshAgain) {
-      // The next fill still needs patches that arrived while this read was in flight.
-      this.buffer = [...buffered, ...this.buffer]
-      return presentList(captured.shape, next)
-    }
-    if (next.length === 0 && this.rows.length > 0 && this.seekingSession()) {
-      this.buffer = [...buffered, ...this.buffer]
-      return presentList(this.shape, this.preview(this.rows))
-    }
-    if (this.missingIds(next, this.requiredSessionIds).length > 0) {
-      this.buffer = [...buffered, ...this.buffer]
-      if (!this.requiredFollowUp) {
-        this.requiredFollowUp = true
-        return this.executeFill(generation)
-      }
-      this.requiredFollowUp = false
-      return presentList(captured.shape, next)
-    }
-    const omittedInstalled = [...this.installedSessionIds].filter(id => !next.some(row => row.sessionId === id))
-    if (omittedInstalled.length > 0) {
-      let merged = this.rows.slice()
-      for (const row of next) merged = applyPatch(merged, { kind: 'upsert', row })
-      next = merged
-    } else {
-      this.installedSessionIds.clear()
-    }
-    this.rows = next
-    this.shape = captured.shape
-    this.published = true
-    this.requiredFollowUp = false
-    this.settlePresentSessions()
-    if (this.pendingControlIds.size > 0 && !this.controlFollowUp) {
-      this.holdSnapshot()
-      this.controlFollowUp = true
-      return this.executeFill(this.generation)
-    }
-    if (this.pendingControlIds.size > 0) {
-      const missed = [...this.pendingControlIds]
-      this.pendingControlIds.clear()
-      this.controlFollowUp = false
-      if (this.noteControlMisses(missed)) {
-        this.published = false
-        this.generation += 1
-        return presentList(captured.shape, next)
-      }
-    }
-    this.controlFollowUp = false
-    return presentList(this.shape, this.rows)
-  }
-
-  /** Read `session/list`. A hunt for a missing session uses a one-shot peer when the gateway can mint one. */
-  private async readOfficialList(): Promise<TypertRpcResult> {
-    const live = this.ensurePeer()
-    if (live === undefined) {
-      return { ok: false, error: { code: 'HARNESS_UNAVAILABLE', message: 'The Host Harness gateway is unavailable.', details: {} } }
-    }
-    if (this.seekingSession()) {
-      const fresh = await this.readOnFreshPeer()
-      const captured = fresh?.ok === true ? captureList(fresh) : undefined
-      // An empty one-shot peer is not a catalogue. Fall through to the long-lived peer
-      // when this process already has rows, and also when the one-shot read failed.
-      if (fresh?.ok === true && captured !== undefined && (captured.rows.length > 0 || this.rows.length === 0)) return fresh
-    }
-    try {
-      return await live.dispatch('session/list', { args: { _request: {} } }, this.lifetime.signal)
-    } catch (error) {
-      if (this.lifetime.signal.aborted || this.stopped) throw error
-      return { ok: false, error: describeFailure(live, error) }
-    }
-  }
-
-  private seekingSession(): boolean {
-    return this.requiredSessionIds.size > 0 || this.pendingControlIds.size > 0 || this.controlMisses.size > 0
-  }
-
-  private async readOnFreshPeer(): Promise<TypertRpcResult | undefined> {
-    let created: LocalTypertGateway | undefined
-    try {
-      created = this.gateway?.createPeer?.({ interactions: 'none' })
-    } catch {
-      return undefined
-    }
-    if (created === undefined || created === this.gateway || created === this.peer) return undefined
-    try {
-      return await created.dispatch('session/list', { args: { _request: {} } }, this.lifetime.signal)
-    } catch (error) {
-      if (this.lifetime.signal.aborted || this.stopped) throw error
-      return undefined
-    } finally {
-      await created.dispose?.().catch(() => undefined)
-    }
-  }
-
-  private canPublish(generation: number): boolean {
-    return generation === this.generation && !this.stopped && (this.eventsReady || this.eventsBlocked)
-  }
-
-  private async runLoop(): Promise<void> {
-    let attempt = 0
-    while (!this.stopped) {
-      const peer = this.ensurePeer()
-      if (peer === undefined) return
-      try {
-        await this.consumeOnce(peer)
-      } catch (error) {
-        // The official Gateway refuses `$events` unless the Peer can answer.
-        // Retrying that open only invalidates a list the client still needs.
-        if (isInteractionsForbidden(error)) {
-          this.eventsBlocked = true
-          return
-        }
-      }
-      if (this.stopped) return
-      this.invalidate()
-      attempt += 1
-      await this.pauseBeforeRetry(attempt)
-      if (this.stopped) return
-    }
-  }
-
-  private async runControlLoop(): Promise<void> {
-    let attempt = 0
-    while (!this.stopped) {
-      const peer = this.ensurePeer()
-      if (peer === undefined) return
-      let failed = false
-      try {
-        await this.consumeControl(peer)
-      } catch (error) {
-        if (this.stopped || this.lifetime.signal.aborted) return
-        // `session/control` is the passive membership feed. A Gateway that
-        // cannot serve it must not spin, and must not drop a list `$events`
-        // is still patching.
-        if (isTerminalControlError(error)) return
-        failed = true
-      }
-      if (this.stopped) return
-      attempt = failed ? attempt + 1 : 1
-      await this.pauseBeforeRetry(attempt)
-    }
-  }
-
-  private async consumeControl(peer: LocalTypertGateway): Promise<void> {
-    const controller = new AbortController()
-    const onStop = () => controller.abort()
-    if (this.lifetime.signal.aborted) return
-    this.lifetime.signal.addEventListener('abort', onStop, { once: true })
-    let iterator: AsyncIterator<unknown> | undefined
-    try {
-      const source = await peer.open('session/control', { args: {} }, controller.signal)
-      iterator = source[Symbol.asyncIterator]()
-      while (!this.stopped) {
-        const next = await nextFrame(iterator, this.lifetime.signal)
-        if (next.done || this.stopped) return
-        this.noteControlFrame(next.value)
-      }
-    } finally {
-      this.lifetime.signal.removeEventListener('abort', onStop)
-      await iterator?.return?.().catch(() => undefined)
-    }
-  }
-
-  private queueRefresh(): void {
-    if (this.stopped || !this.serves()) return
-    if (this.fill !== undefined) {
-      this.refreshAgain = true
-      this.holdSnapshot()
-      return
-    }
-    this.holdSnapshot()
-    void this.beginFill()
-  }
-
-  private hasSession(sessionId: string): boolean {
-    return this.rows.some(row => row.sessionId === sessionId)
-  }
-
-  private missingIds(rows: readonly Record<string, unknown>[], ids: ReadonlySet<string>): string[] {
-    if (ids.size === 0) return []
-    const present = new Set(rows.map(row => row.sessionId))
-    return [...ids].filter(id => !present.has(id))
-  }
-
-  private settlePresentSessions(): void {
-    for (const id of this.pendingControlIds) {
-      if (!this.hasSession(id)) continue
-      this.pendingControlIds.delete(id)
-      this.controlMisses.delete(id)
-      this.ignoredControlUntil.delete(id)
-    }
-    for (const id of this.requiredSessionIds) {
-      if (this.hasSession(id)) this.requiredSessionIds.delete(id)
-    }
-    for (const id of this.controlMisses.keys()) {
-      if (!this.hasSession(id)) continue
-      this.controlMisses.delete(id)
-      this.ignoredControlUntil.delete(id)
-    }
-  }
-
-  private controlIgnored(id: string): boolean {
-    const until = this.ignoredControlUntil.get(id)
-    if (until === undefined) return false
-    if (until <= Date.now()) {
-      this.ignoredControlUntil.delete(id)
-      return false
-    }
-    return true
-  }
-
-  /** @returns true when another read is still scheduled. */
-  private noteControlMisses(ids: readonly string[]): boolean {
-    let waiting = false
-    for (const id of ids) {
-      const count = (this.controlMisses.get(id) ?? 0) + 1
-      if (count >= 3) {
-        this.controlMisses.delete(id)
-        this.ignoredControlUntil.set(id, Date.now() + 5_000)
-        if (this.ignoredControlUntil.size > 1024) this.ignoredControlUntil.clear()
-        continue
-      }
-      this.controlMisses.set(id, count)
-      waiting = true
-    }
-    if (waiting) this.scheduleControlRetry()
-    return waiting
-  }
-
-  private scheduleControlRetry(): void {
-    if (this.controlRetry !== undefined || this.stopped) return
-    const token = this.controlRetryToken
-    const delay = this.controlRetryDelay ?? ((attempt: number) => this.pauseBeforeRetry(attempt))
-    this.controlRetry = delay(1).then(() => {
-      if (this.controlRetryToken === token) this.controlRetry = undefined
-      if (this.stopped || token !== this.controlRetryToken || this.controlMisses.size === 0) return
-      this.queueRefresh()
-    }, () => {
-      if (this.controlRetryToken === token) this.controlRetry = undefined
-    })
-  }
-
-  /** Unpublish without forgetting rows the next authoritative list still needs to merge. */
-  private holdSnapshot(): void {
-    this.generation += 1
-    this.published = false
-    this.controlFollowUp = false
-    this.requiredFollowUp = false
-  }
-
-  private preview(rows: readonly Record<string, unknown>[]): Record<string, unknown>[] {
-    let next = rows.map(row => ({ ...row }))
-    for (const patch of this.buffer) next = applyPatch(next, patch)
-    return next
-  }
-
-  private async consumeOnce(peer: LocalTypertGateway): Promise<void> {
-    const controller = new AbortController()
-    const onStop = () => controller.abort()
-    if (this.lifetime.signal.aborted) return
-    this.lifetime.signal.addEventListener('abort', onStop, { once: true })
-    let iterator: AsyncIterator<unknown> | undefined
-    try {
-      const source = await peer.open('$events', { args: {} }, controller.signal)
-      iterator = source[Symbol.asyncIterator]()
-      let ready = false
-      while (!this.stopped) {
-        const next = await nextFrame(iterator, this.lifetime.signal)
-        if (next.done || this.stopped) return
-        if (!ready) {
-          if (isReadyFrame(next.value)) {
-            ready = true
-            this.eventsReady = true
-          }
-          continue
-        }
-        const patch = parseSessionPatch(next.value)
-        if (patch !== undefined) this.ingest(patch)
-      }
-    } finally {
-      this.lifetime.signal.removeEventListener('abort', onStop)
-      await iterator?.return?.().catch(() => undefined)
-    }
-  }
-
-  private ingest(patch: SessionPatch): void {
-    if (this.stopped || (!this.eventsReady && !this.eventsBlocked)) return
-    this.ingestForwarded(patch)
-  }
-
-  private ingestForwarded(patch: SessionPatch): void {
-    if (this.stopped) return
-    if (patch.kind === 'remove') this.installedSessionIds.delete(patch.sessionId)
-    if (!this.published) {
-      this.buffer.push(patch)
-      return
-    }
-    this.rows = applyPatch(this.rows, patch)
-    if (patch.kind === 'upsert') this.settlePresentSessions()
-  }
-
-  private invalidate(): void {
-    this.generation += 1
-    this.eventsReady = false
-    this.published = false
-    this.rows = []
-    this.buffer = []
-    this.controlFollowUp = false
-    this.requiredFollowUp = false
-    this.refreshAgain = false
-    this.pendingControlIds.clear()
-    this.controlMisses.clear()
-    this.controlRetryToken += 1
-    this.controlRetry = undefined
-  }
-
-  private async pauseBeforeRetry(attempt: number): Promise<void> {
-    if (this.retryDelay !== undefined) {
-      await this.retryDelay(attempt)
-      return
-    }
-    const delay = Math.min(200 * 2 ** Math.min(Math.max(attempt, 1) - 1, 5), 5_000)
-    await new Promise<void>(resolve => {
-      if (this.lifetime.signal.aborted) {
-        resolve()
-        return
-      }
-      const finish = () => {
-        clearTimeout(timer)
-        this.lifetime.signal.removeEventListener('abort', finish)
-        resolve()
-      }
-      const timer = setTimeout(finish, delay)
-      timer.unref?.()
-      this.lifetime.signal.addEventListener('abort', finish, { once: true })
-    })
-  }
-
-  private ensurePeer(): LocalTypertGateway | undefined {
-    if (this.stopped) return undefined
-    if (this.peer !== undefined) return this.peer
-    if (this.peerAttempted) return undefined
-    this.peerAttempted = true
-    const created = this.gateway?.createPeer?.({ interactions: 'none' })
-    if (created === undefined || created === this.gateway) return undefined
-    this.peer = created
-    return created
-  }
-}
-
-/** Empty `session/list` bodies used by current clients. Paginated requests stay on the live Gateway. */
-export function isFullSessionListPayload(payload: unknown): boolean {
-  if (!isRecord(payload) || !isRecord(payload.args)) return false
-  const top = Object.keys(payload)
-  if (top.length !== 1 || top[0] !== 'args') return false
-  const keys = Object.keys(payload.args)
-  if (keys.length === 0) return true
-  if (keys.length !== 1) return false
-  const key = keys[0]
-  if (key !== '_request' && key !== 'request') return false
-  const request = payload.args[key]
-  return isRecord(request) && Object.keys(request).length === 0
-}
-
-type SessionPatch =
-  | { kind: 'upsert'; row: Record<string, unknown> }
-  | { kind: 'remove'; sessionId: string }
-  | { kind: 'status'; sessionId: string; running: boolean }
-  | { kind: 'activity'; sessionId: string; updatedAt: number }
-
-function parseSessionPatch(frame: unknown): SessionPatch | undefined {
-  if (!isRecord(frame) || frame.type !== 'emit' || typeof frame.event !== 'string' || !Array.isArray(frame.args)) return undefined
-  const args = frame.args
-  switch (frame.event) {
-    case 'api-session/added':
-    case 'api-session/updated': {
-      const row = copyRow(args[0])
-      return typeof row?.sessionId === 'string' && row.sessionId.length > 0 ? { kind: 'upsert', row } : undefined
-    }
-    case 'api-session/removed': {
-      const sessionId = args[0]
-      return typeof sessionId === 'string' && sessionId.length > 0 ? { kind: 'remove', sessionId } : undefined
-    }
-    case 'api-session/status': {
-      const sessionId = args[0]
-      const running = args[1]
-      return typeof sessionId === 'string' && sessionId.length > 0 && typeof running === 'boolean'
-        ? { kind: 'status', sessionId, running }
-        : undefined
-    }
-    case 'api-session/activity': {
-      const sessionId = args[0]
-      const updatedAt = args[1]
-      return typeof sessionId === 'string' && sessionId.length > 0 && typeof updatedAt === 'number' && Number.isFinite(updatedAt)
-        ? { kind: 'activity', sessionId, updatedAt }
-        : undefined
-    }
-    default:
-      return undefined
-  }
-}
-
-function applyPatch(rows: readonly Record<string, unknown>[], patch: SessionPatch): Record<string, unknown>[] {
-  switch (patch.kind) {
-    case 'upsert': {
-      const index = rows.findIndex(row => row.sessionId === patch.row.sessionId)
-      if (index < 0) return [...rows, { ...patch.row }]
-      const next = rows.slice()
-      next[index] = { ...rows[index], ...patch.row }
-      return next
-    }
-    case 'remove':
-      return rows.filter(row => row.sessionId !== patch.sessionId)
-    case 'status': {
-      const index = rows.findIndex(row => row.sessionId === patch.sessionId)
-      if (index < 0) return rows.slice()
-      const next = rows.slice()
-      next[index] = { ...rows[index], running: patch.running }
-      return next
-    }
-    case 'activity': {
-      const index = rows.findIndex(row => row.sessionId === patch.sessionId)
-      if (index < 0) return rows.slice()
-      const current = rows[index]?.updatedAt
-      const baseline = typeof current === 'number' && Number.isFinite(current) ? current : Number.NEGATIVE_INFINITY
-      if (!(patch.updatedAt > baseline)) return rows.slice()
-      const next = rows.slice()
-      next[index] = { ...rows[index], updatedAt: patch.updatedAt }
-      return next
-    }
-  }
-}
-
-type ListShape =
-  | { kind: 'array' }
-  | { kind: 'items' | 'sessions'; extras: Record<string, unknown> }
-
-function captureList(result: TypertRpcResult): { rows: Record<string, unknown>[]; shape: ListShape } | undefined {
-  if (!result.ok) return undefined
-  if (Array.isArray(result.value)) return { rows: rowsFrom(result.value), shape: { kind: 'array' } }
-  if (!isRecord(result.value)) return undefined
-  if (Array.isArray(result.value.items)) {
-    return { rows: rowsFrom(result.value.items), shape: { kind: 'items', extras: extrasExcept(result.value, 'items') } }
-  }
-  if (Array.isArray(result.value.sessions)) {
-    return { rows: rowsFrom(result.value.sessions), shape: { kind: 'sessions', extras: extrasExcept(result.value, 'sessions') } }
-  }
-  return undefined
-}
-
-function presentList(shape: ListShape, rows: readonly Record<string, unknown>[]): TypertRpcResult {
-  const items = copyRows(rows)
-  if (shape.kind === 'array') return { ok: true, value: items }
-  return { ok: true, value: { ...shape.extras, [shape.kind]: items } }
-}
-
-function extrasExcept(value: Record<string, unknown>, key: string): Record<string, unknown> {
-  const extras: Record<string, unknown> = {}
-  for (const [name, item] of Object.entries(value)) {
-    if (name === key || name === '__proto__' || name === 'prototype' || name === 'constructor') continue
-    extras[name] = item
-  }
-  return extras
-}
-
-function rowsFrom(items: readonly unknown[]): Record<string, unknown>[] {
-  return items.flatMap(item => {
-    const row = copyRow(item)
-    return row === undefined ? [] : [row]
-  })
-}
-
-function isInteractionsForbidden(error: unknown): boolean {
-  return isRecord(error) && error.code === 'gateway/interactions-forbidden'
-}
-
-function isTerminalControlError(error: unknown): boolean {
-  return isRecord(error) && (
-    error.code === 'gateway/interactions-forbidden'
-    || error.code === 'gateway/invocation-unavailable'
-    || error.code === 'gateway/not-found'
-  )
-}
-
-function controlSessionIds(frame: unknown): string[] {
-  if (!isRecord(frame)) return []
-  if (frame.type === 'baseline' && isRecord(frame.value) && isRecord(frame.value.projections)) {
-    return Object.keys(frame.value.projections).filter(id =>
-      id.length > 0 && id !== '__proto__' && id !== 'prototype' && id !== 'constructor')
-  }
-  if (frame.type === 'projection' && typeof frame.sessionId === 'string' && frame.sessionId.length > 0) {
-    return [frame.sessionId]
-  }
-  return []
-}
-
-function copyRows(rows: readonly Record<string, unknown>[]): Record<string, unknown>[] {
-  return rows.map(row => ({ ...row }))
-}
-
-function copyRow(value: unknown): Record<string, unknown> | undefined {
-  if (!isRecord(value)) return undefined
-  const row: Record<string, unknown> = {}
-  for (const [key, item] of Object.entries(value)) {
-    if (key === '__proto__' || key === 'prototype' || key === 'constructor') continue
-    row[key] = item
-  }
-  return row
-}
-
-function isReadyFrame(value: unknown): boolean {
-  return isRecord(value) && value.type === 'ready'
-}
+const SESSION_LIST_ROW_BUDGET = 2_048
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function throwIfAborted(signal: AbortSignal | undefined): void {
-  if (signal?.aborted) throw abortReason(signal)
-}
+function filterSessionProjections(session: unknown): unknown {
+  if (!isRecord(session) || !isRecord(session.projections) || !isRecord(session.projections.values)) {
+    return session
+  }
+  const originalValues = session.projections.values
+  const filteredValues: Record<string, unknown> = {}
+  let changed = false
 
-function waitForCaller(fill: Promise<TypertRpcResult>, caller?: AbortSignal): Promise<TypertRpcResult> {
-  if (caller === undefined) return fill
-  throwIfAborted(caller)
-  return new Promise((resolve, reject) => {
-    const onAbort = () => {
-      cleanup()
-      reject(abortReason(caller))
+  for (const [key, value] of Object.entries(originalValues)) {
+    if (DANGEROUS_KEYS.has(key)) {
+      changed = true
+      continue
     }
-    const cleanup = () => caller.removeEventListener('abort', onAbort)
-    caller.addEventListener('abort', onAbort, { once: true })
-    fill.then(result => {
-      cleanup()
-      if (caller.aborted) reject(abortReason(caller))
-      else resolve(result)
-    }, error => {
-      cleanup()
-      if (caller.aborted) reject(abortReason(caller))
-      else reject(error)
-    })
-  })
-}
+    const isWhitelisted = SESSION_PROJECTION_WHITELIST.has(key)
+    const limitBytes = isWhitelisted ? MAX_WHITELIST_PROJECTION_BYTES : MAX_UNKNOWN_PROJECTION_BYTES
+    try {
+      const serialized = JSON.stringify(value)
+      if (typeof serialized === 'string' && Buffer.byteLength(serialized, 'utf8') <= limitBytes) {
+        filteredValues[key] = value
+      } else {
+        changed = true
+      }
+    } catch {
+      changed = true
+    }
+  }
 
-function abortReason(signal: AbortSignal): unknown {
-  return signal.reason ?? new DOMException('The operation was aborted', 'AbortError')
-}
+  if (!changed) return session
 
-function describeFailure(peer: LocalTypertGateway, error: unknown): { code: string; message: string; details: Record<string, unknown> } {
-  try {
-    return peer.failure(error)
-  } catch {
-    return { code: 'FAILED', message: 'The session catalog read failed.', details: {} }
+  return {
+    ...session,
+    projections: {
+      ...session.projections,
+      values: filteredValues,
+    },
   }
 }
 
-function nextFrame(iterator: AsyncIterator<unknown>, signal: AbortSignal): Promise<IteratorResult<unknown>> {
-  if (signal.aborted) return Promise.resolve({ value: undefined, done: true })
-  return new Promise((resolve, reject) => {
+function trimSessionCatalogRows(
+  endpoint: string | undefined,
+  items: unknown[],
+  archivedSet?: ReadonlySet<string>,
+): unknown[] {
+  if (endpoint !== 'session/list' || items.length <= SESSION_LIST_ROW_BUDGET) return items
+  const roots = items.filter(isListableRemoteSession)
+  const kept = roots.length > 0 ? roots : items
+  if (kept.length <= SESSION_LIST_ROW_BUDGET) return kept
+  return kept.slice().sort((left, right) => {
+    const leftArchived = isArchivedRow(left, archivedSet) ? 1 : 0
+    const rightArchived = isArchivedRow(right, archivedSet) ? 1 : 0
+    if (leftArchived !== rightArchived) return leftArchived - rightArchived
+    return updatedAtOf(right) - updatedAtOf(left)
+  }).slice(0, SESSION_LIST_ROW_BUDGET)
+}
+
+function isListableRemoteSession(session: unknown): boolean {
+  return isRecord(session) && session.parentSessionId === undefined && session.origin === undefined
+}
+
+function updatedAtOf(session: unknown): number {
+  return isRecord(session) && typeof session.updatedAt === 'number' ? session.updatedAt : 0
+}
+
+function normalizeArchivedSet(archivedSessionIds?: readonly string[]): Set<string> {
+  if (archivedSessionIds === undefined || archivedSessionIds.length === 0) return new Set()
+  const set = new Set<string>()
+  for (const id of archivedSessionIds) {
+    if (typeof id === 'string' && id.length > 0) set.add(id)
+  }
+  return set
+}
+
+function isArchivedRow(session: unknown, archivedSet?: ReadonlySet<string>): boolean {
+  return isRecord(session)
+    && typeof session.sessionId === 'string'
+    && archivedSet !== undefined
+    && archivedSet.has(session.sessionId)
+}
+
+function collectArchivedAndSubagentIds(items: unknown[], archivedSet: ReadonlySet<string>): Set<string> {
+  const result = new Set<string>()
+  if (archivedSet.size === 0) return result
+  const rowById = new Map<string, Record<string, unknown>>()
+  for (const item of items) {
+    if (isRecord(item) && typeof item.sessionId === 'string' && item.sessionId.length > 0 && !rowById.has(item.sessionId)) {
+      rowById.set(item.sessionId, item)
+    }
+  }
+  for (const item of items) {
+    if (!isRecord(item) || typeof item.sessionId !== 'string' || item.sessionId.length === 0) continue
+    if (archivedSet.has(item.sessionId)) {
+      result.add(item.sessionId)
+      continue
+    }
+    if (item.origin !== 'subagent') continue
+    const visited = new Set<string>([item.sessionId])
+    let cursor = typeof item.parentSessionId === 'string' ? item.parentSessionId : undefined
+    while (cursor !== undefined && cursor.length > 0 && !visited.has(cursor)) {
+      visited.add(cursor)
+      if (archivedSet.has(cursor)) {
+        result.add(item.sessionId)
+        break
+      }
+      const parent = rowById.get(cursor)
+      if (parent === undefined || parent.origin !== 'subagent') break
+      cursor = typeof parent.parentSessionId === 'string' ? parent.parentSessionId : undefined
+    }
+  }
+  return result
+}
+
+function nonEmptyTitle(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim().length > 0 ? value : undefined
+}
+
+function extractArchivedTitle(session: Record<string, unknown>): string | undefined {
+  const topTitle = nonEmptyTitle(session.title)
+  if (topTitle !== undefined) return topTitle
+  const values = isRecord(session.projections) && isRecord(session.projections.values)
+    ? session.projections.values
+    : undefined
+  if (values === undefined) return undefined
+  const directTitle = nonEmptyTitle(values.title)
+  if (directTitle !== undefined) return directTitle
+  const metadataTitle = isRecord(values.sessionListMetadata) ? nonEmptyTitle(values.sessionListMetadata.title) : undefined
+  if (metadataTitle !== undefined) return metadataTitle
+  return nonEmptyTitle(values.sessionTitle)
+    ?? nonEmptyTitle(values.conversationTitle)
+    ?? nonEmptyTitle(values.label)
+    ?? nonEmptyTitle(values.name)
+}
+
+function stripArchivedSessionProjections(session: unknown): unknown {
+  if (!isRecord(session)) return session
+  const title = extractArchivedTitle(session)
+  const hasTitle = typeof session.title === 'string' && session.title !== ''
+  const hasProjections = isRecord(session.projections)
+  if (!hasProjections && (hasTitle || title === undefined)) return session
+  return {
+    ...session,
+    ...(!hasTitle && title !== undefined ? { title } : {}),
+    ...(hasProjections
+      ? {
+          projections: {
+            ...((session.projections as Record<string, unknown>).asOfSeq === undefined
+              ? {}
+              : { asOfSeq: (session.projections as Record<string, unknown>).asOfSeq }),
+            values: title === undefined ? {} : { title },
+          },
+        }
+      : {}),
+  }
+}
+
+function filterArchivedSessionRows(
+  endpoint: string | undefined,
+  items: unknown[],
+  options?: FilterSessionListOptions,
+  archivedSet?: ReadonlySet<string>,
+  archivedOrSubagentIds?: ReadonlySet<string>,
+): unknown[] {
+  if (endpoint !== 'session/list') return items
+  const archivedFilter = options?.archivedFilter ?? 'all'
+  if (archivedFilter === 'all') return items
+  if (options?.archivedSessionIds === undefined) {
+    return archivedFilter === 'archived' ? [] : items
+  }
+  const effectiveSet = archivedSet ?? normalizeArchivedSet(options.archivedSessionIds)
+  if (archivedFilter === 'archived') {
+    return items.filter(session => isArchivedRow(session, effectiveSet))
+  }
+  if (effectiveSet.size === 0) return items
+  const excluded = archivedOrSubagentIds ?? collectArchivedAndSubagentIds(items, effectiveSet)
+  return items.filter(item => !isRecord(item) || typeof item.sessionId !== 'string' || !excluded.has(item.sessionId))
+}
+
+function transformSessionListResult(result: TypertRpcResult, transform: (items: unknown[]) => unknown[]): TypertRpcResult {
+  if (!result || !result.ok) return result
+  if (isRecord(result.value)) {
+    let changed = false
+    const updated = { ...result.value }
+    if (Array.isArray(result.value.items)) {
+      updated.items = transform(result.value.items)
+      changed = true
+    }
+    if (Array.isArray(result.value.sessions)) {
+      updated.sessions = transform(result.value.sessions)
+      changed = true
+    }
+    if (changed) return { ...result, value: updated }
+  }
+  if (Array.isArray(result.value)) {
+    return {
+      ...result,
+      value: transform(result.value),
+    }
+  }
+  return result
+}
+
+/**
+ * Harness 0.2.2 dropped the top-level `title` from SessionSummary rows; the
+ * durable title stays in the projection block, so Remote lists render blank
+ * names unless the Host lifts it back onto the row.
+ */
+function withSessionRowTitle(session: unknown): unknown {
+  if (!isRecord(session) || (typeof session.title === 'string' && session.title !== '')) return session
+  const values = isRecord(session.projections) ? session.projections.values : undefined
+  const title = isRecord(values) ? values.title : undefined
+  return typeof title === 'string' && title !== '' ? { ...session, title } : session
+}
+
+export function filterSessionListProjections(result: TypertRpcResult): TypertRpcResult
+export function filterSessionListProjections(
+  endpoint: string,
+  result: TypertRpcResult,
+  options?: FilterSessionListOptions,
+): TypertRpcResult
+export function filterSessionListProjections(
+  resultOrEndpoint: TypertRpcResult | string,
+  maybeResult?: TypertRpcResult,
+  options?: FilterSessionListOptions,
+): TypertRpcResult {
+  const endpoint = typeof resultOrEndpoint === 'string' ? resultOrEndpoint : undefined
+  const result = endpoint === undefined ? resultOrEndpoint as TypertRpcResult : maybeResult!
+  if (endpoint !== undefined && endpoint !== 'session/list' && endpoint !== 'session/search') return result
+  const archivedSet = options?.archivedSessionIds === undefined ? undefined : normalizeArchivedSet(options.archivedSessionIds)
+  return transformSessionListResult(result, items => {
+    const archivedOrSubagentIds = endpoint === 'session/list' && archivedSet !== undefined && archivedSet.size > 0
+      ? collectArchivedAndSubagentIds(items, archivedSet)
+      : undefined
+    const filtered = trimSessionCatalogRows(
+      endpoint,
+      filterArchivedSessionRows(endpoint, items, options, archivedSet, archivedOrSubagentIds),
+      archivedSet,
+    )
+      .map(filterSessionProjections)
+      .map(withSessionRowTitle)
+    return archivedOrSubagentIds !== undefined && archivedOrSubagentIds.size > 0
+      ? filtered.map(item => isRecord(item) && typeof item.sessionId === 'string' && archivedOrSubagentIds.has(item.sessionId)
+          ? stripArchivedSessionProjections(item)
+          : item)
+      : filtered
+  })
+}
+
+function sanitizeSessionListResult(result: TypertRpcResult): TypertRpcResult {
+  return transformSessionListResult(result, items => items
+    .map(filterSessionProjections)
+    .map(withSessionRowTitle))
+}
+
+function projectSessionListResult(
+  sanitizedResult: TypertRpcResult,
+  options?: FilterSessionListOptions,
+): TypertRpcResult {
+  const archivedSet = options?.archivedSessionIds === undefined ? undefined : normalizeArchivedSet(options.archivedSessionIds)
+  return transformSessionListResult(sanitizedResult, items => {
+    const archivedOrSubagentIds = archivedSet !== undefined && archivedSet.size > 0
+      ? collectArchivedAndSubagentIds(items, archivedSet)
+      : undefined
+    const projected = trimSessionCatalogRows(
+      'session/list',
+      filterArchivedSessionRows('session/list', items, options, archivedSet, archivedOrSubagentIds),
+      archivedSet,
+    )
+    return archivedOrSubagentIds !== undefined && archivedOrSubagentIds.size > 0
+      ? projected.map(item => isRecord(item) && typeof item.sessionId === 'string' && archivedOrSubagentIds.has(item.sessionId)
+          ? stripArchivedSessionProjections(item)
+          : item)
+      : projected
+  })
+}
+
+function extractSessionRows(result: TypertRpcResult): unknown[] {
+  if (!result || !result.ok) return []
+  if (isRecord(result.value)) {
+    if (Array.isArray(result.value.items)) return result.value.items
+    if (Array.isArray(result.value.sessions)) return result.value.sessions
+    return []
+  }
+  return Array.isArray(result.value) ? result.value : []
+}
+
+export function countSessionListRows(result: TypertRpcResult): number {
+  return extractSessionRows(result).length
+}
+
+export type DefaultSessionListPayloadKey = 'empty' | '_request'
+
+/**
+ * Only cache canonical zero-filter `session/list` requests so capability probes
+ * and future scoped/paginated parameters pass straight through. Keep `'empty'`
+ * (`{ args: {} }`) and `'_request'` (`{ args: { _request: {} } }`) isolated so
+ * strict Typert gateways rejecting one shape never poison or bypass the other.
+ */
+export function defaultSessionListPayloadKey(payload: unknown): DefaultSessionListPayloadKey | undefined {
+  if (!isRecord(payload)) return undefined
+  const topKeys = Object.keys(payload)
+  if (topKeys.length !== 1 || topKeys[0] !== 'args') return undefined
+  const args = payload.args
+  if (!isRecord(args)) return undefined
+  const argKeys = Object.keys(args)
+  if (argKeys.length === 0) return 'empty'
+  if (argKeys.length !== 1 || argKeys[0] !== '_request') return undefined
+  const inner = args._request
+  return isRecord(inner) && Object.keys(inner).length === 0 ? '_request' : undefined
+}
+
+export function isDefaultSessionListPayload(payload: unknown): boolean {
+  return defaultSessionListPayloadKey(payload) !== undefined
+}
+
+/**
+ * Runtime-level short-TTL cache and single-flight coordinator for unfiltered
+ * `session/list` scans across connected clients and Host workspace checks.
+ */
+export class HostSessionListCache {
+  private readonly ttlMs: number
+  private readonly scanTimeoutMs: number
+  private readonly now: () => number
+  private readonly monotonicNow: () => number
+  private readonly readArchivedSessionIds?: ReadArchivedSessionIds
+  private readonly lifetime = new AbortController()
+  private readonly activeScans = new Set<InFlightSessionListScan>()
+  private scanGateway?: LocalTypertGateway
+  private ownedPeer?: LocalTypertGateway
+  private closed = false
+  private epoch = 0
+  private minValidEpoch = 0
+  private readonly cached = new Map<DefaultSessionListPayloadKey, CachedSessionList>()
+  private readonly inFlight = new Map<DefaultSessionListPayloadKey, InFlightSessionListScan>()
+
+  constructor(
+    private readonly localGateway?: LocalTypertGateway,
+    options: HostSessionListCacheOptions = {},
+  ) {
+    this.ttlMs = options.ttlMs ?? DEFAULT_SESSION_LIST_CACHE_TTL_MS
+    this.scanTimeoutMs = options.scanTimeoutMs ?? DEFAULT_SESSION_LIST_SCAN_TIMEOUT_MS
+    this.now = options.now ?? (() => Date.now())
+    this.monotonicNow = options.monotonicNow ?? (() => performance.now())
+    this.readArchivedSessionIds = options.readArchivedSessionIds
+  }
+
+  async get(
+    payload: unknown,
+    signal: AbortSignal,
+    archivedFilter: SessionListArchivedFilter = 'all',
+  ): Promise<SessionListLookupResult> {
+    signal.throwIfAborted()
+    if (this.closed) {
+      throw new DOMException('The session list cache is closed.', 'AbortError')
+    }
+    const key = defaultSessionListPayloadKey(payload)
+    if (key === undefined) {
+      throw new RpcError('INVALID_MESSAGE', 'Only canonical default session/list payloads can be cached.')
+    }
+    const cached = this.readValidCache(key)
+    if (cached !== undefined) {
+      const projected = this.projectOutcome(cached, archivedFilter)
+      return {
+        result: projected.result,
+        cache: 'hit',
+        scannedCount: cached.scannedCount,
+        returnedCount: projected.returnedCount,
+        scanDurationMs: 0,
+      }
+    }
+    const waiter = this.createWaiterBudget(signal)
+    try {
+      const existing = this.inFlight.get(key)
+      if (existing !== undefined) {
+        this.extendScanTimeout(existing)
+        try {
+          const outcome = await waitWithSignal(existing.promise, waiter.signal)
+          const projected = this.projectOutcome(outcome, archivedFilter)
+          return {
+            result: projected.result,
+            cache: 'coalesced',
+            scannedCount: outcome.scannedCount,
+            returnedCount: projected.returnedCount,
+            scanDurationMs: outcome.scanDurationMs,
+          }
+        } catch (error) {
+          if (!existing.timedOut || waiter.signal.aborted || this.closed) {
+            throw error
+          }
+          const refreshed = this.readValidCache(key)
+          if (refreshed !== undefined) {
+            const projected = this.projectOutcome(refreshed, archivedFilter)
+            return {
+              result: projected.result,
+              cache: 'hit',
+              scannedCount: refreshed.scannedCount,
+              returnedCount: projected.returnedCount,
+              scanDurationMs: 0,
+            }
+          }
+        }
+      }
+      if (this.closed) {
+        throw new DOMException('The session list cache is closed.', 'AbortError')
+      }
+      const nextExisting = this.inFlight.get(key)
+      if (nextExisting !== undefined) {
+        this.extendScanTimeout(nextExisting)
+        const outcome = await waitWithSignal(nextExisting.promise, waiter.signal)
+        const projected = this.projectOutcome(outcome, archivedFilter)
+        return {
+          result: projected.result,
+          cache: 'coalesced',
+          scannedCount: outcome.scannedCount,
+          returnedCount: projected.returnedCount,
+          scanDurationMs: outcome.scanDurationMs,
+        }
+      }
+      const scan = this.startScan(key, payload)
+      const outcome = await waitWithSignal(scan.promise, waiter.signal)
+      const projected = this.projectOutcome(outcome, archivedFilter)
+      return {
+        result: projected.result,
+        cache: 'miss',
+        scannedCount: outcome.scannedCount,
+        returnedCount: projected.returnedCount,
+        scanDurationMs: outcome.scanDurationMs,
+      }
+    } finally {
+      waiter.dispose()
+    }
+  }
+
+  async resolveWorkspaceRoot(sessionId: string, signal: AbortSignal): Promise<string | undefined> {
+    signal.throwIfAborted()
+    const cachedRoot = this.readValidCache('_request')?.workspaceRoots.get(sessionId)
+      ?? this.readValidCache('empty')?.workspaceRoots.get(sessionId)
+    if (cachedRoot !== undefined) {
+      return cachedRoot
+    }
+    if (this.closed) return undefined
+    const waiter = this.createWaiterBudget(signal)
+    try {
+      const existing = this.inFlight.get('_request') ?? this.inFlight.get('empty')
+      if (existing !== undefined) {
+        this.extendScanTimeout(existing)
+        try {
+          const outcome = await waitWithSignal(existing.promise, waiter.signal)
+          signal.throwIfAborted()
+          if (existing.key === '_request' || outcome.sanitizedResult.ok === true) {
+            return outcome.workspaceRoots.get(sessionId)
+          }
+        } catch (error) {
+          if (!existing.timedOut || waiter.signal.aborted || this.closed) {
+            throw error
+          }
+        }
+        if (this.closed) return undefined
+      }
+      const nextExisting = this.inFlight.get('_request')
+      if (nextExisting !== undefined) {
+        this.extendScanTimeout(nextExisting)
+        const outcome = await waitWithSignal(nextExisting.promise, waiter.signal)
+        signal.throwIfAborted()
+        return outcome.workspaceRoots.get(sessionId)
+      }
+      const scan = this.startScan('_request', { args: { _request: {} } })
+      const outcome = await waitWithSignal(scan.promise, waiter.signal)
+      signal.throwIfAborted()
+      return outcome.workspaceRoots.get(sessionId)
+    } finally {
+      waiter.dispose()
+    }
+  }
+
+  invalidate(): void {
+    this.minValidEpoch = ++this.epoch
+    this.cached.clear()
+    this.inFlight.clear()
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return
+    this.closed = true
+    const closeError = new DOMException('The session list cache is closed.', 'AbortError')
+    for (const scan of this.activeScans) {
+      if (scan.timer !== undefined) {
+        clearTimeout(scan.timer)
+        scan.timer = undefined
+      }
+      if (!scan.controller.signal.aborted) {
+        scan.controller.abort(closeError)
+      }
+    }
+    this.activeScans.clear()
+    this.invalidate()
+    if (!this.lifetime.signal.aborted) {
+      this.lifetime.abort(closeError)
+    }
+    const peer = this.ownedPeer
+    this.ownedPeer = undefined
+    this.scanGateway = undefined
+    await peer?.dispose?.().catch(() => undefined)
+  }
+
+  private projectOutcome(
+    outcome: SessionListScanOutcome,
+    archivedFilter: SessionListArchivedFilter,
+  ): SessionListProjectionEntry {
+    const archivedSessionIds = readArchivedSessionIdsSafe(this.readArchivedSessionIds)
+    const projectionKey = archivedSessionIds === undefined
+      ? `${archivedFilter}:undefined`
+      : `${archivedFilter}:${archivedSessionIds.length}:${archivedSessionIds.join('\u0000')}`
+    const hit = outcome.projections.get(projectionKey)
+    if (hit !== undefined) return hit
+    const result = projectSessionListResult(outcome.sanitizedResult, { archivedSessionIds, archivedFilter })
+    const entry: SessionListProjectionEntry = {
+      result,
+      returnedCount: countSessionListRows(result),
+    }
+    if (outcome.projections.size >= 8) {
+      outcome.projections.clear()
+    }
+    outcome.projections.set(projectionKey, entry)
+    return entry
+  }
+
+  private readValidCache(key: DefaultSessionListPayloadKey): CachedSessionList | undefined {
+    const entry = this.cached.get(key)
+    if (entry === undefined) return undefined
+    if (entry.expiresAt > this.now()) return entry
+    this.cached.delete(key)
+    return undefined
+  }
+
+  private ensureGateway(): LocalTypertGateway {
+    if (this.closed || this.localGateway?.supportsCarrier !== true) {
+      throw new RpcError('HARNESS_UNAVAILABLE', 'The Host Harness gateway is unavailable.')
+    }
+    if (this.scanGateway !== undefined) return this.scanGateway
+    const peer = this.localGateway.createPeer?.({ interactions: 'none' })
+    if (peer !== undefined && peer !== this.localGateway) {
+      this.ownedPeer = peer
+      this.scanGateway = peer
+    } else {
+      this.scanGateway = this.localGateway
+    }
+    return this.scanGateway
+  }
+
+  private armScanTimer(scan: InFlightSessionListScan, delayMs: number): void {
+    if (scan.timer !== undefined) {
+      clearTimeout(scan.timer)
+    }
+    scan.timer = setTimeout(() => {
+      scan.timer = undefined
+      scan.timedOut = true
+      if (this.inFlight.get(scan.key) === scan) {
+        this.inFlight.delete(scan.key)
+      }
+      if (!scan.controller.signal.aborted) {
+        scan.controller.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'))
+      }
+    }, Math.max(0, delayMs))
+    scan.timer.unref?.()
+  }
+
+  private extendScanTimeout(scan: InFlightSessionListScan): void {
+    if (this.closed || scan.timedOut || scan.controller.signal.aborted) return
+    const now = this.monotonicNow()
+    const maxDeadline = scan.startedAt + this.scanTimeoutMs * 2
+    const desiredDeadline = Math.min(now + this.scanTimeoutMs, maxDeadline)
+    if (desiredDeadline <= scan.deadlineAt) return
+    scan.deadlineAt = desiredDeadline
+    this.armScanTimer(scan, desiredDeadline - now)
+  }
+
+  private createWaiterBudget(signal: AbortSignal): { signal: AbortSignal; dispose: () => void } {
+    const controller = new AbortController()
+    const timer = setTimeout(() => {
+      if (!controller.signal.aborted) {
+        controller.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'))
+      }
+    }, this.scanTimeoutMs)
+    timer.unref?.()
+    return {
+      signal: AbortSignal.any([signal, controller.signal]),
+      dispose: () => clearTimeout(timer),
+    }
+  }
+
+  private startScan(key: DefaultSessionListPayloadKey, payload: unknown): InFlightSessionListScan {
+    const gateway = this.ensureGateway()
+    const scanEpoch = ++this.epoch
+    const controller = new AbortController()
+    const scanSignal = AbortSignal.any([this.lifetime.signal, controller.signal])
+    const scanStartedAt = this.monotonicNow()
+    const scan: InFlightSessionListScan = {
+      key,
+      epoch: scanEpoch,
+      startedAt: scanStartedAt,
+      deadlineAt: scanStartedAt + this.scanTimeoutMs,
+      timedOut: false,
+      controller,
+      promise: Promise.resolve() as unknown as Promise<SessionListScanOutcome>,
+    }
+    this.activeScans.add(scan)
+    this.armScanTimer(scan, this.scanTimeoutMs)
+    scan.promise = (async (): Promise<SessionListScanOutcome> => {
+      const rawResult = await gateway.dispatch('session/list', payload, scanSignal)
+      const scanDurationMs = Math.max(0, Math.round(this.monotonicNow() - scanStartedAt))
+      const rawRows = extractSessionRows(rawResult)
+      const scannedCount = rawRows.length
+      const workspaceRoots = buildWorkspaceRoots(rawRows)
+      const sanitizedResult = sanitizeSessionListResult(rawResult)
+      const outcome: SessionListScanOutcome = {
+        sanitizedResult,
+        workspaceRoots,
+        scannedCount,
+        scanDurationMs,
+        projections: new Map(),
+      }
+      if (!this.closed && rawResult.ok === true && scanEpoch > this.minValidEpoch && this.ttlMs > 0) {
+        this.cached.set(key, {
+          ...outcome,
+          expiresAt: this.now() + this.ttlMs,
+        })
+      }
+      return outcome
+    })().finally(() => {
+      if (scan.timer !== undefined) {
+        clearTimeout(scan.timer)
+        scan.timer = undefined
+      }
+      this.activeScans.delete(scan)
+      if (this.inFlight.get(key) === scan) {
+        this.inFlight.delete(key)
+      }
+    })
+    void scan.promise.catch(() => undefined)
+    this.inFlight.set(key, scan)
+    return scan
+  }
+}
+
+function buildWorkspaceRoots(rows: readonly unknown[]): Map<string, string> {
+  const roots = new Map<string, string>()
+  for (const row of rows) {
+    if (!isRecord(row) || typeof row.sessionId !== 'string' || row.sessionId.length === 0) continue
+    if (typeof row.cwd !== 'string' || row.cwd.length === 0) continue
+    if (!roots.has(row.sessionId)) {
+      roots.set(row.sessionId, row.cwd)
+    }
+  }
+  return roots
+}
+
+function waitWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'))
+  }
+  return new Promise<T>((resolve, reject) => {
     let settled = false
-    const finish = (result: IteratorResult<unknown>) => {
+    const onAbort = () => {
       if (settled) return
       settled = true
-      signal.removeEventListener('abort', onAbort)
-      resolve(result)
-    }
-    const onAbort = () => {
-      void iterator.return?.().then(() => finish({ value: undefined, done: true }), () => finish({ value: undefined, done: true }))
+      reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'))
     }
     signal.addEventListener('abort', onAbort, { once: true })
-    iterator.next().then(result => finish(result), error => {
-      if (settled) return
-      settled = true
-      signal.removeEventListener('abort', onAbort)
-      reject(error)
-    })
+    promise.then(
+      value => {
+        if (settled) return
+        settled = true
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      error => {
+        if (settled) return
+        settled = true
+        signal.removeEventListener('abort', onAbort)
+        reject(error)
+      },
+    )
   })
 }

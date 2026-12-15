@@ -7,9 +7,9 @@ import {
   Platform,
   Pressable,
   ScrollView,
-  Share,
   StyleSheet,
   Text,
+  TextInput,
   useWindowDimensions,
   View,
 } from 'react-native'
@@ -17,38 +17,58 @@ import * as Clipboard from 'expo-clipboard'
 import { randomUUID } from 'expo-crypto'
 import { File as LocalFile, FileMode, Paths } from 'expo-file-system'
 import * as FileSystem from 'expo-file-system/legacy'
-import { ChevronLeft, Copy, Download, ExternalLink, MoreHorizontal, RefreshCw, Share as ShareIcon, X } from 'lucide-react-native'
+import { ChevronLeft, Copy, Download, ExternalLink, MoreHorizontal, Play, RefreshCw, TextSelect, X } from 'lucide-react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { isRecoverableTransportError } from '../lib/errors'
 import { strings as t } from '../locales/i18n'
 import { browseScope } from '../services/browse-memory'
 import { sessionMediaCache } from '../services/media-cache'
 import { isMessageFilePath, formatSubmittedFileSize } from './chat/submitted-files'
-import { sessionToolsError } from './session-tools-error'
+import { isOutsideWorkspaceError, isUnsupportedSessionTool, sessionToolsError } from './session-tools-error'
+import { chatImageErrorKey } from '../services/chat-image-error'
+import { exportIosFile, isPhotosPermissionDenied, type IosFileDestination } from '../services/ios-file-export'
+import { orphanedVideo, playWorkspaceVideo, resolveStagedVideo, VideoUnavailable, type StagedVideo } from '../services/workspace-video'
+import {
+  cacheDownload, downloadScope, DownloadUnavailable, currentAndroidExport, recordAndroidExport, resolveDownload, workspaceDownloadRef,
+  type DownloadRef, type OfficeCopy,
+} from '../services/download-cache'
+import type { WorkspaceFileStat } from '../services/session-tools'
 import { PdfPreview } from './pdf-preview'
-import type { WorkspaceText } from '../services/session-tools'
 import {
   classifyWorkspaceFile,
   loadWorkspaceDownload,
   loadWorkspacePreview,
-  MAX_DOWNLOAD_BYTES,
+  loadWorkspaceTextPreview,
   PREVIEW_CHUNK_BYTES,
   safeOpenMimeType,
+  sameFileIdentity,
   sanitizeOpenFileName,
+  workspaceVideoExtension,
+  WORKSPACE_PREVIEW_INVALID,
+  WORKSPACE_PREVIEW_TOO_LARGE,
+  WORKSPACE_PREVIEW_UNSUPPORTED,
+  type WorkspaceDownloadProgress,
+  type WorkspaceReader,
 } from '../services/workspace-file-preview'
 
 export { safeOpenMimeType, sanitizeOpenFileName }
+import { workspaceUploadMaxBytes } from '@ds-harness-remote/protocol'
 import { requireSessionTools, useAppStore } from '../state/store'
 import { Alert } from '../ui/alert'
+import { AnimatedEllipsisLabel } from '../ui/animated-ellipsis'
 import { BlurHeaderFrame, Button, IconButton, TopBar } from '../ui/components'
 import { DshFileTypeIcon } from '../ui/dsh-icons'
 import { MarkdownLinkProvider, NativeMarkdown } from '../ui/markdown'
+import { SelectableText } from '../ui/selectable-text'
+import { IosFileActions, iosFileActionLabel } from '../ui/ios-file-actions'
 import { continuousRadius, elevationStyle, monoFontFamily } from '../ui/platform-style'
 import { floatingShadow, radius, spacing, type } from '../ui/theme'
 import { useTheme } from '../ui/theme-context'
 
-const downloads = NativeModules.DshRemoteDownloads as {
+const downloads = (Platform.OS === 'android' ? NativeModules.DshRemoteDownloads : undefined) as {
   supported: boolean
+  chooseVideoPlayer?(uri: string, mimeType: string, title: string): Promise<void>
+  hasPriorExport?(name: string, bytes: number): Promise<boolean>
   prepare(source: string, name: string): Promise<string>
   finish(uri: string, publish: boolean): Promise<void>
 } | undefined
@@ -56,6 +76,38 @@ const downloads = NativeModules.DshRemoteDownloads as {
 const NOTICE_DISMISS_MS = 2500
 const OPEN_CACHE_PREFIX = 'workspace-open-'
 const STALE_OPEN_CACHE_MS = 10 * 60_000
+const PROGRESS_TRACK_HEIGHT = 6
+
+async function copyLocalFile(
+  source: LocalFile, target: LocalFile, signal: AbortSignal,
+  onProgress?: (progress: WorkspaceDownloadProgress) => void,
+) {
+  const input = source.open(FileMode.ReadOnly)
+  try {
+    const output = target.open(FileMode.Truncate)
+    try {
+      const totalBytes = input.size ?? source.size
+      let receivedBytes = 0
+      onProgress?.({ receivedBytes, totalBytes })
+      let lastUpdate = Date.now()
+      while (receivedBytes < totalBytes && !signal.aborted) {
+        const bytes = input.readBytes(Math.min(PREVIEW_CHUNK_BYTES, totalBytes - receivedBytes))
+        if (bytes.byteLength === 0) throw new Error('Unexpected end of temporary download')
+        output.writeBytes(bytes)
+        receivedBytes += bytes.byteLength
+        if (receivedBytes === totalBytes || Date.now() - lastUpdate >= 16) {
+          onProgress?.({ receivedBytes, totalBytes })
+          await new Promise(resolve => setTimeout(resolve, 0))
+          lastUpdate = Date.now()
+        }
+      }
+    } finally {
+      output.close()
+    }
+  } finally {
+    input.close()
+  }
+}
 
 function fileBasename(path: string): string {
   const clean = path.replace(/[\\/]+$/u, '')
@@ -69,13 +121,14 @@ async function sweepStaleOpenTempFiles(maxAgeMs = STALE_OPEN_CACHE_MS): Promise<
     const entries = await FileSystem.readDirectoryAsync(cacheDirUri)
     const now = Date.now()
     for (const entry of entries) {
-      if (!entry.startsWith(OPEN_CACHE_PREFIX)) continue
+      const video = orphanedVideo(entry)
+      if (!video && !entry.startsWith(OPEN_CACHE_PREFIX)) continue
       const targetUri = `${cacheDirUri.replace(/\/+$/u, '')}/${entry}`
       const info = await FileSystem.getInfoAsync(targetUri).catch(() => undefined)
       const modifiedMs = info && 'modificationTime' in info && typeof info.modificationTime === 'number'
         ? info.modificationTime * 1000
         : undefined
-      if (maxAgeMs === 0 || modifiedMs === undefined || now - modifiedMs >= maxAgeMs) {
+      if (video || maxAgeMs === 0 || modifiedMs === undefined || now - modifiedMs >= maxAgeMs) {
         await FileSystem.deleteAsync(targetUri, { idempotent: true }).catch(() => {})
       }
     }
@@ -84,9 +137,16 @@ async function sweepStaleOpenTempFiles(maxAgeMs = STALE_OPEN_CACHE_MS): Promise<
   }
 }
 
+type FileSourceProps = {
+  offline?: boolean
+  botFile?: { ref: DownloadRef; onRefresh?: () => void }
+}
+
 export function WorkspaceFileViewer({
   sessionId,
   file,
+  offline,
+  botFile,
   leadingMode,
   onLeadingPress,
   onOpenDirectory,
@@ -94,7 +154,7 @@ export function WorkspaceFileViewer({
   onMenuOpenChange,
   railOpen: controlledRailOpen,
   onRailOpenChange,
-}: {
+}: FileSourceProps & {
   sessionId: string
   file: string
   leadingMode: 'close' | 'back'
@@ -105,26 +165,33 @@ export function WorkspaceFileViewer({
   railOpen?: boolean
   onRailOpenChange?: (open: boolean) => void
 }) {
-  const phase = useAppStore(state => state.connection.phase)
-  const scope = useAppStore(state => browseScope(state))
-  const { colors } = useTheme()
+  const { colors, scheme } = useTheme()
   const insets = useSafeAreaInsets()
-  const { width: windowWidth } = useWindowDimensions()
-  const [offset, setOffset] = useState(1)
-  const [page, setPage] = useState<WorkspaceText>()
+  const { width: windowWidth, fontScale } = useWindowDimensions()
+  const [text, setText] = useState<string>()
   const [binary, setBinary] = useState<Awaited<ReturnType<typeof loadWorkspacePreview>>>()
   const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<string>()
+  const [error, setError] = useState<{ message: string; retryable: boolean; previewUnavailable?: boolean }>()
   const [notice, setNotice] = useState<string>()
   const [revision, setRevision] = useState(0)
+  const scope = useAppStore(downloadScope)
+  const [copyStatus, setCopyStatus] = useState<'localCopy' | 'remoteChanged' | 'staged'>()
+  const [originalOnly, setOriginalOnly] = useState(false)
+  const officeCopy = useRef<OfficeCopy | undefined>(undefined)
+  const [selectingText, setSelectingText] = useState(false)
   const [fileBytes, setFileBytes] = useState<number>()
   const [downloading, setDownloading] = useState(false)
-  const [sharing, setSharing] = useState(false)
+  const [opening, setOpening] = useState<'external' | 'video'>()
+  const [videoFailed, setVideoFailed] = useState(false)
+  const stagedVideo = useRef<StagedVideo | undefined>(undefined)
+  const sharing = opening !== undefined
+  const [iosDestination, setIosDestination] = useState<IosFileDestination>()
+  const [transferProgress, setTransferProgress] = useState<WorkspaceDownloadProgress>()
   const [uncontrolledMenuOpen, setUncontrolledMenuOpen] = useState(false)
   const [uncontrolledRailOpen, setUncontrolledRailOpen] = useState(false)
-  const preview = useRef<ScrollView>(null)
   const downloadController = useRef<AbortController | undefined>(undefined)
   const shareController = useRef<AbortController | undefined>(undefined)
+  const pendingCopy = useRef<AbortController | undefined>(undefined)
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const onOpenDirectoryRef = useRef(onOpenDirectory)
   onOpenDirectoryRef.current = onOpenDirectory
@@ -148,11 +215,50 @@ export function WorkspaceFileViewer({
     onRailOpenChangeRef.current?.(next)
   }, [isControlledRailOpen])
 
+  const ios = Platform.OS === 'ios'
   const filename = fileBasename(file)
   const kind = classifyWorkspaceFile(file)
+  const canPlay = workspaceVideoExtension(file, Platform.OS) !== undefined
+  const safeName = sanitizeOpenFileName(filename)
+  const openMime = safeOpenMimeType(safeName)
+  const choosePlayer = openMime.startsWith('video/') && downloads?.chooseVideoPlayer
   const markdown = /\.(?:md|markdown|mdown)$/i.test(file)
-  const tooLargeToSave = fileBytes !== undefined && fileBytes > MAX_DOWNLOAD_BYTES
-  const messageAttachment = isMessageFilePath(file)
+  const downloadLimit = useAppStore(({ connection: { stats } }) => workspaceUploadMaxBytes(stats.mode, stats.memberRelayUpload))
+  const tooLargeToSave = copyStatus !== 'staged' && copyStatus !== 'localCopy' && fileBytes !== undefined && fileBytes > downloadLimit
+  const messageAttachment = !!botFile || isMessageFilePath(file)
+  const botRef = botFile?.ref
+  const forceRefresh = useRef(false)
+  const source = useCallback(async (signal: AbortSignal, refresh = false) => {
+    const remote = offline || botRef ? undefined : requireSessionTools(sessionId)
+    const ref = botRef ?? workspaceDownloadRef(scope, sessionId, file)
+    // Only structured, content-addressed journal attachments are immutable.
+    // A matching path in Markdown alone is not an attachment reference.
+    const attachment = isMessageFilePath(file) && useAppStore.getState().messages[sessionId]?.some(item =>
+      item.kind === 'message' && item.role === 'user' && item.files?.some(entry =>
+        entry.source === 'attachment' && entry.path === file && entry.attachmentId?.startsWith('sha256:')))
+    let stat: Promise<WorkspaceFileStat> | undefined
+    const remoteStat = remote && !attachment ? () => stat ??= remote.statFile(sessionId, file, signal) : undefined
+    const staged = stagedVideo.current
+    let video: StagedVideo | undefined
+    if (staged) {
+      try {
+        video = await resolveStagedVideo(staged, ref, remoteStat, signal)
+      } finally {
+        if (!video && !signal.aborted && stagedVideo.current === staged) {
+          staged.release()
+          stagedVideo.current = undefined
+          setCopyStatus(undefined)
+          setVideoFailed(false)
+        }
+      }
+    }
+    const { local: cached, changed } = refresh && remote ? {} : await resolveDownload(ref, remoteStat)
+    // After a disconnect, the last explicit save may predate the video we just played.
+    const local = video && cached && !sameFileIdentity(video.stat, cached.stat) ? undefined : cached
+    if (signal.aborted || scope !== downloadScope(useAppStore.getState()) || (botRef && botRef.scope !== scope)) throw new DownloadUnavailable()
+    if (!local && !remote && !video) throw new DownloadUnavailable()
+    return { ref, local, changed, remote, video }
+  }, [scope, sessionId, file, offline, botRef])
 
   const showNotice = useCallback((message: string) => {
     setNotice(message)
@@ -174,200 +280,336 @@ export function WorkspaceFileViewer({
   }, [])
 
   useEffect(() => {
-    setOffset(1)
     setMenuOpen(false)
     setRailOpen(false)
     setDownloading(false)
-    setSharing(false)
+    setOpening(undefined)
+    setVideoFailed(false)
+    setIosDestination(undefined)
+    setTransferProgress(undefined)
+    setNotice(undefined)
+    setSelectingText(false)
     return () => {
       downloadController.current?.abort()
       downloadController.current = undefined
       shareController.current?.abort()
       shareController.current = undefined
+      stagedVideo.current?.release()
+      stagedVideo.current = undefined
+      // A confirmed save can finish caching after navigation. Ignore its UI updates.
+      pendingCopy.current = undefined
     }
-  }, [sessionId, file, setMenuOpen, setRailOpen])
-
-  const shownPreview = useRef('')
-  const previewIdentity = `${sessionId}\0${file}\0${kind}`
-  const requestIdentity = `${previewIdentity}\0${offset}`
-
-  useEffect(() => {
-    shownPreview.current = ''
-    setPage(undefined)
-    setBinary(undefined)
-    setError(undefined)
-    setLoading(true)
-  }, [sessionId, file, kind])
+  }, [sessionId, file, scope, botRef, revision, setMenuOpen, setRailOpen])
 
   useEffect(() => {
     const controller = new AbortController()
-    const showCachedBinary = () => {
-      if (kind !== 'image' && kind !== 'pdf' && kind !== 'office') return false
-      const cached = sessionMediaCache.latestWorkspace(scope, sessionId, file)
-      if (cached === undefined) return false
-      setBinary({ data: cached.data, mimeType: cached.mediaType, missingFonts: [] })
-      setError(undefined)
+    pendingCopy.current = undefined
+    const mediaScope = browseScope(useAppStore.getState())
+    const previewable = kind === 'image' || kind === 'pdf' || kind === 'office'
+    const cachedMedia = previewable ? sessionMediaCache.latestWorkspace(mediaScope, sessionId, file) : undefined
+    let showedCache = false
+    if (cachedMedia !== undefined) {
+      setBinary({ data: cachedMedia.data, mimeType: cachedMedia.mediaType, missingFonts: [] })
       setLoading(false)
-      shownPreview.current = requestIdentity
-      return true
+      showedCache = true
+    } else {
+      setLoading(true)
+      setBinary(undefined)
+    }
+    setError(undefined)
+    setText(undefined)
+    setCopyStatus(undefined)
+    setFileBytes(undefined)
+    setOriginalOnly(false)
+    officeCopy.current = undefined
+    const { signal } = controller
+    const rememberPreview = (result: Awaited<ReturnType<typeof loadWorkspacePreview>>, stat?: WorkspaceFileStat) => {
+      const data = result.data
+      const padding = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0
+      const bytes = Math.max(0, Math.floor(data.length * 3 / 4) - padding)
+      const rawMtime = (stat as { mtimeMs?: unknown } | undefined)?.mtimeMs
+      const mtimeMs = typeof rawMtime === 'number' ? rawMtime : undefined
+      sessionMediaCache.put({
+        scope: mediaScope,
+        sessionId,
+        kind: 'workspace',
+        id: file,
+        mediaType: result.mimeType,
+        data,
+        bytes,
+        ...(mtimeMs !== undefined ? { mtimeMs } : {}),
+        ...(stat?.version !== undefined ? { version: stat.version } : {}),
+        storedAt: Date.now(),
+      })
+      showedCache = true
+    }
+    const sameCachedIdentity = (stat: WorkspaceFileStat) => {
+      if (cachedMedia === undefined) return false
+      const rawMtime = (stat as { mtimeMs?: unknown }).mtimeMs
+      const mtimeMs = typeof rawMtime === 'number' ? rawMtime : undefined
+      return stat.bytes === cachedMedia.bytes
+        && (cachedMedia.mtimeMs === undefined || mtimeMs === cachedMedia.mtimeMs)
+        && (cachedMedia.version === undefined || cachedMedia.version === stat.version)
+    }
+    const preview = async (tools: WorkspaceReader, refresh = false) => {
+      if (kind === 'text') {
+        const result = await loadWorkspaceTextPreview(tools, sessionId, file, signal)
+        if (!signal.aborted) setText(result)
+      } else if (kind !== 'unsupported' && kind !== 'video') {
+        let origin: WorkspaceFileStat | undefined
+        let probed: WorkspaceFileStat | undefined
+        if (previewable) {
+          try {
+            probed = await tools.statFile(sessionId, file, signal)
+            if (!refresh && sameCachedIdentity(probed)) return
+          } catch (error) {
+            if (signal.aborted || (isRecoverableTransportError(error) && showedCache)) return
+          }
+        }
+        const result = await loadWorkspacePreview(tools, sessionId, file, kind, signal, stat => { origin = stat })
+        if (!signal.aborted) {
+          if (origin) officeCopy.current = { source: origin, preview: result }
+          setBinary(result)
+          setError(undefined)
+          rememberPreview(result, origin ?? probed)
+        }
+      }
     }
     const run = async () => {
-      if (phase !== 'connected') {
-        showCachedBinary()
+      const refresh = forceRefresh.current
+      forceRefresh.current = false
+      const { local, remote, changed, video } = await source(signal, refresh)
+      if (video) {
+        setCopyStatus(local ? 'localCopy' : 'staged')
+        setFileBytes(video.stat.bytes)
         return
       }
-      const hadCache = showCachedBinary()
-      if (!hadCache) setLoading(true)
-      const tools = requireSessionTools(sessionId)
-      if (kind === 'text') {
-        const result = await tools.readFile(sessionId, file, offset, controller.signal)
-        if (!controller.signal.aborted) {
-          setPage(result)
-          setError(undefined)
-          shownPreview.current = requestIdentity
-          preview.current?.scrollTo({ y: 0, animated: false })
-        }
-      } else if (kind === 'image' || kind === 'pdf' || kind === 'office') {
-        const cached = sessionMediaCache.latestWorkspace(scope, sessionId, file)
-        const stat = await tools.statFile(sessionId, file, controller.signal)
-        const mtimeMs = typeof (stat as unknown as { mtimeMs?: unknown }).mtimeMs === 'number'
-          ? (stat as unknown as { mtimeMs: number }).mtimeMs
-          : undefined
-        const sameIdentity = cached !== undefined
-          && stat.bytes === cached.bytes
-          && (cached.mtimeMs === undefined || mtimeMs === cached.mtimeMs)
-          && (cached.version === undefined || cached.version === stat.version)
-        if (sameIdentity) return
-        const result = await loadWorkspacePreview(tools, sessionId, file, kind, controller.signal)
-        if (controller.signal.aborted) return
-        setBinary(result)
-        setError(undefined)
-        shownPreview.current = requestIdentity
-        const padding = result.data.endsWith('==') ? 2 : result.data.endsWith('=') ? 1 : 0
-        const bytes = Math.max(0, Math.floor(result.data.length * 3 / 4) - padding)
-        sessionMediaCache.put({
-          scope,
-          sessionId,
-          kind: 'workspace',
-          id: file,
-          mediaType: result.mimeType,
-          data: result.data,
-          bytes,
-          ...(mtimeMs !== undefined ? { mtimeMs } : {}),
-          version: stat.version,
-          storedAt: Date.now(),
-        })
-      } else if (kind === 'unsupported' && onOpenDirectoryRef.current !== undefined) {
-        // Linked paths can be folders; the stat endpoint does not report the
-        // type, so an unclassifiable path checks directory listing first.
-        try {
-          const result = await tools.listFiles(sessionId, file, controller.signal)
-          if (!controller.signal.aborted && result !== undefined) {
-            onOpenDirectoryRef.current?.(file.replace(/\/+$/u, ''))
+      if (local) {
+        setFileBytes(local.stat.bytes)
+        setCopyStatus('localCopy')
+        if (kind !== 'office' || local.office) {
+          try {
+            await preview(local.reader, refresh)
+            return
+          } catch (reason) {
+            if (signal.aborted || !remote || !(reason instanceof DownloadUnavailable)) throw reason
           }
-        } catch {
-          // Non-directory unsupported files fall through to the unsupported view.
+        } else if (!remote) {
+          setOriginalOnly(true)
+          return
         }
+        setCopyStatus(undefined)
       }
+      if (!remote || signal.aborted) return
+      if (changed) setCopyStatus('remoteChanged')
+      void remote.statFile(sessionId, file, signal)
+        .then(stat => { if (!signal.aborted) setFileBytes(stat.bytes) }).catch(() => {})
+      if (kind === 'unsupported' && onOpenDirectoryRef.current !== undefined) {
+        try {
+          const result = await remote.listFiles(sessionId, file, signal)
+          if (!signal.aborted && result !== undefined) onOpenDirectoryRef.current?.(file.replace(/\/+$/u, ''))
+        } catch {
+          // Linked paths may be folders. Other paths keep the original-file actions.
+        }
+      } else await preview(remote, refresh)
     }
     void run()
       .catch(e => {
         if (controller.signal.aborted) return
-        if (isRecoverableTransportError(e) && shownPreview.current === requestIdentity) return
-        if (kind === 'image' || kind === 'pdf' || kind === 'office') {
-          sessionMediaCache.forget(scope, sessionId, 'workspace', file)
+        if ((isRecoverableTransportError(e) || e instanceof DownloadUnavailable) && showedCache) return
+        if (previewable && !isRecoverableTransportError(e) && !(e instanceof DownloadUnavailable)) {
+          sessionMediaCache.forget(mediaScope, sessionId, 'workspace', file)
           setBinary(undefined)
-          shownPreview.current = ''
         }
-        setError(sessionToolsError(e))
+        const imageError = kind === 'image' ? chatImageErrorKey(e) : undefined
+        const code = e?.code
+        const textTooLarge = kind === 'text' && code === WORKSPACE_PREVIEW_TOO_LARGE
+        setError({
+          message: e instanceof DownloadUnavailable ? t.tools.noLocalCopy
+            : imageError === 'imagePreviewBytesTooLarge' ? t.chat.imagePreviewBytesTooLarge
+            : textTooLarge ? t.tools.textPreviewTooLarge : sessionToolsError(e),
+          retryable: !isOutsideWorkspaceError(e),
+          previewUnavailable: code === WORKSPACE_PREVIEW_TOO_LARGE || code === WORKSPACE_PREVIEW_INVALID
+            || code === WORKSPACE_PREVIEW_UNSUPPORTED || (kind === 'office' && isUnsupportedSessionTool(code))
+            || (code === 'document-render/failed' && e.details?.reason !== 'source-changed'),
+        })
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoading(false)
       })
     return () => controller.abort()
-  }, [sessionId, file, kind, offset, revision, phase, scope, previewIdentity, requestIdentity])
+  }, [sessionId, file, kind, revision, source])
 
-  useEffect(() => {
-    const controller = new AbortController()
-    setFileBytes(undefined)
-    void Promise.resolve()
-      .then(() => requireSessionTools(sessionId).statFile(sessionId, file, controller.signal))
-      .then(stat => {
-        if (!controller.signal.aborted) setFileBytes(stat.bytes)
-      })
-      .catch(() => {})
-    return () => controller.abort()
-  }, [sessionId, file, revision])
-
-  const writeDownloadedTempFile = async (prefix: string, tempName: string, signal: AbortSignal): Promise<LocalFile> => {
-    const temporary = new LocalFile(Paths.cache, `${prefix}${randomUUID()}-${tempName}`)
-    temporary.create()
-    const handle = temporary.open()
-    try {
-      await loadWorkspaceDownload(requireSessionTools(sessionId), sessionId, file, bytes => handle.writeBytes(bytes), signal)
-      return temporary
-    } catch (error) {
+  const writeDownloadedFile = async (
+    temporary: LocalFile, signal: AbortSignal, resolved?: Awaited<ReturnType<typeof source>>,
+    purpose: 'export' | 'playback' = 'export',
+  ) => {
+    const { local, remote, ref, video } = resolved ?? await source(signal)
+    const write = async (tools: WorkspaceReader) => {
+      const handle = temporary.open(FileMode.Truncate)
       try {
-        if (temporary.exists) temporary.delete()
-      } catch {}
-      throw error
-    } finally {
-      handle.close()
+        return await loadWorkspaceDownload(
+          tools, sessionId, file, bytes => handle.writeBytes(bytes), signal, purpose === 'playback' && tools === local?.reader ? undefined : setTransferProgress,
+        )
+      } finally {
+        handle.close()
+      }
+    }
+    temporary.create()
+    if (video) {
+      await copyLocalFile(video.file, temporary, signal, setTransferProgress)
+      if (signal.aborted || temporary.size !== video.stat.bytes) throw new DownloadUnavailable()
+      return { ref, stat: video.stat, cached: !!local }
+    }
+    if (local) {
+      try {
+        const stat = await write(local.reader)
+        return { ref, stat, cached: true }
+      } catch (reason) {
+        if (signal.aborted || !remote || !(reason instanceof DownloadUnavailable)) throw reason
+      }
+    }
+    if (!remote) throw new DownloadUnavailable()
+    const stat = await write(remote)
+    return { ref, stat, cached: false }
+  }
+
+  type SavedSource = Awaited<ReturnType<typeof writeDownloadedFile>>
+  const remember = async (temporary: LocalFile, saved: SavedSource | undefined, signal: AbortSignal) => {
+    if (!saved || saved.cached || signal.aborted) return true
+    if (!saved.ref) return false
+    try {
+      const input = temporary.open(FileMode.ReadOnly)
+      try {
+        return await cacheDownload(saved.ref, saved.stat, (_, length) => input.readBytes(length), signal, officeCopy.current)
+      } finally {
+        input.close()
+      }
+    } catch {
+      return false
     }
   }
 
+  const exportFile = async (destination: IosFileDestination) => {
+    if (tooLargeToSave || downloadController.current || shareController.current) return
+    setMenuOpen(false)
+    const controller = new AbortController()
+    const { signal } = controller
+    shareController.current = controller
+    setIosDestination(destination)
+    setTransferProgress({ receivedBytes: 0, totalBytes: fileBytes })
+    try {
+      let saved: SavedSource | undefined
+      await exportIosFile(filename, destination, async temporary => {
+        saved = await writeDownloadedFile(temporary, signal)
+      }, signal, async temporary => {
+        if (signal.aborted) return
+        pendingCopy.current = controller
+        showNotice(destination === 'photos' ? t.tools.savedToPhotos : t.tools.downloaded)
+        const cached = await remember(temporary, saved, signal)
+        if (pendingCopy.current !== controller) return
+        pendingCopy.current = undefined
+        if (cached) setCopyStatus('localCopy')
+        else showNotice(t.tools.savedWithoutCache)
+      })
+    } catch (error) {
+      if (!signal.aborted) {
+        const code = typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined
+        Alert.alert(iosFileActionLabel[destination], isPhotosPermissionDenied(error) ? t.tools.photosPermissionDenied
+          : code === WORKSPACE_PREVIEW_TOO_LARGE ? t.tools.downloadTooLarge : sessionToolsError(error))
+      }
+    } finally {
+      if (shareController.current === controller) {
+        shareController.current = undefined
+        setIosDestination(undefined)
+        setTransferProgress(undefined)
+      }
+    }
+  }
+
+  const androidSource = async (signal: AbortSignal, saving: boolean) => {
+    const resolved = await source(signal)
+    const { ref, local, remote, video } = resolved
+    let stat = video?.stat ?? local?.stat
+    const currentStat = async () => {
+      if (stat) return stat
+      if (!remote) throw new DownloadUnavailable()
+      stat = await remote.statFile(sessionId, file, signal)
+      return stat
+    }
+    const exported = await currentAndroidExport(ref, currentStat, signal)
+    if (signal.aborted) return
+    // Older installs did not record the Host version. A matching name and size alone
+    // cannot authorize opening a system file or silently downloading a second copy.
+    if (!exported && (saving || (!video && !local)) && downloads?.supported && downloads.hasPriorExport) {
+      const size = (await currentStat()).bytes
+      if (size !== undefined && await downloads.hasPriorExport(filename, size)) {
+        if (signal.aborted) return
+        const repeat = await new Promise<boolean>(resolve => Alert.alert(t.tools.download, t.tools.confirmRedownload, [
+          { text: t.common.cancel, style: 'cancel', onPress: () => resolve(false) },
+          { text: t.tools.redownload, onPress: () => resolve(true) },
+        ], { onDismiss: () => resolve(false) }))
+        if (!repeat || signal.aborted) return
+      }
+    }
+    return { resolved, exported }
+  }
+
   const download = async () => {
-    if (tooLargeToSave || downloadController.current || sharing) return
+    if (Platform.OS !== 'android' || tooLargeToSave || downloadController.current || shareController.current) return
+    if (pendingCopy.current) {
+      showNotice(t.tools.downloaded)
+      return
+    }
     const controller = new AbortController()
     downloadController.current = controller
     setDownloading(true)
+    setTransferProgress({ receivedBytes: 0, totalBytes: fileBytes })
     let uri: string | undefined
     let temporary: LocalFile | undefined
     try {
-      const directory = downloads?.supported || Platform.OS !== 'android'
+      const { signal } = controller
+      const selection = await androidSource(signal, true)
+      if (!selection || signal.aborted) return
+      const { resolved, exported } = selection
+      if (exported) {
+        showNotice(t.tools.alreadySaved)
+        return
+      }
+      const directory = downloads?.supported
         ? undefined
         : await FileSystem.StorageAccessFramework.requestDirectoryPermissionsAsync()
       if (controller.signal.aborted || (directory !== undefined && !directory.granted)) return
-      temporary = await writeDownloadedTempFile('workspace-download-', sanitizeOpenFileName(filename), controller.signal)
-      if (controller.signal.aborted) return
+      const staging = new LocalFile(Paths.cache, `workspace-download-${randomUUID()}-${safeName}`)
+      temporary = staging
+      const saved = await writeDownloadedFile(staging, signal, resolved)
+      if (signal.aborted) return
+      let published: string
       if (downloads?.supported) {
-        const pending = await downloads.prepare(temporary.uri, filename)
-        await downloads.finish(pending, !controller.signal.aborted)
-        if (!controller.signal.aborted) showNotice(t.tools.savedToDownloads)
-        return
+        published = await downloads.prepare(staging.uri, filename)
+        await downloads.finish(published, !signal.aborted)
+        if (signal.aborted) return
+      } else {
+        if (directory === undefined || !directory.granted) return
+        uri = await FileSystem.StorageAccessFramework.createFileAsync(directory.directoryUri, safeName, openMime)
+        if (signal.aborted) return
+        await copyLocalFile(staging, new LocalFile(uri), signal)
+        if (signal.aborted) return
+        published = uri
+        uri = undefined
       }
-      const safeSaveName = sanitizeOpenFileName(filename)
-      if (Platform.OS !== 'android') {
-        const saved = new LocalFile(Paths.document, safeSaveName)
-        await temporary.move(saved, { overwrite: true })
-        temporary = undefined
-        if (!controller.signal.aborted) showNotice(t.tools.downloaded)
-        return
-      }
-      if (directory === undefined || !directory.granted) return
-      uri = await FileSystem.StorageAccessFramework.createFileAsync(directory.directoryUri, safeSaveName, 'application/octet-stream')
-      if (controller.signal.aborted) return
-      const source = temporary.open(FileMode.ReadOnly)
-      try {
-        const destination = new LocalFile(uri).open(FileMode.Truncate)
-        try {
-          let remaining = source.size ?? temporary.size
-          while (remaining > 0 && !controller.signal.aborted) {
-            const bytes = source.readBytes(Math.min(PREVIEW_CHUNK_BYTES, remaining))
-            if (bytes.byteLength === 0) throw new Error('Unexpected end of temporary download')
-            destination.writeBytes(bytes)
-            remaining -= bytes.byteLength
-            await new Promise(resolve => setTimeout(resolve, 0))
-          }
-        } finally {
-          destination.close()
-        }
-      } finally {
-        source.close()
-      }
-      if (controller.signal.aborted) return
-      uri = undefined
-      if (!controller.signal.aborted) showNotice(t.tools.downloaded)
+      // The system file is ready. Keep only the staging file alive for the offline copy and receipt.
+      pendingCopy.current = controller
+      downloadController.current = undefined
+      setDownloading(false)
+      setTransferProgress(undefined)
+      showNotice(downloads?.supported ? t.tools.savedToDownloads : t.tools.downloaded)
+      const cached = await remember(staging, saved, signal)
+      await recordAndroidExport(saved.ref, saved.stat, published, staging.uri, signal)
+      if (pendingCopy.current !== controller) return
+      pendingCopy.current = undefined
+      if (cached) setCopyStatus('localCopy')
+      else showNotice(t.tools.savedWithoutCache)
     } catch (e) {
       if (!controller.signal.aborted) {
         Alert.alert(
@@ -387,46 +629,75 @@ export function WorkspaceFileViewer({
       if (downloadController.current === controller) {
         downloadController.current = undefined
         setDownloading(false)
+        setTransferProgress(undefined)
       }
     }
   }
 
-  const openExternalOrShare = async () => {
-    if (tooLargeToSave || shareController.current || downloading) return
+  const openFile = async (action: 'video' | 'external') => {
+    if ((action === 'external' && Platform.OS !== 'android') || tooLargeToSave || shareController.current || downloadController.current) return
     setMenuOpen(false)
     const controller = new AbortController()
     shareController.current = controller
-    setSharing(true)
+    setOpening(action)
     let temporary: LocalFile | undefined
     try {
+      if (action === 'video') {
+        const resolved = await source(controller.signal)
+        await playWorkspaceVideo(file, async staging => {
+          const saved = await writeDownloadedFile(staging, controller.signal, resolved, 'playback')
+          if (!controller.signal.aborted) setTransferProgress(undefined)
+          return saved
+        }, controller.signal, {
+          previous: resolved.video,
+          remember,
+          retain(video, cached) {
+            stagedVideo.current = video
+            setCopyStatus(cached ? 'localCopy' : 'staged')
+            setFileBytes(video.stat.bytes)
+          },
+        })
+        if (!controller.signal.aborted) setVideoFailed(false)
+        return
+      }
       await sweepStaleOpenTempFiles()
-      const safeName = sanitizeOpenFileName(filename)
-      temporary = await writeDownloadedTempFile(OPEN_CACHE_PREFIX, safeName, controller.signal)
-      if (controller.signal.aborted) return
-      if (Platform.OS === 'android') {
-        const IntentLauncher = await import('expo-intent-launcher')
-        const contentUri = await FileSystem.getContentUriAsync(temporary.uri)
+      const selection = await androidSource(controller.signal, false)
+      if (!selection || controller.signal.aborted) return
+      const { resolved, exported } = selection
+      let contentUri = exported
+      if (!contentUri) {
+        temporary = new LocalFile(Paths.cache, `${OPEN_CACHE_PREFIX}${randomUUID()}-${safeName}`)
+        await writeDownloadedFile(temporary, controller.signal, resolved)
         if (controller.signal.aborted) return
-        try {
+        contentUri = await FileSystem.getContentUriAsync(temporary.uri)
+      }
+      if (controller.signal.aborted) return
+      setTransferProgress(undefined)
+      try {
+        if (choosePlayer) {
+          await choosePlayer(contentUri, openMime, t.tools.openExternal)
+        } else {
+          const IntentLauncher = await import('expo-intent-launcher')
+          if (controller.signal.aborted) return
           await IntentLauncher.startActivityAsync('android.intent.action.VIEW', {
             data: contentUri,
             // Read-only grant (`FLAG_GRANT_READ_URI_PERMISSION`); never pass write flags.
             flags: 1,
-            type: safeOpenMimeType(safeName),
+            type: openMime,
           })
-          // External Android apps read `content://` asynchronously; leave cleanup to stale sweep.
-          temporary = undefined
-        } catch {
-          Alert.alert(t.tools.openExternal, t.tools.openExternalUnavailable)
         }
-        return
+        // External Android apps read `content://` asynchronously; leave cleanup to stale sweep.
+        temporary = undefined
+      } catch {
+        if (!controller.signal.aborted) Alert.alert(t.tools.openExternal, t.tools.openExternalUnavailable)
       }
-      await Share.share({ url: temporary.uri, title: safeName })
     } catch (e) {
       if (!controller.signal.aborted) {
+        if (action === 'video' && e instanceof VideoUnavailable) setVideoFailed(true)
         Alert.alert(
-          Platform.OS === 'ios' ? t.tools.shareFile : t.tools.openExternal,
-          typeof e === 'object' && e !== null && 'code' in e && e.code === 'workspace-preview/too-large'
+          action === 'video' ? t.tools.playVideo : t.tools.openExternal,
+          e instanceof VideoUnavailable ? t.tools.videoPlaybackFailed
+            : typeof e === 'object' && e !== null && 'code' in e && e.code === WORKSPACE_PREVIEW_TOO_LARGE
             ? t.tools.downloadTooLarge
             : sessionToolsError(e),
         )
@@ -437,7 +708,8 @@ export function WorkspaceFileViewer({
       } catch {}
       if (shareController.current === controller) {
         shareController.current = undefined
-        setSharing(false)
+        setOpening(undefined)
+        setTransferProgress(undefined)
       }
     }
   }
@@ -449,7 +721,39 @@ export function WorkspaceFileViewer({
     showNotice(t.tools.pathCopied)
   }
 
+  const copyContent = async () => {
+    setMenuOpen(false)
+    if (loading || error !== undefined || text === undefined) return
+    try {
+      await Clipboard.setStringAsync(text)
+      showNotice(t.messageActions.copied)
+    } catch {
+      Alert.alert(t.tools.copyContent, t.tools.failed)
+    }
+  }
+
   const formattedSize = fileBytes !== undefined ? formatSubmittedFileSize(fileBytes) : undefined
+  const refreshDisabled = loading || downloading || sharing || iosDestination !== undefined || (!!botFile && !botFile.onRefresh)
+  const showFileActions = !loading && error === undefined && (kind === 'unsupported' || kind === 'video' || originalOnly)
+  const externalAction = Platform.OS === 'android' && !tooLargeToSave && (
+    <Button label={t.tools.openExternal} icon={ExternalLink} variant="secondary"
+      disabled={sharing || downloading}
+      loading={opening === 'external'}
+      onPress={() => void openFile('external')} />
+  )
+  const copyNotice = copyStatus && copyStatus !== 'staged' && !loading && !error && (
+    <Text style={[styles.caption, { color: colors.muted }]}>{t.tools[copyStatus]}</Text>
+  )
+  // Keep the centered file card still when progress appears or the byte count changes width.
+  const progress = (
+    <View style={[styles.progressSlot, { minHeight: PROGRESS_TRACK_HEIGHT + spacing.xs + Math.ceil(type.small.lineHeight * fontScale) }]}>
+      {transferProgress ? (
+        <FileTransferProgress {...transferProgress}
+          label={opening === 'video' ? t.tools.playVideo : opening === 'external' ? t.tools.openExternal
+            : iosDestination === 'share' ? t.tools.shareFile : t.tools.downloading} />
+      ) : showFileActions && copyNotice}
+    </View>
+  )
   const headerBar = (
     <TopBar
       title={filename}
@@ -474,8 +778,8 @@ export function WorkspaceFileViewer({
         {headerHeight => (
           <View style={styles.body}>
             {loading && (
-              <View style={[styles.centerState, { paddingTop: headerHeight }]}>
-                <ActivityIndicator color={colors.primary} />
+              <View style={[styles.flex, styles.centerState, { paddingTop: headerHeight }]}>
+                <ActivityIndicator color={colors.muted} />
                 <Text style={{ color: colors.muted }}>
                   {kind === 'office' ? t.tools.officeLoading : t.tools.previewLoading}
                 </Text>
@@ -483,40 +787,87 @@ export function WorkspaceFileViewer({
             )}
 
             {!loading && error !== undefined && (
-              <View style={[styles.centerState, { paddingTop: headerHeight }]}>
+              <View style={[styles.flex, styles.centerState, { paddingTop: headerHeight }]}>
                 <Text accessibilityRole="alert" style={[styles.errorText, { color: colors.danger }]}>
-                  {error}
+                  {error.message}
                 </Text>
-                <Button label={t.tools.retry} onPress={() => setRevision(v => v + 1)} />
+                {error.retryable && <Button label={t.tools.retry} disabled={refreshDisabled} onPress={() => setRevision(v => v + 1)} />}
+                {error.previewUnavailable && externalAction}
               </View>
             )}
 
-            {!loading && error === undefined && kind === 'unsupported' && (
-              <View style={[styles.centerState, { paddingTop: headerHeight }]}>
-                <DshFileTypeIcon path={file} size={42} />
+            {showFileActions && (
+              <ScrollView
+                style={styles.flex}
+                contentContainerStyle={[styles.centerState, {
+                  flexGrow: 1,
+                  paddingTop: headerHeight + spacing.md,
+                  paddingBottom: Math.max(spacing.xl, insets.bottom),
+                }]}
+              >
+                <DshFileTypeIcon path={file} size={42} scheme={scheme} />
                 <Text style={[styles.unsupportedTitle, { color: colors.ink }]} numberOfLines={2}>
                   {filename}
                 </Text>
-                <Text style={[styles.unsupportedBody, { color: colors.muted }]}>
-                  {tooLargeToSave ? t.tools.downloadTooLarge : t.tools.previewUnsupported}
-                </Text>
-                <Button
-                  label={Platform.OS === 'ios' ? t.tools.shareFile : t.tools.openExternal}
-                  variant="secondary"
-                  disabled={tooLargeToSave || sharing || downloading}
-                  loading={sharing}
-                  onPress={() => void openExternalOrShare()}
-                />
-              </View>
+                {formattedSize && <Text style={[styles.unsupportedBody, { color: colors.muted }]}>{formattedSize}</Text>}
+                {canPlay && !tooLargeToSave ? (
+                  <Button label={t.tools.playVideo} icon={Play}
+                    disabled={downloading || sharing || iosDestination !== undefined}
+                    loading={opening === 'video'}
+                    onPress={() => void openFile('video')} />
+                ) : (
+                  <Text style={[styles.unsupportedBody, { color: colors.muted }]}>
+                    {tooLargeToSave ? t.tools.downloadTooLarge : t.tools.previewUnsupported}
+                  </Text>
+                )}
+                {(!canPlay || videoFailed) && externalAction}
+                {Platform.OS === 'android' && (
+                  <Button
+                    label={t.tools.download}
+                    loadingLabel={t.tools.downloading}
+                    icon={Download}
+                    variant={canPlay ? 'secondary' : 'primary'}
+                    disabled={tooLargeToSave || sharing || downloading}
+                    loading={downloading}
+                    onPress={() => void download()}
+                  />
+                )}
+                {!ios && progress}
+              </ScrollView>
             )}
 
-            {!loading && error === undefined && page !== undefined && (
+            {!loading && error === undefined && text !== undefined && (
               <View style={[styles.textContainer, { paddingTop: headerHeight + spacing.xs }]}>
+                <View style={styles.textActions}>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: selectingText }}
+                    onPress={() => setSelectingText(value => !value)}
+                    style={styles.textAction}
+                  >
+                    <TextSelect size={18} color={colors.ink} />
+                    <Text style={{ color: colors.ink }}>{selectingText ? t.tools.textPreview : t.messageActions.selectText}</Text>
+                  </Pressable>
+                  <IconButton label={t.tools.copyContent} icon={Copy} onPress={() => void copyContent()} />
+                </View>
                 <Text style={[styles.caption, { color: colors.muted }]}>
-                  {t.tools.readOnly} · {page.offset}–{page.offset + Math.max(0, page.lines - 1)}
+                  {selectingText ? t.tools.selectionHint : t.tools.readOnly}
                 </Text>
-                <ScrollView
-                  ref={preview}
+                {selectingText ? (
+                  <TextInput
+                    selectionColor={colors.primary}
+                    key={`${sessionId}:${file}:${revision}`}
+                    accessibilityLabel={filename}
+                    value={text}
+                    multiline
+                    editable={false}
+                    showSoftInputOnFocus={false}
+                    contextMenuHidden={false}
+                    scrollEnabled
+                    textAlignVertical="top"
+                    style={[styles.flex, styles.code, { color: colors.ink, paddingBottom: Math.max(spacing.md, insets.bottom) }]}
+                  />
+                ) : <ScrollView
                   style={styles.flex}
                   contentContainerStyle={[
                     markdown ? styles.markdown : undefined,
@@ -525,28 +876,14 @@ export function WorkspaceFileViewer({
                 >
                   {markdown ? (
                     <MarkdownLinkProvider>
-                      <NativeMarkdown text={page.text} sourceFile={file} />
+                      <NativeMarkdown text={text} sourceFile={file} />
                     </MarkdownLinkProvider>
                   ) : (
                     <ScrollView horizontal>
-                      <Text selectable style={[styles.code, { color: colors.ink }]}>{page.text}</Text>
+                      <SelectableText selectionText={text} style={[styles.code, { color: colors.ink }]}>{text}</SelectableText>
                     </ScrollView>
                   )}
-                </ScrollView>
-                <View style={[styles.pagerBar, { borderTopColor: colors.separator, paddingBottom: Math.max(spacing.sm, insets.bottom) }]}>
-                  <Button
-                    label={t.tools.previous}
-                    variant="secondary"
-                    disabled={loading || offset <= 1}
-                    onPress={() => setOffset(Math.max(1, offset - 200))}
-                  />
-                  <Button
-                    label={t.tools.next}
-                    variant="secondary"
-                    disabled={loading || page.eof || page.lines === 0}
-                    onPress={() => setOffset(page.offset + page.lines)}
-                  />
-                </View>
+                </ScrollView>}
               </View>
             )}
 
@@ -565,6 +902,7 @@ export function WorkspaceFileViewer({
                     topInset={binary.missingFonts.length > 0 ? 12 : headerHeight}
                     railOpen={railOpen}
                     onRailOpenChange={setRailOpen}
+                    errorAction={externalAction}
                   />
                 ) : (
                   <View style={[styles.imageStage, { paddingTop: headerHeight + spacing.sm, paddingBottom: Math.max(spacing.md, insets.bottom) }]}>
@@ -573,10 +911,31 @@ export function WorkspaceFileViewer({
                       source={{ uri: `data:${binary.mimeType};base64,${binary.data}` }}
                       style={styles.image}
                       resizeMode="contain"
-                      onError={() => setError(t.tools.previewFailed)}
+                      onError={() => setError({ message: t.tools.previewFailed, retryable: true, previewUnavailable: true })}
                     />
                   </View>
                 )}
+              </View>
+            )}
+            {!showFileActions && copyNotice}
+            {(ios || (!showFileActions && transferProgress !== undefined)) && (
+              <View style={[styles.progressFooter, !ios && styles.progressOverlay, {
+                backgroundColor: colors.background,
+                paddingBottom: Math.max(spacing.md, insets.bottom),
+              }]}>
+                {ios && tooLargeToSave && !showFileActions && (
+                  <Text style={[styles.unsupportedBody, { color: colors.muted }]}>{t.tools.downloadTooLarge}</Text>
+                )}
+                {ios && (
+                  <IosFileActions image={kind === 'image'} busy={iosDestination} disabled={tooLargeToSave || sharing}
+                    onExport={destination => void exportFile(destination)} />
+                )}
+                {downloading && (
+                  <Text style={[styles.unsupportedBody, { color: colors.ink }]}>
+                    <AnimatedEllipsisLabel label={t.tools.downloading} />
+                  </Text>
+                )}
+                {progress}
               </View>
             )}
           </View>
@@ -606,7 +965,7 @@ export function WorkspaceFileViewer({
           >
             <View style={styles.menuFileHeader}>
               <View style={[styles.menuFileIconBox, { backgroundColor: colors.surfaceMuted ?? colors.surfaceStrong }]}>
-                <DshFileTypeIcon path={file} size={24} />
+                <DshFileTypeIcon path={file} size={24} scheme={scheme} />
               </View>
               <View style={styles.menuFileCopy}>
                 <Text numberOfLines={2} style={[styles.menuFileName, { color: colors.ink }]}>
@@ -624,50 +983,36 @@ export function WorkspaceFileViewer({
 
             <View style={[styles.menuDivider, { backgroundColor: colors.separator }]} />
 
-            <Pressable
-              accessibilityRole="button"
-              disabled={tooLargeToSave || downloading || sharing}
-              onPress={() => {
-                setMenuOpen(false)
-                void download()
-              }}
-              style={({ pressed }) => [
-                styles.menuRow,
-                pressed && { backgroundColor: colors.surfaceStrong },
-                (tooLargeToSave || downloading || sharing) && styles.menuRowDisabled,
-              ]}
-            >
-              {downloading ? (
-                <ActivityIndicator size="small" color={colors.primary} />
-              ) : (
-                <Download size={18} color={colors.ink} strokeWidth={1.9} />
-              )}
-              <Text style={[styles.menuRowText, { color: colors.ink }]}>
-                {downloading ? t.tools.downloading : t.tools.download}
-              </Text>
-            </Pressable>
+            {!loading && error === undefined && text !== undefined && (
+              <Pressable accessibilityRole="button" onPress={() => void copyContent()}
+                style={({ pressed }) => [styles.menuRow, pressed && { backgroundColor: colors.surfaceStrong }]}>
+                <Copy size={18} color={colors.ink} strokeWidth={1.9} />
+                <Text style={[styles.menuRowText, { color: colors.ink }]}>{t.tools.copyContent}</Text>
+              </Pressable>
+            )}
 
-            <Pressable
-              accessibilityRole="button"
-              disabled={tooLargeToSave || sharing || downloading}
-              onPress={() => void openExternalOrShare()}
-              style={({ pressed }) => [
-                styles.menuRow,
-                pressed && { backgroundColor: colors.surfaceStrong },
-                (tooLargeToSave || sharing || downloading) && styles.menuRowDisabled,
-              ]}
-            >
-              {sharing ? (
-                <ActivityIndicator size="small" color={colors.primary} />
-              ) : Platform.OS === 'ios' ? (
-                <ShareIcon size={18} color={colors.ink} strokeWidth={1.9} />
-              ) : (
-                <ExternalLink size={18} color={colors.ink} strokeWidth={1.9} />
-              )}
-              <Text style={[styles.menuRowText, { color: colors.ink }]}>
-                {Platform.OS === 'ios' ? t.tools.shareFile : t.tools.openExternal}
-              </Text>
-            </Pressable>
+            {!ios && (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={downloading ? t.tools.downloading : t.tools.download}
+                accessibilityState={{ busy: downloading, disabled: tooLargeToSave || downloading || sharing }}
+                disabled={tooLargeToSave || downloading || sharing}
+                onPress={() => {
+                  setMenuOpen(false)
+                  void download()
+                }}
+                style={({ pressed }) => [
+                  styles.menuRow,
+                  pressed && { backgroundColor: colors.surfaceStrong },
+                  (tooLargeToSave || downloading || sharing) && styles.menuRowDisabled,
+                ]}
+              >
+                {!downloading && <Download size={18} color={colors.ink} strokeWidth={1.9} />}
+                <Text style={[styles.menuRowText, { color: colors.ink }]}>
+                  {downloading ? <AnimatedEllipsisLabel label={t.tools.downloading} /> : t.tools.download}
+                </Text>
+              </Pressable>
+            )}
 
             {!messageAttachment && (
               <Pressable
@@ -685,15 +1030,19 @@ export function WorkspaceFileViewer({
 
             <Pressable
               accessibilityRole="button"
-              disabled={loading || downloading || sharing}
+              disabled={refreshDisabled}
               onPress={() => {
                 setMenuOpen(false)
-                setRevision(v => v + 1)
+                if (botFile) botFile.onRefresh?.()
+                else {
+                  forceRefresh.current = true
+                  setRevision(v => v + 1)
+                }
               }}
               style={({ pressed }) => [
                 styles.menuRow,
                 pressed && { backgroundColor: colors.surfaceStrong },
-                (loading || downloading || sharing) && styles.menuRowDisabled,
+                refreshDisabled && styles.menuRowDisabled,
               ]}
             >
               <RefreshCw size={18} color={colors.ink} strokeWidth={1.9} />
@@ -720,14 +1069,47 @@ export function WorkspaceFileViewer({
   )
 }
 
+function FileTransferProgress({ receivedBytes, totalBytes, label }: WorkspaceDownloadProgress & { label: string }) {
+  const { colors } = useTheme()
+  const percent = totalBytes === undefined ? undefined
+    : totalBytes === 0 ? 100 : Math.floor(receivedBytes / totalBytes * 100)
+  const received = formatSubmittedFileSize(receivedBytes) ?? '0 B'
+  const total = totalBytes === undefined ? undefined : formatSubmittedFileSize(totalBytes) ?? '0 B'
+  const value = total === undefined ? received : `${received} / ${total}`
+  return (
+    <View
+      style={styles.progress}
+      accessibilityRole="progressbar"
+      accessibilityLabel={label}
+      accessibilityValue={percent === undefined ? { text: value } : { min: 0, max: 100, now: percent }}
+    >
+      <View style={[styles.progressTrack, { backgroundColor: colors.surfaceStrong }]}>
+        <View style={{ width: `${percent ?? 0}%`, height: '100%', backgroundColor: colors.progressDone ?? colors.primaryStrong ?? colors.primary }} />
+      </View>
+      <View style={styles.progressValues}>
+        <Text numberOfLines={1} adjustsFontSizeToFit style={[styles.progressNumber, { color: colors.muted, textAlign: 'right' }]}>
+          {received}
+        </Text>
+        {total !== undefined && <>
+          <Text style={[type.small, { color: colors.muted }]}> / </Text>
+          <Text numberOfLines={1} adjustsFontSizeToFit style={[styles.progressNumber, { color: colors.muted }]}>{total}</Text>
+          <Text numberOfLines={1} adjustsFontSizeToFit style={[styles.progressPercent, { color: colors.muted }]}>{percent}%</Text>
+        </>}
+      </View>
+    </View>
+  )
+}
+
 export function FileViewerModal({
   visible,
   sessionId,
   file,
+  offline,
+  botFile,
   onClose,
   onDismiss,
   onOpenDirectory,
-}: {
+}: FileSourceProps & {
   visible: boolean
   sessionId: string
   file: string
@@ -773,6 +1155,8 @@ export function FileViewerModal({
       {showing ? (
         <WorkspaceFileViewer
           sessionId={sessionId}
+          offline={offline}
+          botFile={botFile}
           file={file}
           leadingMode="close"
           onLeadingPress={onClose}
@@ -792,7 +1176,6 @@ const styles = StyleSheet.create({
   flex: { flex: 1 },
   body: { flex: 1 },
   centerState: {
-    flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
     padding: spacing.xl,
@@ -810,7 +1193,17 @@ const styles = StyleSheet.create({
     ...type.small,
     textAlign: 'center',
   },
+  progressFooter: { gap: spacing.sm, alignItems: 'center', padding: spacing.md },
+  progressOverlay: { position: 'absolute', left: 0, right: 0, bottom: 0 },
+  progressSlot: { width: '100%', maxWidth: 320, alignItems: 'center', justifyContent: 'center' },
+  progress: { width: '100%', gap: spacing.xs },
+  progressTrack: { height: PROGRESS_TRACK_HEIGHT, borderRadius: PROGRESS_TRACK_HEIGHT / 2, overflow: 'hidden' },
+  progressValues: { flexDirection: 'row', alignItems: 'center' },
+  progressNumber: { ...type.small, flex: 2, fontVariant: ['tabular-nums'] },
+  progressPercent: { ...type.small, flex: 1, textAlign: 'right', fontVariant: ['tabular-nums'] },
   textContainer: { flex: 1 },
+  textActions: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: spacing.md },
+  textAction: { flexDirection: 'row', alignItems: 'center', gap: spacing.xs, minHeight: 44 },
   caption: {
     ...type.caption,
     paddingHorizontal: spacing.md,
@@ -818,15 +1211,6 @@ const styles = StyleSheet.create({
   },
   markdown: { padding: spacing.md },
   code: { fontFamily: monoFontFamily, fontSize: 14, lineHeight: 21, padding: spacing.md },
-  pagerBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: spacing.sm,
-    paddingHorizontal: spacing.md,
-    paddingTop: spacing.sm,
-    borderTopWidth: StyleSheet.hairlineWidth,
-  },
   imageStage: {
     flex: 1,
     paddingHorizontal: spacing.md,

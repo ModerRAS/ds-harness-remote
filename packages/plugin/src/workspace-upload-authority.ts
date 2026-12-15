@@ -1,6 +1,5 @@
 import { isValidAcpBackendId } from './acp/method-policy.js'
 import { parseCodexSessionId } from './codex/session-id.js'
-import type { HarnessSessionCatalog } from './session-list-cache.js'
 import { RpcError } from './safe-error.js'
 import type { LocalTypertGateway } from './typert-gateway-contract.js'
 
@@ -9,9 +8,9 @@ export function resolveSessionWorkspaceRoot(
   gateway: LocalTypertGateway | undefined,
   supportsHarnessSessions: () => boolean,
   codex: (threadId: string) => Promise<string | undefined>,
-  acp: (publicId: string) => string | Promise<string | undefined>,
+  acp: (publicId: string, signal?: AbortSignal) => string | Promise<string | undefined>,
   unavailableError: () => RpcError = unavailable,
-  catalog?: HarnessSessionCatalog,
+  lookupHarnessSessionRoot?: (sessionId: string, signal: AbortSignal) => Promise<string | undefined>,
 ): (sessionId: string, signal: AbortSignal) => Promise<string | undefined> {
   return async (sessionId, signal) => {
     signal.throwIfAborted()
@@ -32,21 +31,20 @@ export function resolveSessionWorkspaceRoot(
           && isValidAcpBackendId(prefix)
         )
       ) {
-        return acp(sessionId)
+        return acp(sessionId, signal)
       }
     }
     if (!gateway?.supportsCarrier || !supportsHarnessSessions()) throw unavailableError()
-    // The official authenticated Peer filters this list by session visibility.
-    // A warm catalogue already holds that peer's rows, including sessions the
-    // outbound 2 048-row trim would drop.
-    let result = catalog?.serves() === true
-      ? await catalog.read(signal)
-      : await gateway.dispatch('session/list', { args: { _request: {} } }, signal)
-    if (catalog?.serves() === true && !result.ok) {
-      result = await gateway.dispatch('session/list', { args: { _request: {} } }, signal)
+    if (lookupHarnessSessionRoot !== undefined) {
+      const root = await lookupHarnessSessionRoot(sessionId, signal)
+      signal.throwIfAborted()
+      return root
     }
+    // The official authenticated Peer filters this list by session visibility.
+    const result = await gateway.dispatch('session/list', { args: { _request: {} } }, signal)
     signal.throwIfAborted()
-    return sessionRows(result.ok ? result.value : undefined).find(item => item.sessionId === sessionId)?.cwd
+    const value = result.ok ? result.value as { items?: { sessionId?: string; cwd?: string }[] } | undefined : undefined
+    return value?.items?.find(item => item.sessionId === sessionId)?.cwd
   }
 }
 
@@ -55,21 +53,12 @@ export function workspaceUploadRootResolver(
   gateway: LocalTypertGateway | undefined,
   supportsHarnessSessions: () => boolean,
   codex: (threadId: string) => Promise<string | undefined>,
-  acp: (publicId: string) => string,
-  catalog?: HarnessSessionCatalog,
+  acp: (publicId: string, signal?: AbortSignal) => string | Promise<string | undefined>,
+  lookupHarnessSessionRoot?: (sessionId: string, signal: AbortSignal) => Promise<string | undefined>,
 ): (sessionId: string, signal: AbortSignal) => Promise<string | undefined> {
-  return resolveSessionWorkspaceRoot(gateway, supportsHarnessSessions, codex, acp, unavailable, catalog)
+  return resolveSessionWorkspaceRoot(gateway, supportsHarnessSessions, codex, acp, unavailable, lookupHarnessSessionRoot)
 }
 
 function unavailable() {
   return new RpcError('UPLOAD_WORKSPACE_UNAVAILABLE', 'The session workspace is unavailable.')
-}
-
-function sessionRows(value: unknown): Array<{ sessionId?: string; cwd?: string }> {
-  if (Array.isArray(value)) return value as Array<{ sessionId?: string; cwd?: string }>
-  if (typeof value !== 'object' || value === null) return []
-  const record = value as { items?: unknown; sessions?: unknown }
-  if (Array.isArray(record.items)) return record.items as Array<{ sessionId?: string; cwd?: string }>
-  if (Array.isArray(record.sessions)) return record.sessions as Array<{ sessionId?: string; cwd?: string }>
-  return []
 }

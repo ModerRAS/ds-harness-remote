@@ -1,6 +1,6 @@
-import type { AcpAuthDiagnostic } from '@dsh-remote/protocol'
+import type { AcpAuthDiagnostic } from '@ds-harness-remote/protocol'
 import type { LocaleKey } from '../client-locale.js'
-import type { RemoteFileContentProvider } from '../remote-file-content-provider.js'
+import type { SidebarEntryStyle } from '../sidebar-entry.js'
 
 export interface ControlResult<T = unknown> {
   ok: boolean
@@ -8,9 +8,6 @@ export interface ControlResult<T = unknown> {
   error?: { code?: string; message?: string; details?: Record<string, unknown> }
 }
 
-export interface FileViewerClientServiceLike {
-  registerContentProvider(provider: RemoteFileContentProvider): () => void
-}
 
 export type RemoteTransportPreference = 'lan' | 'p2p' | 'turn' | 'relay'
 
@@ -21,6 +18,7 @@ export interface RemoteStatus {
   workspaceSelection?: RemoteWorkspaceSelection
   available: boolean
   controlUnavailable?: boolean
+  remoteToolsEnabled?: boolean
   startupError?: {
     code: string
     message: string
@@ -29,6 +27,7 @@ export interface RemoteStatus {
   deviceId?: string
   serverUrl?: string
   connected?: boolean
+  binaryWorkspaceDownload?: boolean
   recoveryGeneration?: number
   clientAuthRequired?: boolean
   connectedTargetDeviceId?: string
@@ -41,7 +40,6 @@ export interface RemoteStatus {
   }
   remoteFeatures?: {
     commandList: boolean
-    fileViewer: boolean
     terminal?: boolean
     pluginRoute?: boolean
     codex?: boolean
@@ -228,12 +226,6 @@ interface PluginSettings {
 }
 
 /**
- * Where the Remote entry lives in the Desktop sidebar: among the footer actions
- * (Standard) or as an icon at the end of the account row (Compact).
- */
-export type SidebarEntryStyle = 'standard' | 'compact'
-
-/**
  * The entry style shared between the settings page and the sidebar entry, so a
  * toggle takes effect without a reload. Owned by the client entry point.
  */
@@ -241,6 +233,17 @@ export interface SidebarEntryPreference {
   read: () => SidebarEntryStyle
   subscribe: (listener: () => void) => () => void
   publish: (style: SidebarEntryStyle) => void
+}
+
+/**
+ * Whether Remote Tools injection (and thus the `@` Host mention source) is
+ * enabled. `undefined` before the initial settings read or preference publish
+ * settles. Owned by the client entry point.
+ */
+export interface RemoteToolsPreference {
+  read: () => boolean | undefined
+  subscribe: (listener: () => void) => () => void
+  publish: (enabled: boolean) => void
 }
 
 /** `ReactDOM.createPortal`, resolved once by the ModuleLoader factory. */

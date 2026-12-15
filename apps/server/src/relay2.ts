@@ -3,7 +3,7 @@ import type { IncomingMessage } from 'node:http'
 import type { Duplex } from 'node:stream'
 import type { Socket } from 'node:net'
 import { WebSocket, WebSocketServer } from 'ws'
-import { MAX_RELAY_FRAME_BYTES } from '@dsh-remote/protocol'
+import { MAX_RELAY_FRAME_BYTES } from '@ds-harness-remote/protocol'
 
 const TICKET_TTL_MS = 30_000
 const HIGH_WATER_BYTES = 2 * 1024 * 1024

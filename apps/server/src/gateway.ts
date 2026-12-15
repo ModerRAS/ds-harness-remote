@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { Server } from 'node:http'
 import type { Socket } from 'node:net'
+import type { P2pSignaling } from './p2p.js'
 import { WebSocket, WebSocketServer } from 'ws'
 import {
   ATTENTION_SIGNAL_CAPABILITY,
@@ -9,9 +10,9 @@ import {
   hostAttentionSignalPayloadSchema,
   MAX_CONTROL_FRAME_BYTES,
   MAX_RELAY_FRAME_BYTES,
+  RELAY2_CAPABILITY,
   SERVER_SHUTDOWN_CLOSE_CODE,
   SERVER_SHUTDOWN_CLOSE_REASON,
-  RELAY2_CAPABILITY,
   type AttentionDigest,
   type ControlFrame,
   type HelloPayload,
@@ -19,18 +20,20 @@ import {
   type SecureHandshakePayload,
   type RelayPayload,
   type TransportSelectedPayload,
-} from '@dsh-remote/protocol'
+} from '@ds-harness-remote/protocol'
 import { ApiError, Store } from './store.js'
 import { Logger, type LogLevel } from './logger.js'
 import { Relay2Hub } from './relay2.js'
-import { normalizeGatewayOptions, normalizeMaxFramesPerSec, type GatewayTimingOptions } from './config.js'
+import { normalizeGatewayOptions, normalizeMaxFramesPerSec, parseWebrtcFallbackTimeoutMs, type GatewayTimingOptions } from './config.js'
 
 export interface GatewayOptions extends GatewayTimingOptions {
+  p2p?: P2pSignaling
   maxFramesPerSec?: number
   logLevel?: LogLevel
   logger?: Logger
   /** Advertise `transport.turn` (and accept TURN credential requests). */
   turnEnabled?: boolean
+  webrtcFallbackTimeoutMs?: number
   /** Start pausing a fast sender once one peer's queued relay exceeds this. */
   relayQueueSoftBytes?: number
   /** Refuse to grow one peer's queued relay past this. The socket stays open. */
@@ -63,7 +66,6 @@ type Peer = {
   /** Advanced when this socket receives a frame or accepts more outbound bytes. */
   lastProgressAt: number
   pendingNonces: string[]
-  nonce?: string
   evictedTombstoneUntil?: number
   urgent: QueuedFrame[]
   bulk: QueuedFrame[]
@@ -77,7 +79,21 @@ type Peer = {
   heldFor?: Peer
   waiters: Set<Peer>
 }
-type Link = { id: string; accountKey: string; host: string; client: string; hostKey: string; clientKey: string; stage: 'pending' | 'accepted' | 'handshake' | 'ready'; created: number; counters: Map<string, number>; preferredTransports: TransportName[]; iceCandidates: number }
+type Link = {
+  id: string
+  accountKey: string
+  host: string
+  client: string
+  hostKey: string
+  clientKey: string
+  hostPeer: Peer
+  clientPeer: Peer
+  stage: 'pending' | 'accepted' | 'handshake' | 'ready'
+  created: number
+  counters: Map<string, number>
+  preferredTransports: TransportName[]
+  iceCandidates: number
+}
 type DroppedLink = { accountKey: string; host: string; client: string; hostKey: string; clientKey: string; expiresAt: number; droppedFrames: number }
 type HostAttentionState = { digest?: AttentionDigest; lastRevision: number; tokens: number; lastRefillAt: number }
 
@@ -93,10 +109,15 @@ export function helloDeadlineAt(from: number, acceptedAt: number, helloTimeoutMs
 export function peerKey(accountKey: string, deviceId: string): string {
   return `${accountKey}\u0000${deviceId}`
 }
+
+/** Bounded concurrency limits. Quotas that can fill the process are per account. */
 const MAX_SOCKETS = 4096
 const MAX_PEERS_PER_ACCOUNT = 256
 const MAX_LINKS_PER_ACCOUNT = 256
 const MAX_LINKS = 4096
+const MAX_CLIENT_SOCKETS_PER_DEVICE = 16
+const MAX_CLIENT_LINKS_PER_DEVICE = 16
+const MAX_PROVISIONAL_LINKS_PER_PAIR = 3
 
 /** Keep tombstones long enough for late in-flight frames to drain without CONNECTION_NOT_FOUND storms. */
 const DROPPED_LINK_TTL_MS = 300_000
@@ -131,6 +152,7 @@ function peerSocket(ws: WebSocket): Socket | undefined {
   const socket = (ws as WebSocket & { _socket?: Socket | null })._socket
   return socket ?? undefined
 }
+
 const SUPPORTED_TRANSPORTS = ['transport.lan', 'transport.p2p', 'transport.turn', 'transport.relay', RELAY2_CAPABILITY] as const
 const TRANSPORT_NAMES = ['lan', 'p2p', 'turn', 'relay'] as const
 type TransportName = (typeof TRANSPORT_NAMES)[number]
@@ -190,28 +212,30 @@ function errorCode(error: unknown): string | undefined {
 
 export class Gateway {
   readonly peers = new Map<string, Peer>()
+  private readonly clientSockets = new Map<string, Set<Peer>>()
   private links = new Map<string, Link>()
   private droppedLinks = new Map<string, DroppedLink>()
   private attentionStates = new Map<string, HostAttentionState>()
   private wss = new WebSocketServer({ noServer: true, maxPayload: MAX_RELAY_FRAME_BYTES, perMessageDeflate: false })
   private heartbeat: ReturnType<typeof setInterval>
+  private maintainTimer: ReturnType<typeof setInterval>
   private closed = false
+  private queuedBytes = 0
   private readonly onAttentionSignal?: (hostId: string, hostName: string, digest: AttentionDigest) => void
   private readonly onAttentionClear?: (hostId: string) => void
   readonly turnEnabled: boolean
+  private readonly webrtcFallbackTimeoutMs?: number
+  private readonly relayQueueSoftBytes: number
+  private readonly relayQueueHardBytes: number
+  private readonly relayQueueGlobalSoftBytes: number
+  private readonly relayQueueGlobalHardBytes: number
+  private readonly relay2: Relay2Hub
   readonly helloTimeoutMs: number
   readonly heartbeatIntervalMs: number
   readonly heartbeatDisconnectMs: number
   readonly forceTerminateGraceMs: number
   readonly maxFramesPerSec: number
   readonly logger: Logger
-  private readonly relayQueueSoftBytes: number
-  private readonly relayQueueHardBytes: number
-  private readonly relayQueueGlobalSoftBytes: number
-  private readonly relayQueueGlobalHardBytes: number
-  private readonly relay2: Relay2Hub
-  private queuedBytes = 0
-  private maintainTimer: ReturnType<typeof setInterval>
 
   constructor(server: Server, private store: Store, origin: string, options: GatewayOptions = {}) {
     // One normalization path for CLI and programmatic callers: NaN, Infinity,
@@ -229,13 +253,17 @@ export class Gateway {
     this.relayQueueGlobalHardBytes = Math.min(1024 * 1024 * 1024, Math.max(this.relayQueueGlobalSoftBytes, this.relayQueueHardBytes * 4))
     this.logger = options.logger ?? new Logger('gateway', options.logLevel ?? 'info')
     this.turnEnabled = options.turnEnabled === true
+    this.webrtcFallbackTimeoutMs = parseWebrtcFallbackTimeoutMs(options.webrtcFallbackTimeoutMs)
     this.relay2 = new Relay2Hub(origin)
     this.onAttentionSignal = options.onAttentionSignal
     this.onAttentionClear = options.onAttentionClear
     const publicUrl = new URL(origin)
     const portlessOrigin = publicUrl.port === '' ? undefined : `${publicUrl.protocol}//${publicUrl.hostname}`
 
-    store.onInvalidate = (accountKey, deviceId) => this.disconnect(peerKey(accountKey, deviceId), 'AUTH_INVALID')
+    store.onInvalidate = deviceId => {
+      const accountKey = store.invalidatedAccountKey(deviceId)
+      if (accountKey) this.disconnect(peerKey(accountKey, deviceId), 'AUTH_INVALID')
+    }
     server.on('upgrade', (req, socket, head) => {
       const path = requestPath(req.url)
       // The route still requires an exact match: a query string is rejected
@@ -249,6 +277,10 @@ export class Gateway {
       const harmonyOrigin = portlessOrigin !== undefined && requestOrigin === portlessOrigin
         && req.headers['x-dsh-native-origin'] === origin
       const originRejected = Boolean(requestOrigin) && requestOrigin !== origin && !harmonyOrigin
+      if (options.p2p && req.url === '/ws/v1/p2p' && !originRejected) {
+        options.p2p.upgrade(req, socket, head)
+        return
+      }
       if (pathRejected || originRejected || this.wss.clients.size >= MAX_SOCKETS) {
         this.logger.warn('ws_upgrade_rejected', {
           // Parsed pathname only: the raw URL may carry credentials in its query.
@@ -267,7 +299,7 @@ export class Gateway {
       }
       const rawSocket = socket as unknown as { setNoDelay?: (noDelay: boolean) => void }
       rawSocket.setNoDelay?.(true)
-      if (req.url === '/ws/v1/relay2') {
+      if (relay2Path) {
         this.relay2.handleUpgrade(req, socket, head)
         return
       }
@@ -275,7 +307,7 @@ export class Gateway {
     })
     this.heartbeat = setInterval(() => {
       if (this.closed) return
-      for (const peer of this.peers.values()) {
+      for (const peer of this.allPeers()) {
         if (this.stale(peer)) {
           this.logger.warn('ws_heartbeat_timeout', {
             peerId: peer.id,
@@ -284,7 +316,7 @@ export class Gateway {
             elapsedMs: Date.now() - peer.lastPong,
             thresholdMs: this.heartbeatDisconnectMs,
           })
-          this.disconnect(peer.key, 'CONNECTION_FAILED')
+          this.disconnectPeer(peer, 'CONNECTION_FAILED')
           continue
         }
         const nonce = randomUUID()
@@ -315,12 +347,34 @@ export class Gateway {
     }
   }
 
+  private allPeers(): Peer[] {
+    const active: Peer[] = []
+    for (const peer of this.peers.values()) {
+      if (peer.role === 'host') active.push(peer)
+    }
+    for (const sockets of this.clientSockets.values()) {
+      for (const peer of sockets) active.push(peer)
+    }
+    return active
+  }
+
+  private isPeerActive(peer: Peer): boolean {
+    if (peer.role === 'client') {
+      return this.clientSockets.get(peer.key)?.has(peer) === true
+    }
+    return this.peers.get(peer.key) === peer
+  }
+
   private evictDroppedLink(id: string, entry: DroppedLink, now: number): void {
     this.droppedLinks.delete(id)
     if (entry.expiresAt <= now) return
-    for (const key of [entry.hostKey, entry.clientKey]) {
-      const p = this.peers.get(key)
-      if (p) p.evictedTombstoneUntil = Math.max(p.evictedTombstoneUntil ?? 0, entry.expiresAt)
+    const hostPeer = this.peers.get(entry.hostKey)
+    if (hostPeer) hostPeer.evictedTombstoneUntil = Math.max(hostPeer.evictedTombstoneUntil ?? 0, entry.expiresAt)
+    const clientPeers = this.clientSockets.get(entry.clientKey)
+    if (clientPeers) {
+      for (const p of clientPeers) {
+        p.evictedTombstoneUntil = Math.max(p.evictedTombstoneUntil ?? 0, entry.expiresAt)
+      }
     }
   }
 
@@ -387,7 +441,7 @@ export class Gateway {
   }
 
   private send(peer: Peer, frame: ControlFrame, source?: Peer): void {
-    if (this.peers.get(peer.key) !== peer || peer.ws.readyState !== WebSocket.OPEN) return
+    if (!this.isPeerActive(peer) || peer.ws.readyState !== WebSocket.OPEN) return
     const raw = JSON.stringify(frame)
     const item = { raw, bytes: Buffer.byteLength(raw) }
     // Relay is the bulk path. Everything else (heartbeat, signaling, handshake,
@@ -405,7 +459,7 @@ export class Gateway {
   }
 
   private pump(peer: Peer): void {
-    if (peer.pumping || this.peers.get(peer.key) !== peer || peer.ws.readyState !== WebSocket.OPEN) return
+    if (peer.pumping || !this.isPeerActive(peer) || peer.ws.readyState !== WebSocket.OPEN) return
     const urgent = peer.urgent.length > 0
     const queue = urgent ? peer.urgent : peer.bulk
     if (queue.length === 0) return
@@ -421,7 +475,7 @@ export class Gateway {
       if (finished) return
       finished = true
       peer.pumping = false
-      if (this.peers.get(peer.key) !== peer) return
+      if (!this.isPeerActive(peer)) return
       peer.lastProgressAt = Date.now()
       this.releaseWaiters(peer)
       this.pump(peer)
@@ -474,11 +528,11 @@ export class Gateway {
     destination.waiters.clear()
   }
 
-  /** Let a paused sender move a little data so its own 10s write timeout does not fire. */
+  /** Let a paused sender move a little data so its own write timeout does not fire. */
   private maintain(): void {
     if (this.closed) return
     const now = Date.now()
-    for (const peer of this.peers.values()) {
+    for (const peer of this.allPeers()) {
       if ((peer.urgent.length > 0 || peer.bulk.length > 0) && !peer.pumping) this.pump(peer)
       if (!peer.held || !peer.heldFor) continue
       if (peer.heldFor.bulkBytes > this.relayQueueHardBytes || this.queuedBytes > this.relayQueueGlobalHardBytes) continue
@@ -503,17 +557,18 @@ export class Gateway {
       if (source.ws.readyState === WebSocket.OPEN) source.ws.resume()
     }
     peer.waiters.clear()
-    for (const other of this.peers.values()) {
+    for (const other of this.allPeers()) {
       if (!other.waiters.delete(peer)) continue
       peer.held = false
       peer.pulseBudget = 0
       peer.heldFor = undefined
     }
   }
+
   private relay2Fields(link: Link, role: 'host' | 'client'): { relay2Endpoint?: string; relay2Ticket?: string } {
-    const self = this.peers.get(role === 'host' ? link.hostKey : link.clientKey)
-    const other = this.peers.get(role === 'host' ? link.clientKey : link.hostKey)
-    if (self === undefined || other === undefined) return {}
+    const self = role === 'host' ? link.hostPeer : link.clientPeer
+    const other = role === 'host' ? link.clientPeer : link.hostPeer
+    if (!this.isPeerActive(self) || !this.isPeerActive(other)) return {}
     if (!self.capabilities.includes(RELAY2_CAPABILITY) || !other.capabilities.includes(RELAY2_CAPABILITY)) return {}
     if (self.relayBase.length === 0) return {}
     return {
@@ -522,31 +577,18 @@ export class Gateway {
     }
   }
 
-  private withRelay2(link: Link, role: 'host' | 'client', frame: ControlFrame): ControlFrame {
-    const extra = this.relay2Fields(link, role)
-    if (extra.relay2Ticket === undefined) return frame
-    return { ...frame, payload: { ...(frame.payload as Record<string, unknown>), ...extra } }
-  }
-
   private drop(link: Link, code: string): void {
     this.links.delete(link.id)
     this.relay2.closeConnection(link.id)
     this.recordDroppedLink(link)
-    for (const key of [link.hostKey, link.clientKey]) {
-      const p = this.peers.get(key)
-      if (p && (p.role === 'client' || modernHost(p.version))) this.send(p, createControlFrame('error', { code, message: code, connectionId: link.id, retryable: true }))
+    if (this.isPeerActive(link.hostPeer) && modernHost(link.hostPeer.version)) {
+      this.send(link.hostPeer, createControlFrame('error', { code, message: code, connectionId: link.id, retryable: true }))
+    }
+    if (this.isPeerActive(link.clientPeer)) {
+      this.send(link.clientPeer, createControlFrame('error', { code, message: code, connectionId: link.id, retryable: true }))
     }
   }
-  disconnect(key: string, code: string): void {
-    const peer = this.peers.get(key)
-    this.peers.delete(key)
-    if (peer) {
-      this.discardOutbound(peer)
-      this.attentionStates.delete(peer.key)
-      if (peer.role === 'host') this.onAttentionClear?.(peer.id)
-    }
-    for (const link of this.links.values()) if (link.hostKey === key || link.clientKey === key) this.drop(link, code)
-    if (!peer) return
+  private closePeerSocket(peer: Peer, code: string): void {
     this.logger.info('ws_peer_disconnected', { peerId: peer.id, code })
     try {
       peer.ws.close(code === 'CONNECTION_REPLACED' ? 4003 : 4001, code)
@@ -558,6 +600,51 @@ export class Gateway {
     }, this.forceTerminateGraceMs)
     timer.unref()
   }
+  private disconnectPeer(peer: Peer, code: string): void {
+    if (peer.role === 'host') {
+      if (this.peers.get(peer.key) === peer) this.disconnect(peer.key, code)
+      return
+    }
+    const sockets = this.clientSockets.get(peer.key)
+    if (!sockets || !sockets.has(peer)) return
+    this.discardOutbound(peer)
+    sockets.delete(peer)
+    if (sockets.size === 0) {
+      this.clientSockets.delete(peer.key)
+      this.peers.delete(peer.key)
+    } else if (this.peers.get(peer.key) === peer) {
+      const next = sockets.values().next().value as Peer | undefined
+      if (next) this.peers.set(peer.key, next)
+      else this.peers.delete(peer.key)
+    }
+    for (const link of [...this.links.values()]) {
+      if (link.clientPeer === peer) this.drop(link, code)
+    }
+    this.closePeerSocket(peer, code)
+  }
+  disconnect(key: string, code: string): void {
+    const clientSet = this.clientSockets.get(key)
+    if (clientSet !== undefined) {
+      const targets = [...clientSet]
+      for (const peer of targets) this.discardOutbound(peer)
+      this.clientSockets.delete(key)
+      this.peers.delete(key)
+      this.attentionStates.delete(key)
+      for (const link of [...this.links.values()]) {
+        if (link.hostKey === key || link.clientKey === key) this.drop(link, code)
+      }
+      for (const peer of targets) this.closePeerSocket(peer, code)
+      return
+    }
+    const peer = this.peers.get(key)
+    if (peer) this.discardOutbound(peer)
+    this.peers.delete(key)
+    this.attentionStates.delete(key)
+    if (peer?.role === 'host') this.onAttentionClear?.(peer.id)
+    for (const link of [...this.links.values()]) if (link.hostKey === key || link.clientKey === key) this.drop(link, code)
+    if (!peer) return
+    this.closePeerSocket(peer, code)
+  }
 
   /**
    * Authorize a REST `/api/v1/turn/credentials` request. Only the two live
@@ -565,24 +652,30 @@ export class Gateway {
    * while the connection is being established (`accepted`/`handshake`) or
    * during an authenticated in-band transport upgrade (`ready`) when the link
    * negotiated at least one WebRTC transport (`lan`/`p2p`/`turn`).
+   * The three-argument form also requires the caller's account.
    */
-  authorizeIce(accountKey: string, deviceId: string, connectionId: string): boolean {
-    const link = this.links.get(connectionId)
-    if (link === undefined || link.accountKey !== accountKey) return false
+  authorizeIce(deviceId: string, connectionId: string): boolean
+  authorizeIce(accountKey: string, deviceId: string, connectionId: string): boolean
+  authorizeIce(accountOrDevice: string, deviceOrConnection: string, connectionId?: string): boolean {
+    const accountKey = connectionId === undefined ? undefined : accountOrDevice
+    const deviceId = connectionId === undefined ? accountOrDevice : deviceOrConnection
+    const id = connectionId ?? deviceOrConnection
+    const link = this.links.get(id)
+    if (link === undefined) return false
+    if (accountKey !== undefined && link.accountKey !== accountKey) return false
     if (link.host !== deviceId && link.client !== deviceId) return false
     if (link.stage === 'pending') return false
     if (link.stage === 'ready' && !link.preferredTransports.some(transport => transport !== 'relay')) {
       return false
     }
-    return this.peers.has(link.hostKey) && this.peers.has(link.clientKey)
+    return this.isPeerActive(link.hostPeer) && this.isPeerActive(link.clientPeer)
   }
-  private find(accountKey: string, deviceId: string): Peer | undefined {
-    return this.peers.get(peerKey(accountKey, deviceId))
-  }
-  attentionDigest(accountKeyOrDeviceId: string, deviceId?: string): AttentionDigest | undefined {
+  attentionDigest(deviceId: string): AttentionDigest | undefined
+  attentionDigest(accountKey: string, deviceId: string): AttentionDigest | undefined
+  attentionDigest(accountOrDevice: string, deviceId?: string): AttentionDigest | undefined {
     const peer = deviceId === undefined
-      ? [...this.peers.values()].find(item => item.id === accountKeyOrDeviceId && item.role === 'host')
-      : this.peers.get(peerKey(accountKeyOrDeviceId, deviceId))
+      ? this.peers.get(accountOrDevice) ?? [...this.peers.values()].find(item => item.id === accountOrDevice && item.role === 'host')
+      : this.peers.get(peerKey(accountOrDevice, deviceId))
     if (peer === undefined || peer.role !== 'host') return undefined
     const digest = this.attentionStates.get(peer.key)?.digest
     return digest ? { ...digest } : undefined
@@ -698,7 +791,7 @@ export class Gateway {
         // The close reason is arbitrary client text: report only its presence.
         hasReason: Buffer.isBuffer(reason) ? reason.length > 0 : false,
       })
-      if (peer && this.peers.get(peer.key) === peer) this.disconnect(peer.key, 'CONNECTION_FAILED')
+      if (peer && this.isPeerActive(peer)) this.disconnectPeer(peer, 'CONNECTION_FAILED')
     })
     ws.on('message', (raw, binary) => {
       // Frames arriving after the handshake deadline are dropped before any
@@ -740,25 +833,59 @@ export class Gateway {
           // checked, the timeout wins and none of the side effects below run.
           if (state !== 'awaiting_hello') return
           const key = peerKey(authenticated.accountKey, device.deviceId)
+          if (device.role === 'client') {
+            const existingSockets = this.clientSockets.get(key)
+            if (existingSockets !== undefined && existingSockets.size >= MAX_CLIENT_SOCKETS_PER_DEVICE) {
+              throw new ApiError('RATE_LIMITED')
+            }
+          }
           let accountPeers = 0
-          for (const existing of this.peers.values()) if (existing.accountKey === authenticated.accountKey && existing.key !== key) accountPeers += 1
+          for (const existing of this.peers.values()) {
+            if (existing.accountKey === authenticated.accountKey && existing.key !== key) accountPeers += 1
+          }
           if (accountPeers >= MAX_PEERS_PER_ACCOUNT) throw new ApiError('RATE_LIMITED')
           state = 'authenticated'
           clearDeadline()
-          this.disconnect(key, 'CONNECTION_REPLACED')
+          if (device.role === 'host') {
+            this.disconnect(key, 'CONNECTION_REPLACED')
+          }
           // Keep the negotiated set (what hello.ack advertises), so a link can
           // never coordinate a transport this Server did not offer — e.g. TURN
           // while no TURN deployment is configured.
           const now = Date.now()
           peer = {
-            key, accountKey: authenticated.accountKey, ws, id: device.deviceId, role: device.role,
-            capabilities: this.negotiatedCapabilities(p.capabilities), version: p.clientVersion ?? device.clientVersion,
+            key,
+            accountKey: authenticated.accountKey,
+            ws,
+            id: device.deviceId,
+            role: device.role,
             relayBase,
-            lastPong: now, lastProgressAt: now, pendingNonces: [], urgent: [], bulk: [], urgentBytes: 0, bulkBytes: 0,
-            pumping: false, drainArmed: false, held: false, heldAt: 0, pulseBudget: 0, waiters: new Set(),
+            capabilities: this.negotiatedCapabilities(p.capabilities),
+            version: p.clientVersion ?? device.clientVersion,
+            lastPong: now,
+            lastProgressAt: now,
+            pendingNonces: [],
+            urgent: [],
+            bulk: [],
+            urgentBytes: 0,
+            bulkBytes: 0,
+            pumping: false,
+            drainArmed: false,
+            held: false,
+            heldAt: 0,
+            pulseBudget: 0,
+            waiters: new Set(),
+          }
+          if (peer.role === 'client') {
+            let sockets = this.clientSockets.get(peer.key)
+            if (sockets === undefined) {
+              sockets = new Set()
+              this.clientSockets.set(peer.key, sockets)
+            }
+            sockets.add(peer)
           }
           this.peers.set(peer.key, peer)
-          this.store.touch(peer.accountKey, peer.id, p.clientVersion, p.harnessVersion)
+          this.store.touch(peer.id, p.clientVersion, p.harnessVersion, peer.accountKey)
           this.logger.info('ws_hello_authenticated', {
             deviceId: safeText(peer.id),
             role: peer.role,
@@ -772,9 +899,8 @@ export class Gateway {
           // direct-only budget keeps that attempt from waiting on TURN.
           const webrtcEnabled = peer.capabilities.some(capability =>
             capability === 'transport.lan' || capability === 'transport.p2p' || capability === 'transport.turn')
-          const webrtcFallbackTimeoutMs = webrtcEnabled && !this.turnEnabled
-            ? DIRECT_ONLY_WEBRTC_FALLBACK_TIMEOUT_MS
-            : WEBRTC_FALLBACK_TIMEOUT_MS
+          const webrtcFallbackTimeoutMs = this.webrtcFallbackTimeoutMs
+            ?? (webrtcEnabled && !this.turnEnabled ? DIRECT_ONLY_WEBRTC_FALLBACK_TIMEOUT_MS : WEBRTC_FALLBACK_TIMEOUT_MS)
           this.send(peer, createControlFrame('hello.ack', {
             protocol: 1,
             serverVersion: 'self-hosted/0.1.0',
@@ -789,7 +915,7 @@ export class Gateway {
           return
         }
         if (frame.type === 'hello') throw new ApiError('INVALID_MESSAGE')
-        if (!peer || this.peers.get(peer.key) !== peer) throw new ApiError('AUTH_INVALID')
+        if (!peer || !this.isPeerActive(peer)) throw new ApiError('AUTH_INVALID')
         this.store.get(peer.id, peer.accountKey)
         if (this.isDroppedLinkFrame(peer, frame)) {
           if (++droppedFrames > maxDroppedFrames || (droppedBytes += frameBytes) > maxDroppedBytes) {
@@ -797,9 +923,9 @@ export class Gateway {
           }
           return
         }
-        // Authenticated session traffic is queued, not rejected. The previous
-        // per-second cap closed the socket once a reload exceeded it, and both
-        // directions then had nothing left to load.
+        if (++frames > this.maxFramesPerSec || (bytes += frameBytes) > 16 * MAX_RELAY_FRAME_BYTES) {
+          throw new ApiError('RATE_LIMITED')
+        }
         peer.lastProgressAt = Date.now()
         this.handle(peer, frame)
       } catch (error) {
@@ -814,7 +940,7 @@ export class Gateway {
         const connectionId = (frame?.payload as { connectionId?: unknown } | undefined)?.connectionId
         if (peer && typeof connectionId === 'string' && code !== 'RATE_LIMITED') {
           const link = this.links.get(connectionId)
-          if (link && link.accountKey === peer.accountKey && (link.host === peer.id || link.client === peer.id)) { this.drop(link, code); return }
+          if (link && link.accountKey === peer.accountKey && (link.hostPeer === peer || link.clientPeer === peer)) { this.drop(link, code); return }
           this.send(peer, createControlFrame('error', { code, message: code, connectionId, retryable: false }))
           return
         }
@@ -823,7 +949,7 @@ export class Gateway {
         if (ws.readyState === WebSocket.OPEN) {
           try { ws.send(JSON.stringify(createControlFrame('error', { code, message: code, retryable: false }))) } catch { /* closing anyway */ }
         }
-        if (peer) this.disconnect(peer.key, code)
+        if (peer) this.disconnectPeer(peer, code)
         else {
           try { ws.close(4001, code) } catch { /* terminate below */ }
           terminateSoon(ws)
@@ -848,8 +974,9 @@ export class Gateway {
     if (frame.type === 'connect.request') {
       const request = frame.payload as ConnectRequestPayload
       if (peer.role !== 'client') throw new ApiError('MEMBERSHIP_REQUIRED')
-      const candidateHost = this.find(peer.accountKey, request.hostDeviceId)
-      if (candidateHost && this.stale(candidateHost)) {
+      const hostKey = peerKey(peer.accountKey, request.hostDeviceId)
+      const candidateHost = this.peers.get(hostKey)
+      if (candidateHost && candidateHost.role === 'host' && this.stale(candidateHost)) {
         this.logger.warn('ws_heartbeat_timeout', {
           peerId: candidateHost.id,
           role: candidateHost.role,
@@ -859,7 +986,7 @@ export class Gateway {
         })
         this.disconnect(candidateHost.key, 'CONNECTION_FAILED')
       }
-      const host = this.find(peer.accountKey, request.hostDeviceId)
+      const host = this.peers.get(hostKey)
       if (!host || host.role !== 'host' || host.accountKey !== peer.accountKey) { this.send(peer, createControlFrame('error', { code: 'HOST_OFFLINE', message: 'Host is offline.', retryable: true })); return }
       this.store.get(host.id, host.accountKey)
       if (!request.preferredTransports.includes('relay') || !peer.capabilities.includes('transport.relay') || !host.capabilities.includes('transport.relay')) throw new ApiError('CAPABILITY_NOT_SUPPORTED')
@@ -869,10 +996,31 @@ export class Gateway {
       const preferredTransports = [...new Set(request.preferredTransports)].filter(transport =>
         peer.capabilities.includes(`transport.${transport}`) && host.capabilities.includes(`transport.${transport}`))
       if (preferredTransports.length === 0) throw new ApiError('CAPABILITY_NOT_SUPPORTED')
-      for (const old of this.links.values()) if (old.accountKey === peer.accountKey && (old.clientKey === peer.key || (old.hostKey === host.key && !modernHost(host.version)))) this.drop(old, 'CONNECTION_REPLACED')
-      let accountLinks = 0
-      for (const existing of this.links.values()) if (existing.accountKey === peer.accountKey) accountLinks += 1
-      if (accountLinks >= MAX_LINKS_PER_ACCOUNT || this.links.size >= MAX_LINKS) throw new ApiError('RATE_LIMITED')
+      const isModernHost = modernHost(host.version)
+      const shouldDrop = (existing: Link) =>
+        existing.accountKey === peer.accountKey
+        && (existing.clientPeer === peer || (!isModernHost && existing.hostKey === host.key))
+      let clientLinkCount = 0
+      let provisionalPairCount = 0
+      let survivingLinkCount = 0
+      for (const existing of this.links.values()) {
+        if (existing.accountKey !== peer.accountKey) continue
+        if (shouldDrop(existing)) continue
+        survivingLinkCount += 1
+        if (existing.client === peer.id) {
+          clientLinkCount += 1
+          if (isModernHost && existing.host === host.id && existing.stage !== 'ready') provisionalPairCount += 1
+        }
+      }
+      if (clientLinkCount >= MAX_CLIENT_LINKS_PER_DEVICE
+        || (isModernHost && provisionalPairCount >= MAX_PROVISIONAL_LINKS_PER_PAIR)
+        || survivingLinkCount >= MAX_LINKS_PER_ACCOUNT
+        || this.links.size >= MAX_LINKS) {
+        throw new ApiError('RATE_LIMITED')
+      }
+      for (const old of [...this.links.values()]) {
+        if (shouldDrop(old)) this.drop(old, 'CONNECTION_REPLACED')
+      }
       const link: Link = {
         id: randomUUID(),
         accountKey: peer.accountKey,
@@ -880,6 +1028,8 @@ export class Gateway {
         client: peer.id,
         hostKey: host.key,
         clientKey: peer.key,
+        hostPeer: host,
+        clientPeer: peer,
         stage: 'pending',
         created: Date.now(),
         counters: new Map(),
@@ -903,21 +1053,25 @@ export class Gateway {
     }
     const id = p.connectionId
     const link = typeof id === 'string' ? this.links.get(id) : undefined
-    if (!link || link.accountKey !== peer.accountKey || (peer.id !== link.host && peer.id !== link.client)) throw new ApiError('CONNECTION_NOT_FOUND')
-    const otherId = peer.id === link.host ? link.client : link.host
-    const otherKey = peer.key === link.hostKey ? link.clientKey : link.hostKey
-    const other = this.peers.get(otherKey)
+    if (!link || link.accountKey !== peer.accountKey || (peer !== link.hostPeer && peer !== link.clientPeer)) throw new ApiError('CONNECTION_NOT_FOUND')
+    const other = peer === link.hostPeer ? link.clientPeer : link.hostPeer
+    const otherId = other.id
     this.store.get(otherId, link.accountKey)
-    if (!other) throw new ApiError('CONNECTION_FAILED')
+    if (!this.isPeerActive(other)) throw new ApiError('CONNECTION_FAILED')
     if (frame.type === 'connect.accepted' || frame.type === 'connect.rejected') {
-      if (peer.id !== link.host || link.stage !== 'pending') throw new ApiError('INVALID_MESSAGE')
+      if (peer !== link.hostPeer || link.stage !== 'pending') throw new ApiError('INVALID_MESSAGE')
       if (frame.type === 'connect.rejected') {
         this.links.delete(link.id)
         this.relay2.closeConnection(link.id)
         this.recordDroppedLink(link)
+        this.send(other, frame)
+      } else {
+        link.stage = 'accepted'
+        const payload = { ...(frame.payload as Record<string, unknown>), ...this.relay2Fields(link, 'client') }
+        this.send(other, createControlFrame('connect.accepted', modernHost(peer.version)
+          ? { ...payload, parallelConnections: true }
+          : payload))
       }
-      else link.stage = 'accepted'
-      this.send(other, frame.type === 'connect.accepted' ? this.withRelay2(link, 'client', frame) : frame, peer)
       return
     }
     if (p.targetDeviceId !== otherId || link.stage === 'pending') throw new ApiError('CONNECTION_NOT_FOUND')
@@ -931,9 +1085,17 @@ export class Gateway {
     }
     if (frame.type === 'secure.handshake') {
       const step = (frame.payload as SecureHandshakePayload).step
-      if (step === 1 && peer.id === link.client && link.stage === 'accepted') link.stage = 'handshake'
-      else if (step === 2 && peer.id === link.host && link.stage === 'handshake') link.stage = 'ready'
-      else throw new ApiError('INVALID_MESSAGE')
+      if (step === 1 && peer === link.clientPeer && link.stage === 'accepted') link.stage = 'handshake'
+      else if (step === 2 && peer === link.hostPeer && link.stage === 'handshake') {
+        link.stage = 'ready'
+        if (modernHost(peer.version)) {
+          for (const old of [...this.links.values()]) {
+            if (old.id !== link.id && old.accountKey === link.accountKey && old.client === link.client && old.host === link.host && old.stage === 'ready') {
+              this.drop(old, 'CONNECTION_REPLACED')
+            }
+          }
+        }
+      } else throw new ApiError('INVALID_MESSAGE')
     } else if (frame.type === 'relay') {
       const counter = (frame.payload as RelayPayload).counter
       if (link.stage !== 'ready' || counter <= (link.counters.get(peer.id) ?? -1)) throw new ApiError('INVALID_MESSAGE')
@@ -1009,7 +1171,7 @@ export class Gateway {
     } else {
       throw new ApiError('INVALID_MESSAGE')
     }
-    this.send(other, frame, peer)
+    this.send(other, frame)
   }
   /**
    * Forward the initiator's transport choice, gated on the transports the
@@ -1036,7 +1198,7 @@ export class Gateway {
     if (selected === 'relay' && !modernHost(other.version)) return
     this.send(other, selected === transport
       ? createControlFrame('transport.selected', { ...payload })
-      : createControlFrame('transport.selected', { ...payload, transport: selected }), peer)
+      : createControlFrame('transport.selected', { ...payload, transport: selected }))
   }
   close(): void {
     if (this.closed) return
@@ -1048,6 +1210,7 @@ export class Gateway {
     // A planned shutdown must not report each closing peer as CONNECTION_FAILED.
     for (const peer of this.peers.values()) if (peer.role === 'host') this.onAttentionClear?.(peer.id)
     this.attentionStates.clear()
+    this.clientSockets.clear()
     this.peers.clear()
     this.links.clear()
     this.droppedLinks.clear()
