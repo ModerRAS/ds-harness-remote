@@ -26,6 +26,7 @@ import {
   parseHeartbeatInterval,
   parseHeartbeatDisconnect,
   parseMaxFramesPerSec,
+  parseMaxUploadBytes,
   type Config,
 } from '../src/server.js'
 import {
@@ -1030,6 +1031,74 @@ describe('webrtc signaling and TURN credentials', () => {
     })
   })
 
+  it('keeps the main connection on Relay when WebRTC is disabled', async () => {
+    await app.close()
+    await start(password, [], {
+      webrtcEnabled: false,
+      p2p: { enabled: true, history: { async record() {}, async close() {} } },
+      ice: {
+        stunUrls: ['stun:stun.example.test:3478'],
+        turnUrls: ['turn:turn.example.test:3478'],
+        turnSecret: 'test-turn-secret',
+        turnTtlSeconds: 120,
+      },
+    })
+    accountToken = (await request('/auth/login', 'POST', { email: account, password })).data.token
+    expect((await request('/account/devices', 'GET', undefined, accountToken)).data.transport).toBe('relay')
+    const p2pWs = new WebSocket(`${base.replace('http', 'ws')}/ws/v1/p2p`, { origin: 'http://localhost:8080' })
+    sockets.push(p2pWs)
+    await once(p2pWs, 'open')
+    const p2pReply = once(p2pWs, 'message')
+    p2pWs.send(JSON.stringify({ type: 'join', roomId: Buffer.alloc(32, 7).toString('base64url') }))
+    expect(JSON.parse((await p2pReply)[0].toString())).toEqual({ type: 'waiting' })
+    p2pWs.close()
+
+    const h = await device('host')
+    const c = await device()
+    const host = await socket(h, { capabilities: [...fullCapabilities, 'attention.signal.v1', 'transport.relay2'] })
+    const client = await socket(c, { capabilities: [...fullCapabilities, 'transport.relay2'] })
+    expect(await host.next('hello.ack')).toMatchObject({ capabilities: ['transport.relay', 'transport.relay2', 'attention.signal.v1'], webrtcEnabled: false })
+    expect(await client.next('hello.ack')).toMatchObject({ capabilities: ['transport.relay', 'transport.relay2'], webrtcEnabled: false })
+
+    client.send('connect.request', { hostDeviceId: h.deviceId, preferredTransports: fullPreferredTransports })
+    const incoming = await host.next('connect.incoming')
+    expect(incoming.preferredTransports).toEqual(['relay'])
+    host.send('connect.accepted', { connectionId: incoming.connectionId })
+    const accepted = await client.next('connect.accepted')
+    expect((await request(`/turn/credentials?connection_id=${incoming.connectionId}`, 'GET', undefined, c.accessToken)).status).toBe(404)
+    expect((await request(`/turn/credentials?connection_id=${incoming.connectionId}`, 'GET', undefined, h.accessToken)).status).toBe(404)
+
+    client.send('signal.offer', { connectionId: incoming.connectionId, targetDeviceId: h.deviceId, sdp: 'v=0 offer' })
+    client.send('signal.ice', { connectionId: incoming.connectionId, targetDeviceId: h.deviceId, candidate: candidate(0) })
+    await new Promise(resolve => setTimeout(resolve, 100))
+    expect(host.messages.filter(message => message.type.startsWith('signal.') || message.type === 'transport.selected')).toHaveLength(0)
+    client.send('ping', { nonce: 'relay-only' })
+    expect(await client.next('pong')).toEqual({ nonce: 'relay-only' })
+    client.send('transport.selected', { connectionId: incoming.connectionId, targetDeviceId: h.deviceId, transport: 'relay' })
+    expect(await host.next('transport.selected')).toMatchObject({ connectionId: incoming.connectionId, transport: 'relay' })
+    await handshake({ h, c, host, client, connectionId: incoming.connectionId, incoming, accepted })
+    client.send('relay', { connectionId: incoming.connectionId, targetDeviceId: h.deviceId, counter: 0, ciphertext: 'AQIDBA' })
+    expect(await host.next('relay')).toMatchObject({ connectionId: incoming.connectionId })
+
+    client.send('connect.request', { hostDeviceId: h.deviceId, preferredTransports: fullPreferredTransports })
+    const selectedLink = await host.next('connect.incoming')
+    expect((await client.next('error')).code).toBe('CONNECTION_REPLACED')
+    host.send('connect.accepted', { connectionId: selectedLink.connectionId })
+    await client.next('connect.accepted')
+    let connectionId = selectedLink.connectionId
+    for (const transport of ['lan', 'p2p', 'turn']) {
+      client.send('transport.selected', { connectionId, targetDeviceId: h.deviceId, transport })
+      expect((await client.next('error')).code).toBe('CAPABILITY_NOT_SUPPORTED')
+      if (transport === 'turn') break
+      client.send('connect.request', { hostDeviceId: h.deviceId, preferredTransports: fullPreferredTransports })
+      const next = await host.next('connect.incoming')
+      expect(next.preferredTransports).toEqual(['relay'])
+      host.send('connect.accepted', { connectionId: next.connectionId })
+      await client.next('connect.accepted')
+      connectionId = next.connectionId
+    }
+  })
+
   it('disables WebRTC when negotiation leaves only relay (#449)', async () => {
     for (const capabilities of [['transport.relay'], ['transport.turn', 'transport.relay']]) {
       const wire = await socket(await device(), { capabilities })
@@ -1257,6 +1326,29 @@ describe('webrtc signaling and TURN credentials', () => {
     client.send('connect.request', { hostDeviceId: h.deviceId, preferredTransports: ['relay'] })
     const incoming = await host.next('connect.incoming')
     expect((await request(`/turn/credentials?connection_id=${incoming.connectionId}`, 'GET', undefined, c.accessToken)).status).toBe(404)
+  })
+})
+
+describe('configured upload limit', () => {
+  it('advertises maxUploadBytes to the Host when configured', async () => {
+    await app.close()
+    await start(password, [], { maxUploadBytes: 100 * 1024 * 1024 })
+    accountToken = (await request('/auth/login', 'POST', { email: account, password })).data.token
+    const ctx = await connection()
+    expect(ctx.incoming.maxUploadBytes).toBe(100 * 1024 * 1024)
+  })
+
+  it('keeps the field absent when not configured', async () => {
+    const ctx = await connection()
+    expect(ctx.incoming).not.toHaveProperty('maxUploadBytes')
+  })
+
+  it('validates the environment parser range', () => {
+    expect(parseMaxUploadBytes(undefined)).toBeUndefined()
+    expect(parseMaxUploadBytes('')).toBeUndefined()
+    expect(parseMaxUploadBytes('104857600')).toBe(100 * 1024 * 1024)
+    expect(() => parseMaxUploadBytes('0')).toThrow()
+    expect(() => parseMaxUploadBytes(String(1024 ** 3 + 1))).toThrow()
   })
 })
 

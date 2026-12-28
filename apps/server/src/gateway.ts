@@ -24,7 +24,7 @@ import {
 import { ApiError, Store } from './store.js'
 import { Logger, type LogLevel } from './logger.js'
 import { Relay2Hub } from './relay2.js'
-import { normalizeGatewayOptions, normalizeMaxFramesPerSec, parseWebrtcFallbackTimeoutMs, type GatewayTimingOptions } from './config.js'
+import { normalizeGatewayOptions, normalizeMaxFramesPerSec, parseMaxUploadBytes, parseWebrtcFallbackTimeoutMs, type GatewayTimingOptions } from './config.js'
 
 export interface GatewayOptions extends GatewayTimingOptions {
   p2p?: P2pSignaling
@@ -33,7 +33,11 @@ export interface GatewayOptions extends GatewayTimingOptions {
   logger?: Logger
   /** Advertise `transport.turn` (and accept TURN credential requests). */
   turnEnabled?: boolean
+  /** Allow WebRTC transports on the main Control connection. */
+  webrtcEnabled?: boolean
   webrtcFallbackTimeoutMs?: number
+  /** Optional TURN/Relay file-transfer limit handed to the Host per connection. */
+  maxUploadBytes?: number
   /** Start pausing a fast sender once one peer's queued relay exceeds this. */
   relayQueueSoftBytes?: number
   /** Refuse to grow one peer's queued relay past this. The socket stays open. */
@@ -224,7 +228,9 @@ export class Gateway {
   private readonly onAttentionSignal?: (hostId: string, hostName: string, digest: AttentionDigest) => void
   private readonly onAttentionClear?: (hostId: string) => void
   readonly turnEnabled: boolean
+  readonly webrtcEnabled: boolean
   private readonly webrtcFallbackTimeoutMs?: number
+  private readonly maxUploadBytes?: number
   private readonly relayQueueSoftBytes: number
   private readonly relayQueueHardBytes: number
   private readonly relayQueueGlobalSoftBytes: number
@@ -253,7 +259,9 @@ export class Gateway {
     this.relayQueueGlobalHardBytes = Math.min(1024 * 1024 * 1024, Math.max(this.relayQueueGlobalSoftBytes, this.relayQueueHardBytes * 4))
     this.logger = options.logger ?? new Logger('gateway', options.logLevel ?? 'info')
     this.turnEnabled = options.turnEnabled === true
+    this.webrtcEnabled = options.webrtcEnabled !== false
     this.webrtcFallbackTimeoutMs = parseWebrtcFallbackTimeoutMs(options.webrtcFallbackTimeoutMs)
+    this.maxUploadBytes = parseMaxUploadBytes(options.maxUploadBytes)
     this.relay2 = new Relay2Hub(origin)
     this.onAttentionSignal = options.onAttentionSignal
     this.onAttentionClear = options.onAttentionClear
@@ -660,6 +668,7 @@ export class Gateway {
     const accountKey = connectionId === undefined ? undefined : accountOrDevice
     const deviceId = connectionId === undefined ? accountOrDevice : deviceOrConnection
     const id = connectionId ?? deviceOrConnection
+    if (!this.webrtcEnabled) return false
     const link = this.links.get(id)
     if (link === undefined) return false
     if (accountKey !== undefined && link.accountKey !== accountKey) return false
@@ -682,7 +691,9 @@ export class Gateway {
   }
   private supportedCapabilities(): string[] {
     return [
-      ...SUPPORTED_TRANSPORTS.filter(capability => capability !== 'transport.turn' || this.turnEnabled),
+      ...(this.webrtcEnabled
+        ? SUPPORTED_TRANSPORTS.filter(capability => capability !== 'transport.turn' || this.turnEnabled)
+        : ['transport.relay', RELAY2_CAPABILITY]),
       ATTENTION_SIGNAL_CAPABILITY,
     ]
   }
@@ -1043,6 +1054,7 @@ export class Gateway {
         clientIdentityKey: this.store.get(peer.id, peer.accountKey).descriptor.identityKey,
         authorization: 'account',
         preferredTransports: link.preferredTransports,
+        ...(this.maxUploadBytes === undefined ? {} : { maxUploadBytes: this.maxUploadBytes }),
         ...this.relay2Fields(link, 'host'),
       }))
       return

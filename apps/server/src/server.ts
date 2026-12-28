@@ -26,6 +26,7 @@ import {
   normalizeHelloTimeoutMs,
   normalizeMaxFramesPerSec,
   parseAttentionWebhookUrl,
+  parseMaxUploadBytes,
 } from './config.js'
 
 export interface Config {
@@ -38,6 +39,8 @@ export interface Config {
   trustedProxyIps?: readonly string[]
   helloTimeoutMs?: number
   webrtcFallbackTimeoutMs?: number
+  maxUploadBytes?: number
+  webrtcEnabled?: boolean
   heartbeatIntervalMs?: number
   heartbeatDisconnectMs?: number
   forceTerminateGraceMs?: number
@@ -51,6 +54,7 @@ export interface Config {
   p2p?: { enabled: boolean; history?: P2pHistory }
   attentionWebhookUrl?: string
   attentionWebhookOptions?: Omit<AttentionWebhookOptions, 'logger'>
+  refreshPolicy?: import('./config.js').RefreshPolicy
 }
 
 /**
@@ -87,6 +91,7 @@ export {
   normalizeForceTerminateGraceMs,
   normalizeMaxFramesPerSec,
   parseAttentionWebhookUrl,
+  parseMaxUploadBytes,
   HELLO_TIMEOUT_MS_RANGE,
   HEARTBEAT_INTERVAL_MS_RANGE,
   HEARTBEAT_DISCONNECT_MS_MAX,
@@ -188,7 +193,7 @@ export function createRemoteServer(config: Config) {
   const trustedProxyIps = normalizeTrustedProxyIps(config.trustedProxyIps)
   const ice = config.ice ?? parseIceConfig({})
   const attentionWebhookUrl = parseAttentionWebhookUrl(config.attentionWebhookUrl)
-  const store = new Store(config.dataFile, config.account.trim(), config.password)
+  const store = new Store(config.dataFile, config.account.trim(), config.password, config.refreshPolicy)
   const assets = readAssets()
   const sessions = new Map<string, { accountKey: string; expires: number }>()
   const limits = new Map<string, { count: number; until: number }>()
@@ -263,6 +268,8 @@ export function createRemoteServer(config: Config) {
     p2p,
     ...timing,
     webrtcFallbackTimeoutMs: config.webrtcFallbackTimeoutMs,
+    maxUploadBytes: config.maxUploadBytes,
+    webrtcEnabled: config.webrtcEnabled,
     maxFramesPerSec: normalizeMaxFramesPerSec(config.maxFramesPerSec),
     relayQueueSoftBytes: config.relayQueueSoftBytes,
     relayQueueHardBytes: config.relayQueueHardBytes,
@@ -338,7 +345,7 @@ export function createRemoteServer(config: Config) {
     }
     if (method === 'GET' && path === '/api/v1/account/devices') {
       const accountKey = accountAuth(req)
-      json(res, 200, { items: store.list(accountKey).map(d => descriptor(accountKey, d)), serverUrl: url.origin, transport: 'webrtc' }); return
+      json(res, 200, { items: store.list(accountKey).map(d => descriptor(accountKey, d)), serverUrl: url.origin, transport: gateway.webrtcEnabled ? 'webrtc' : 'relay' }); return
     }
     const accountDeviceMatch = /^\/api\/v1\/account\/devices\/([^/]+)$/.exec(path)
     if (method === 'PATCH' && accountDeviceMatch) {

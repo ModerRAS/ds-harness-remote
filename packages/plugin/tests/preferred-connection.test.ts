@@ -3,7 +3,7 @@ import { connectPreferredTransport } from '../src/preferred-connection.js'
 import type { AdaptiveTransport, AdaptiveTransportOptions } from '@ds-harness-remote/webrtc'
 
 it('selects compatible independent connections with bounded waits and cleans up every loser', async () => {
-  for (const scenario of ['direct-first', 'turn-first', 'turn-window', 'both-failed', 'legacy', 'cancel', 'auth-error', 'deadline', 'standby-closed', 'standby-timeout', 'long-config'] as const) {
+  for (const scenario of ['direct-first', 'turn-first', 'turn-window', 'both-failed', 'legacy', 'no-turn', 'cancel', 'auth-error', 'deadline', 'standby-closed', 'standby-timeout', 'long-config'] as const) {
     vi.useFakeTimers()
     const abort = new AbortController()
     const legs = new Map<string, any>()
@@ -24,7 +24,12 @@ it('selects compatible independent connections with bounded waits and cleans up 
     const result = connectPreferredTransport(create, abort.signal).then(value => { chosen = value }, error => { chosen = error.message })
     const direct = legs.get('direct')!
     direct.hooks.onWebRtcStarted(8000)
-    if (scenario !== 'legacy') direct.hooks.onParallelConnections()
+    if (scenario === 'no-turn') {
+      direct.hooks.onConnectAccepted?.({ parallelConnections: true, turnAvailable: false })
+      direct.hooks.onParallelConnections()
+    } else if (scenario !== 'legacy') {
+      direct.hooks.onParallelConnections()
+    }
     const turn = legs.get('turn')
     const fail = (leg: any) => leg.reject(Object.assign(new Error('ICE failed'), { code: 'RTC_NEGOTIATION_FAILED' }))
     try {
@@ -35,6 +40,11 @@ it('selects compatible independent connections with bounded waits and cleans up 
       if (scenario === 'turn-window') { turn.resolve(); await vi.advanceTimersByTimeAsync(3000) }
       if (scenario === 'both-failed') { fail(direct); fail(turn) }
       if (scenario === 'legacy') { expect(legs.has('turn')).toBe(false); fail(direct); await vi.advanceTimersByTimeAsync(0); expect(direct.close).toHaveBeenCalled(); legs.get('turn').resolve() }
+      if (scenario === 'no-turn') {
+        fail(direct)
+        await vi.advanceTimersByTimeAsync(0)
+        expect(legs.has('turn')).toBe(false)
+      }
       if (scenario === 'cancel') abort.abort()
       if (scenario === 'auth-error') direct.reject(new Error('Unauthorized'))
       if (scenario === 'deadline') await vi.advanceTimersByTimeAsync(25000)
@@ -42,7 +52,7 @@ it('selects compatible independent connections with bounded waits and cleans up 
       await result
       if (scenario === 'auth-error') expect(chosen).toBe('Unauthorized')
       else if (scenario === 'cancel') expect(typeof chosen).toBe('string')
-      else expect(chosen, scenario).toBe(legs.get(['both-failed', 'deadline'].includes(scenario) ? 'relay' : ['turn-window', 'legacy'].includes(scenario) ? 'turn' : 'direct'))
+      else expect(chosen, scenario).toBe(legs.get(['both-failed', 'deadline', 'no-turn'].includes(scenario) ? 'relay' : ['turn-window', 'legacy'].includes(scenario) ? 'turn' : 'direct'))
       for (const leg of legs.values()) if (leg !== chosen) expect(leg.close, scenario).toHaveBeenCalled()
       expect(vi.getTimerCount(), scenario).toBe(0)
     } finally { abort.abort(); vi.useRealTimers() }
