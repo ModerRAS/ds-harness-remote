@@ -1,0 +1,14 @@
+diff --git a/android/build.gradle b/android/build.gradle
+--- a/android/build.gradle
++++ b/android/build.gradle
+@@ -31,6 +31,9 @@
+ 
+ dependencies {
+     implementation "com.facebook.react:react-android:+"
+-    api 'org.jitsi:webrtc:124.+'
++    // Pin the only 124.x artifact on Maven Central. The upstream 124.+ range
++    // has to read maven-metadata.xml, and a transient repository error then
++    // fails the Android release build before compilation starts.
++    api 'org.jitsi:webrtc:124.0.0'
+     implementation "androidx.core:core:1.7.0"
+ }

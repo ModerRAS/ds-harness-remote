@@ -424,14 +424,26 @@ jobs:
       - name: Build release APK
         env:
           NODE_ENV: production
+          REACT_NATIVE_ARCHITECTURES: ${{ github.event_name == 'pull_request' && 'arm64-v8a' || 'armeabi-v7a,arm64-v8a' }}
         run: |
           chmod +x apps/android/android/gradlew
-          apps/android/android/gradlew \
-            -p apps/android/android \
-            :app:assembleRelease \
-            --no-daemon \
-            --build-cache \
-            -PreactNativeArchitectures=${{ github.event_name == 'pull_request' && 'arm64-v8a' || 'armeabi-v7a,arm64-v8a' }}
+          attempt=1
+          while true; do
+            if apps/android/android/gradlew \
+              -p apps/android/android \
+              :app:assembleRelease \
+              --no-daemon \
+              --build-cache \
+              -PreactNativeArchitectures="$REACT_NATIVE_ARCHITECTURES"; then
+              exit 0
+            fi
+            if [ "$attempt" -ge 3 ]; then
+              exit 1
+            fi
+            echo "Android release build failed on attempt ${attempt}; retrying."
+            attempt=$((attempt + 1))
+            sleep $((attempt * 15))
+          done
 
       - name: Stage APK
         run: |
@@ -453,7 +465,11 @@ jobs:
       - changes
       - quality
     if: needs.changes.outputs.ios == 'true'
-    runs-on: macos-latest
+    # macos-latest is macOS 26 arm64. GitHub has been cancelling those jobs
+    # after about 15 minutes when no arm64 runner is assigned. The Intel image
+    # carries the same Xcode 26.6 and iOS SDK, and Hermes ships a universal
+    # macOS compiler, so the unsigned device build can run there.
+    runs-on: macos-26-intel
     timeout-minutes: 60
     steps:
       - name: Check out repository

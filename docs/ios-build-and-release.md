@@ -50,6 +50,14 @@ branch push that touches `apps/ios`, `packages/app-core`, the shared packages,
 pull requests and fork branches alike. It proves the app still builds; it
 cannot produce an installable artifact.
 
+The job runs on `macos-26-intel`. GitHub has been cancelling `macos-latest`
+arm64 jobs after about 15 minutes when no runner is assigned, which fails CI
+before any build step. The Intel image uses the same Xcode 26.6 and iOS SDK.
+If a hosted job is still cancelled because no runner was acquired,
+`rerun-unacquired-jobs.yml` re-runs only that job, up to four attempts. A real
+build failure stays red. That re-run workflow starts only after its file is on
+the default branch.
+
 A `v*` tag does **not** run this workflow: a tag is the release signal consumed
 by Xcode Cloud (signed archive and TestFlight) and, on the upstream repository,
 by `release.yml`. Documentation-only changes skip CI entirely via

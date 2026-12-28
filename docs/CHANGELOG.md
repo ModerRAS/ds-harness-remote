@@ -8,11 +8,13 @@
 
 - **Harness 0.3** · DeepSeek Harness 0.3（含 `0.3.0-rc.2`）可以加载 Remote 插件，并继续使用 Session V3。设备目录、用户中断子会话，以及官方推荐卡片和会话控制进入固定白名单。
 - **中继与自部署 Server** · 自部署 Server 可用 `DSH_SERVER_WEBRTC_ENABLED=0` 只走 Relay，可用 `DSH_SERVER_MAX_UPLOAD_BYTES` 把 TURN/Relay 文件上限调到 1 GiB，并可选开启滑动 refresh 续期。Host 在网关未协商 TURN 时跳过多余备用连接，并把 Relay 突发限制在 256 KiB。未配置 TURN 时，局域网和 P2P 仍可通过 host candidate 直连。
+- **CI** · Android Release 构建固定 `org.jitsi:webrtc:124.0.0`，并在依赖解析失败时重试。iOS 无签名构建改到 `macos-26-intel`；若托管任务因未分配到 runner 被取消，CI 只重跑这些任务。
 
 ### English
 
 - **Harness 0.3** · DeepSeek Harness 0.3, including `0.3.0-rc.2`, can load the Remote plugin and keeps the Session V3 carrier. The device directory, user subagent interrupt, official recommendation cards, and session controls join the fixed allowlist.
 - **Relay and self-hosted Server** · A self-hosted Server can set `DSH_SERVER_WEBRTC_ENABLED=0` to keep connections on Relay, set `DSH_SERVER_MAX_UPLOAD_BYTES` to raise the TURN/Relay file limit up to 1 GiB, and optionally enable sliding refresh renewal. The Host skips a spare TURN attempt when the gateway did not negotiate TURN, and bounds Host Relay bursts to 256 KiB. LAN and P2P can still connect through host candidates when TURN is not configured.
+- **CI** · The Android release build pins `org.jitsi:webrtc:124.0.0` and retries when dependency resolution fails. The unsigned iOS build runs on `macos-26-intel`, and CI re-runs only hosted jobs that were cancelled before a runner was assigned.
 
 ## 0.6.11 — 2026-12-13
 
