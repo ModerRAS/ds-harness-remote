@@ -93,6 +93,7 @@ export interface AndroidConnectionOptions {
 export class AndroidRemoteConnection {
   private compactHistorySupported = false
   private memberRelayUpload = false
+  private maxUploadBytes?: number
   private binaryUploads = false
   private lanWeb = false
   private lanWebIpv6 = false
@@ -287,9 +288,15 @@ export class AndroidRemoteConnection {
         && initialDetails.negotiatedCapabilities.includes(PUSH_WAKE_CAPABILITY)
       const features = await probeRemoteHostFeatures(core, host.clientVersion)
       if (attempt !== this.connectionAttempt || this.core !== core) throw new Error('The connection attempt was superseded.')
+      const serverAllowsWebRtc = initialDetails === undefined
+        || (initialDetails.webRtcEnabled !== false && (
+          initialDetails.negotiatedCapabilities.includes('transport.lan')
+          || initialDetails.negotiatedCapabilities.includes('transport.p2p')
+          || initialDetails.negotiatedCapabilities.includes('transport.turn')
+        ))
       // Only Relay fallback needs an in-band upgrade. Initial WebRTC legs use
       // unsequenced framing and must not enter the sequenced upgrade path.
-      if (wantDirectUpgrade && rtcFactory !== undefined && this.secureChannel !== undefined
+      if (wantDirectUpgrade && serverAllowsWebRtc && rtcFactory !== undefined && this.secureChannel !== undefined
         && this.transport?.getStats().mode === 'Relay'
         && features.capabilities.includes(TRANSPORT_UPGRADE_CAPABILITY)) {
         const preferLan = (options.preferredTransports ?? ['lan']).includes('lan')
@@ -333,6 +340,7 @@ export class AndroidRemoteConnection {
       }
       this.compactHistorySupported = features.capabilities.includes('remote.history.compact.v1')
       this.memberRelayUpload = features.capabilities.includes(MEMBER_RELAY_UPLOAD_CAPABILITY)
+      this.maxUploadBytes = features.maxUploadBytes
       this.binaryUploads = features.capabilities.includes('workspace.upload.v1') && features.capabilities.includes('workspace.upload.binary.v1')
       const sender = this.binaryUploads && features.capabilities.includes(LAN_UPLOAD_CAPABILITY) ? nativeWebSocketSender() : undefined
       const carrier = this.transport
@@ -577,7 +585,7 @@ export class AndroidRemoteConnection {
   requireSessionTools(sessionId?: string): SessionTools {
     for (const backend of this.acpBackends) {
       if (sessionId?.startsWith(`${backend}:`) && this.cursor !== undefined) {
-        return new AcpSessionTools(this.cursor, backend, () => workspaceUploadMaxBytes(this.getStats()?.mode, this.memberRelayUpload))
+        return new AcpSessionTools(this.cursor, backend, () => workspaceUploadMaxBytes(this.getStats()?.mode, this.memberRelayUpload, this.maxUploadBytes))
       }
     }
     if (this.sessionTools === undefined) throw Object.assign(new Error('Native session tools require a compatible Host.'), { code: 'FEATURE_NOT_SUPPORTED' })
@@ -656,7 +664,12 @@ export class AndroidRemoteConnection {
 
   getStats() {
     const stats = this.core?.getStats()
-    return stats && this.memberRelayUpload ? { ...stats, memberRelayUpload: true } : stats
+    if (!stats) return stats
+    return {
+      ...stats,
+      ...(this.memberRelayUpload ? { memberRelayUpload: true } : {}),
+      ...(this.maxUploadBytes === undefined ? {} : { maxUploadBytes: this.maxUploadBytes }),
+    }
   }
 
   /** A locally open socket can be half-open after Android suspends networking. */
@@ -789,6 +802,7 @@ export class AndroidRemoteConnection {
     this.sameLinkIpv6PairProbe = false
     this.lanWebIpv6 = false
     this.memberRelayUpload = false
+    this.maxUploadBytes = undefined
     this.binaryUploads = false
     const upgrader = this.upgrader
     this.upgrader = undefined

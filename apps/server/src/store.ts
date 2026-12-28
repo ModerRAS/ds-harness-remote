@@ -4,6 +4,7 @@ import { mkdir, rename, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { accountDeviceDescriptorSchema, type AccountDeviceDescriptor } from '@ds-harness-remote/protocol'
 import { z } from 'zod'
+import type { RefreshPolicy } from './config.js'
 
 const TOKEN_SERIALIZE_CHUNK_SIZE = 512
 const TOUCH_DEBOUNCE_MS = 250
@@ -45,7 +46,12 @@ export function accountKey(name: string): string {
 
 const tokenCoreSchema = z.object({
   kind: z.enum(['access', 'refresh']), deviceId: z.string(), expires: z.number(), used: z.boolean(),
-  recovery: z.object({ nonce: z.string().regex(/^[A-Za-z0-9_-]{43}$/), accessExpires: z.number().int().positive() }).optional(),
+  startedAt: z.number().int().optional(),
+  recovery: z.object({
+    nonce: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
+    accessExpires: z.number().int().positive(),
+    refreshExpires: z.number().int().positive().optional(),
+  }).optional(),
 })
 const tokenSchema = tokenCoreSchema.extend({ accountKey: z.string().min(1).max(254).optional() })
 const savedDeviceSchema = z.object({ descriptor: accountDeviceDescriptorSchema, revoked: z.boolean(), lastSeenAt: z.number() })
@@ -76,6 +82,10 @@ type SaveSnapshot = { accounts?: Record<string, AccountRecord>; tokens?: Record<
 type SaveOptions = { fromTouchTimer?: boolean }
 type IssuedTokens = { accessToken: string; refreshToken: string; accessTokenExpiresAt: number; refreshTokenExpiresAt: number }
 type MutationOptions = { authorize?: () => void; accountKey?: string }
+const DAY = 86_400_000
+const REFRESH_WINDOW = 30 * DAY
+// Legacy rotations kept the exact deadline from the initial grant.
+const grantStart = (record: SavedToken) => record.startedAt ?? record.expires - REFRESH_WINDOW
 
 // Domain-separated HMACs keyed by the presented bearer, NOT its stored digest.
 // The nonce alone cannot recover credentials from a copy of state.json.
@@ -135,7 +145,7 @@ export class Store {
   }
   private readonly dummySalt = secret()
   private readonly dummyVerifier: string
-  constructor(private readonly file: string, account: string, password: string) {
+  constructor(private readonly file: string, account: string, password: string, private readonly refreshPolicy: RefreshPolicy = { sliding: false }) {
     this.dummyVerifier = scryptSync('unused-login-padding', this.dummySalt, 32).toString('hex')
     this.seedKey = accountKey(account)
     if (!this.seedKey) throw new Error('DSH_SERVER_ACCOUNT is required.')
@@ -327,7 +337,6 @@ export class Store {
         key,
         descriptor.deviceId,
         undefined,
-        undefined,
         old ? descriptor.deviceId : undefined,
       )
       await this.save({ accounts: candidateAccounts, tokens: candidateTokens })
@@ -359,11 +368,16 @@ export class Store {
   private prepareIssue(
     key: string,
     deviceId: string,
-    refreshTokenExpiresAt = Date.now() + 30 * 86400_000,
     previous?: { token: string; record: SavedToken },
     excludeDeviceId?: string,
   ): { tokens: Record<string, SavedToken>; issued: IssuedTokens } {
     const now = Date.now()
+    const startedAt = previous ? grantStart(previous.record) : now
+    const { sliding, maxLifetimeDays } = this.refreshPolicy
+    const deadline = previous && !sliding ? previous.record.expires : now + REFRESH_WINDOW
+    const refreshTokenExpiresAt = maxLifetimeDays === undefined
+      ? deadline : Math.min(deadline, startedAt + maxLifetimeDays * DAY)
+    if (refreshTokenExpiresAt <= now) throw new ApiError('TOKEN_EXPIRED', 401)
     const tokens: Record<string, SavedToken> = {}
     let tokenCount = 0
     const spent: string[] = []
@@ -377,7 +391,7 @@ export class Store {
         continue
       }
       if (excludeDeviceId && value.deviceId === excludeDeviceId) continue
-      if (previous && value.kind === 'refresh' && value.deviceId === deviceId && value.expires === refreshTokenExpiresAt) {
+      if (previous && value.kind === 'refresh' && value.deviceId === deviceId && grantStart(value) === startedAt) {
         if (value.used) spent.push(id)
         else if (value !== previous.record) otherLiveChain = true
       }
@@ -385,12 +399,12 @@ export class Store {
       tokenCount++
     }
     // Once the sole live refresh rotates, none of its ancestors can recover
-    // again. Legacy stores may have multiple chains with the same expiry.
+    // again. Legacy stores may have multiple chains with the same start time.
     // Compact only this account's candidate snapshot, before checking its cap.
     if (!otherLiveChain && spent.length > 0) {
       // Keep one rejection-only digest for the prior generation's expiry error.
       const rejected = spent.pop()!
-      tokens[rejected] = { kind: 'refresh', deviceId, accountKey: key, expires: refreshTokenExpiresAt, used: true }
+      tokens[rejected] = { kind: 'refresh', deviceId, accountKey: key, startedAt, expires: tokens[rejected]!.expires, used: true }
       for (const id of spent) delete tokens[id]
       tokenCount -= spent.length
     }
@@ -401,10 +415,10 @@ export class Store {
       ? successor(previous.token, nonce, deviceId)
       : { accessToken: secret(), refreshToken: secret() }
     if (previous) tokens[hash(previous.token)] = {
-      ...previous.record, used: true, recovery: { nonce, accessExpires: accessTokenExpiresAt },
+      ...previous.record, used: true, recovery: { nonce, refreshExpires: refreshTokenExpiresAt, accessExpires: accessTokenExpiresAt },
     }
     tokens[hash(accessToken)] = { kind: 'access', deviceId, accountKey: key, expires: accessTokenExpiresAt, used: false }
-    tokens[hash(refreshToken)] = { kind: 'refresh', deviceId, accountKey: key, expires: refreshTokenExpiresAt, used: false }
+    tokens[hash(refreshToken)] = { kind: 'refresh', deviceId, accountKey: key, startedAt, expires: refreshTokenExpiresAt, used: false }
     return { tokens, issued: { accessToken, refreshToken, accessTokenExpiresAt, refreshTokenExpiresAt } }
   }
   authenticate(token: string): SavedDevice & { accountKey: string } {
@@ -423,7 +437,7 @@ export class Store {
       this.get(deviceId, record.accountKey)
       if (record.expires <= Date.now()) throw new ApiError('TOKEN_EXPIRED', 401)
       if (!record.used) {
-        const { tokens: candidateTokens, issued } = this.prepareIssue(record.accountKey, deviceId, record.expires, { token, record })
+        const { tokens: candidateTokens, issued } = this.prepareIssue(record.accountKey, deviceId, { token, record })
         // Commit consumption, recovery metadata and the successor together. A failed
         // write must leave the previous token usable both in memory and after restart.
         await this.save({ tokens: candidateTokens })
@@ -435,7 +449,7 @@ export class Store {
       if (!record.recovery) throw new ApiError('AUTH_INVALID', 401)
       const pair = successor(token, record.recovery.nonce, deviceId)
       const next = this.state.tokens[hash(pair.refreshToken)]
-      if (!next || next.kind !== 'refresh' || next.accountKey !== record.accountKey || next.deviceId !== deviceId || next.expires !== record.expires) {
+      if (!next || next.kind !== 'refresh' || next.accountKey !== record.accountKey || next.deviceId !== deviceId || next.expires !== (record.recovery.refreshExpires ?? record.expires) || grantStart(next) !== grantStart(record)) {
         throw new ApiError('INTERNAL_ERROR', 503)
       }
       if (next.used) throw new ApiError('AUTH_INVALID', 401)
