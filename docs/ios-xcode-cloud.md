@@ -1,13 +1,13 @@
 # iOS Xcode Cloud 配置
 
-iOS 的分工：**GitHub Actions 只验证编译（无签名、零凭据），Xcode Cloud 负责签名、
-归档和 TestFlight 分发**。
+iOS 的分工：这个 fork 的 **GitHub Actions 不构建 iOS 应用**。Xcode Cloud 负责签名、
+归档和 TestFlight 分发。
 
-| | GitHub Actions（`ci.yml` → `ios-build`） | Xcode Cloud |
+| | GitHub Actions | Xcode Cloud |
 | --- | --- | --- |
-| 职责 | 证明代码能编译 | 签名 + 归档 + TestFlight 分发 |
-| 触发 | push / PR（路径过滤） | 分支 / tag / PR，在 App Store Connect 里配 |
-| 签名 | 关闭（`CODE_SIGNING_ALLOWED=NO`） | Apple 侧管理，仓库零凭据 |
+| 职责 | 不构建 iOS 应用 | 签名 + 归档 + TestFlight 分发 |
+| 触发 | 不跑 iOS 编译 | 分支 / tag / PR，在 App Store Connect 里配 |
+| 签名 | 无 | Apple 侧管理，仓库零凭据 |
 | 前提 | 无 | 已提交的原生工程（本方案） |
 
 Xcode Cloud 只执行 **workspace 旁边** 的 `ci_scripts/ci_post_clone.sh`（放仓库根
@@ -27,7 +27,7 @@ team id 随 pbxproj 提交不是机密泄露：它出现在每一个已上架二
 
 ## 触发模型：日常推送不进 Xcode Cloud，只有 `v*` tag 进
 
-- **日常推送 / PR** → GitHub Actions `ci.yml` 的无签名编译验证（见
+- **日常推送 / PR** → 这个 fork 的 GitHub Actions 不构建 iOS 应用（见
   [ios-build-and-release.md](ios-build-and-release.md)）。Xcode Cloud 的 workflow
   起始条件**不配分支**，日常推送不会消耗 Xcode Cloud 时长。
 - **`v*` tag** → Xcode Cloud 的唯一触发条件：起始条件选 **Tag**（模式 `v*`）。

@@ -20,13 +20,12 @@ because Xcode Cloud builds the workspace straight from the repository. `Pods/`,
 `expo prebuild --platform ios` deletes `ci_scripts/` and resets the team and
 version settings.
 
-## Signing is Xcode Cloud's job; Actions only verifies
+## Signing is Xcode Cloud's job
 
-GitHub Actions never signs and never uploads. The unsigned `ios-build` job
-proves the app compiles on every relevant push, and Xcode Cloud — configured in
-App Store Connect against `apps/ios/ios/DSHRemote.xcworkspace` — owns signing,
-archiving and TestFlight distribution. Its bootstrap is
-`apps/ios/ios/ci_scripts/ci_post_clone.sh`; see
+GitHub Actions never signs and never uploads. This fork's CI does not build the
+iOS app. Xcode Cloud — configured in App Store Connect against
+`apps/ios/ios/DSHRemote.xcworkspace` — owns signing, archiving and TestFlight
+distribution. Its bootstrap is `apps/ios/ios/ci_scripts/ci_post_clone.sh`; see
 [ios-xcode-cloud.md](ios-xcode-cloud.md).
 
 No Apple credential is required by any workflow in this repository. The
@@ -38,33 +37,19 @@ one is ever reintroduced.
 never secrets. `EXPO_PUBLIC_DSH_REMOTE_SERVER` overrides the default server for
 a build; the in-app default stays user-editable.
 
-Forks build without any configuration: the compile-verification job disables
-code signing, and `app.config.js` omits `appleTeamId` when `APPLE_TEAM_ID` is
-unset.
+`app.config.js` omits `appleTeamId` when `APPLE_TEAM_ID` is unset.
 
 ## Workflows
 
-**`ci.yml` → `ios-build`** compiles the app unsigned on every pull request or
-branch push that touches `apps/ios`, `packages/app-core`, the shared packages,
-`patches/` or the lockfile. It needs no Apple credentials, so it runs for fork
-pull requests and fork branches alike. It proves the app still builds; it
-cannot produce an installable artifact.
+This fork's `ci.yml` does not include an `ios-build` job. Pull requests and
+branch pushes skip the unsigned iOS compile, including changes under
+`apps/ios`, `packages/app-core`, the shared packages, `patches/` and the
+lockfile. Linux CI still typechecks `apps/ios`.
 
-The job runs on `macos-26-intel`. GitHub has been cancelling `macos-latest`
-arm64 jobs after about 15 minutes when no runner is assigned, which fails CI
-before any build step. The Intel image uses the same Xcode 26.6 and iOS SDK.
-If a hosted job is still cancelled because no runner was acquired,
-`rerun-unacquired-jobs.yml` re-runs only that job, up to four attempts. A real
-build failure stays red. That re-run workflow starts only after its file is on
-the default branch.
-
-A `v*` tag does **not** run this workflow: a tag is the release signal consumed
+A `v*` tag does **not** run `ci.yml`: a tag is the release signal consumed
 by Xcode Cloud (signed archive and TestFlight) and, on the upstream repository,
 by `release.yml`. Documentation-only changes skip CI entirely via
 `paths-ignore`.
-
-macOS runners bill at ten times the Linux rate, which is why the job stays
-behind a path filter.
 
 ## Version coupling
 
